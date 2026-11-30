@@ -185,7 +185,7 @@ impl Value {
         self.as_atom().and_then(Atom::as_string)
     }
 
-    /// Returns the value as an `f64` if this is a number.
+    /// Returns the value as an `f64` if this is a number in range (see [`Atom::as_f64`]).
     pub fn as_f64(&self) -> Option<f64> {
         self.as_atom().and_then(Atom::as_f64)
     }
@@ -411,9 +411,10 @@ impl Atom {
         (self.kind == AtomKind::String).then_some(self.text.as_str())
     }
 
-    /// The value as an `f64` if this is a number.
+    /// The value as an `f64` if this is a number that an `f64` can hold. A number too large for an
+    /// `f64`, or too small to be told from zero, gives `None`, as KiCad refuses such a number.
     pub fn as_f64(&self) -> Option<f64> {
-        (self.kind == AtomKind::Number).then(|| self.text.parse().ok()).flatten()
+        (self.kind == AtomKind::Number).then(|| crate::number::parse_double(&self.text)).flatten()
     }
 
     /// The value as an `i64` if this is a number written as an integer that fits.

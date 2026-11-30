@@ -20,6 +20,21 @@ pub const BOARD_UNITS_LIMIT: f64 = (i32::MAX - 10) as f64;
 #[allow(clippy::approx_constant)]
 pub const SCHEMATIC_UNITS_LIMIT: f64 = i32::MAX as f64 * 0.7071;
 
+/// The most significant digits an `f64`'s exact decimal expansion can have. Asking `%g` for more
+/// only adds zeros, which it then removes, so precision is limited to this (Rust's formatter would
+/// panic past 65,535).
+const MAX_SIGNIFICANT_DIGITS: usize = 767;
+
+/// Reads a number as KiCad's `DSNLEXER::parseDouble` does (with `fast_float`), for text that has
+/// already been recognized as a number: `None` if it is out of range, that is, if it overflows to
+/// infinity or if nonzero digits underflow to zero.
+pub(crate) fn parse_double(text: &str) -> Option<f64> {
+    let value: f64 = text.parse().ok()?;
+    let mantissa = text.split(['e', 'E']).next().unwrap_or(text);
+    let underflow = value == 0.0 && mantissa.bytes().any(|b| matches!(b, b'1'..=b'9'));
+    (value.is_finite() && !underflow).then_some(value)
+}
+
 /// Formats a floating-point value as KiCad's `FormatDouble2Str` does.
 ///
 /// This is used for unitless values and angles. Values with a magnitude of at most `1e-4` are
@@ -36,8 +51,10 @@ pub fn format_double(value: f64) -> Result<String, BuildError> {
 /// `precision`.
 ///
 /// KiCad writes most angles with `{:.10g}` and some (symbol-library field angles) with `{:g}`,
-/// which is precision 6. Fails if `value` is NaN or infinite, or `precision` is zero.
+/// which is precision 6. Fails if `value` is NaN or infinite, or `precision` is zero. Precision
+/// past what an `f64` can show (767 digits) gives the same result as 767.
 pub fn format_general(value: f64, precision: usize) -> Result<String, BuildError> {
+    let precision = precision.min(MAX_SIGNIFICANT_DIGITS);
     let formatted =
         if value.is_finite() && precision > 0 { general(value, precision) } else { None };
     formatted.ok_or_else(|| BuildError::InvalidNumber(value.to_string()))
@@ -71,7 +88,7 @@ fn format_scaled(value: f64, small_decimals: usize) -> Result<String, BuildError
 /// Converts a value read from a file (e.g. millimeters) to internal units as KiCad's parsers do:
 /// scale by `iu_per_unit`, clamp to ±`limit` (such as [`BOARD_UNITS_LIMIT`] or
 /// [`SCHEMATIC_UNITS_LIMIT`]; pass `f64::INFINITY` for no clamp), and round half away from zero,
-/// saturating at the limits of `i32`. NaN converts to 0.
+/// saturating at the limits of `i32`. NaN converts to 0, as does every value if `limit` is NaN.
 pub fn to_internal_units(value: f64, iu_per_unit: f64, limit: f64) -> i32 {
     let scaled = value * iu_per_unit;
     let limit = limit.abs();
@@ -127,6 +144,36 @@ fn trim_fraction(s: &mut String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_precision() {
+        // As C's `%.Ng`: past the exact expansion, more precision changes nothing.
+        assert_eq!(format_general(0.1, 70_000).unwrap(), format_general(0.1, 767).unwrap());
+        assert!(
+            format_general(0.1, 70_000)
+                .unwrap()
+                .starts_with("0.1000000000000000055511151231257827")
+        );
+        assert_eq!(format_general(1e-3, 65_534).unwrap(), format_general(1e-3, 767).unwrap());
+        assert_eq!(
+            format_general(5e-324, usize::MAX).unwrap().len(),
+            "4.".len() + 750 + "e-324".len()
+        );
+        assert_eq!(format_general(123.0, usize::MAX).unwrap(), "123");
+    }
+
+    #[test]
+    fn out_of_range_numbers() {
+        assert_eq!(parse_double("1.27"), Some(1.27));
+        assert_eq!(parse_double("-0"), Some(-0.0));
+        assert_eq!(parse_double("0e999"), Some(0.0));
+        assert_eq!(parse_double("000.000e-999"), Some(0.0));
+        assert_eq!(parse_double("1e-320"), Some(1e-320));
+        assert_eq!(parse_double("1e999"), None);
+        assert_eq!(parse_double("-1e999"), None);
+        assert_eq!(parse_double("1e-999"), None);
+        assert_eq!(parse_double("0.0001e-999"), None);
+    }
 
     #[test]
     fn doubles() {

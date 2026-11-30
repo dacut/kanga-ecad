@@ -696,10 +696,16 @@ impl ToSexpr for bool {
     }
 }
 
-/// Reads a number.
+/// Reads a number. Fails, as KiCad does, for a number too large for an `f64` or too small to be
+/// told from zero.
 impl FromSexpr for f64 {
     fn from_sexpr(value: &Value, _ctx: &Context) -> Result<Self, DecodeError> {
-        value.as_f64().ok_or_else(|| DecodeError::expected("a number", value))
+        match value.as_atom() {
+            Some(atom) if atom.kind() == AtomKind::Number => atom
+                .as_f64()
+                .ok_or_else(|| DecodeError::invalid("a number out of range for a double", value)),
+            _ => Err(DecodeError::expected("a number", value)),
+        }
     }
 }
 
@@ -766,6 +772,12 @@ mod tests {
 
         assert_eq!(decode::<f64>("-1.5e2").unwrap(), -150.0);
         assert!(decode::<f64>("\"1\"").is_err());
+
+        // Out of range, as KiCad's lexer refuses them.
+        for out_of_range in ["1e999", "-1e999", "1e-999"] {
+            let error = decode::<f64>(out_of_range).unwrap_err();
+            assert!(error.to_string().contains("out of range"), "{error}");
+        }
 
         assert_eq!(decode::<i32>("-42").unwrap(), -42);
         assert_eq!(decode::<u8>("255").unwrap(), 255);
