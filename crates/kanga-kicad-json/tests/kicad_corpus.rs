@@ -14,6 +14,17 @@ use {
 
 const EXTENSIONS: &[&str] = &["kicad_pro", "kicad_prl", "json"];
 
+/// KiCad files in KiCad's test data that nlohmann would not write as they are, so they are not
+/// reproduced byte for byte. Every other KiCad file must be.
+const NOT_AS_KICAD_WRITES: &[(&str, &str)] = &[
+    ("qa/data/eeschema/issue24360_project/issue24360_project.kicad_pro", "keys out of order"),
+    ("qa/data/eeschema/issue25583/issue25583.kicad_pro", "keys out of order"),
+    ("qa/data/eeschema/issue25869/issue25869.kicad_pro", "written on one line"),
+    ("qa/data/pcbnew/keepout_disallow/keepout_disallow.kicad_pro", "keys out of order"),
+    ("qa/data/pcbnew/via_stack_track_width.kicad_pro", "`\\u00e8` escape, written raw by nlohmann"),
+    ("qa/data/pcbnew/via_stack_uvia_rule.kicad_pro", "`\\u00e8` escape, written raw by nlohmann"),
+];
+
 fn kicad_dir() -> Option<PathBuf> {
     let dir = match env::var_os("KICAD_SOURCE_DIR") {
         Some(dir) => PathBuf::from(dir),
@@ -52,7 +63,7 @@ fn json_files() {
         collect(&kicad.join(dir), &mut paths);
     }
 
-    let (mut kicad_files, mut exact) = (0, 0);
+    let (mut kicad_files, mut exact, mut differ_as_expected) = (0, 0, 0);
     let mut failures = Vec::new();
     let mut mismatches = Vec::new();
 
@@ -80,8 +91,16 @@ fn json_files() {
         if is_kicad_file {
             kicad_files += 1;
 
+            let expected_to_differ = NOT_AS_KICAD_WRITES.iter().any(|(file, _)| *file == name);
+
             if written == source {
                 exact += 1;
+
+                if expected_to_differ {
+                    failures.push(format!("{name}: listed as not written as KiCad writes, but is"));
+                }
+            } else if expected_to_differ {
+                differ_as_expected += 1;
             } else {
                 let line = source
                     .lines()
@@ -94,8 +113,8 @@ fn json_files() {
     }
 
     eprintln!(
-        "{} JSON files ({kicad_files} KiCad project/settings files, {exact} reproduced exactly); {} \
-         failures, {} differ",
+        "{} JSON files ({kicad_files} KiCad project/settings files, {exact} reproduced exactly, \
+         {differ_as_expected} known exceptions); {} failures, {} differ",
         paths.len(),
         failures.len(),
         mismatches.len()
@@ -106,5 +125,7 @@ fn json_files() {
     }
 
     assert!(failures.is_empty(), "failures:\n{}", failures.join("\n"));
+    assert!(mismatches.is_empty(), "not reproduced byte for byte:\n{}", mismatches.join("\n"));
+    assert_eq!(differ_as_expected, NOT_AS_KICAD_WRITES.len(), "a listed file was not found");
     assert!(exact > 0);
 }

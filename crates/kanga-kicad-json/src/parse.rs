@@ -333,8 +333,12 @@ impl Parser<'_> {
             }
         }
 
-        text.parse::<f64>()
-            .map(Json::Float)
-            .map_err(|_| ParseError::new("invalid number", self.source, start))
+        // As nlohmann's parser: a value too large for a double is an error (one too small becomes
+        // zero).
+        match text.parse::<f64>() {
+            Ok(value) if value.is_finite() => Ok(Json::Float(value)),
+            Ok(_) => Err(ParseError::new("number overflow", self.source, start)),
+            Err(_) => Err(ParseError::new("invalid number", self.source, start)),
+        }
     }
 }

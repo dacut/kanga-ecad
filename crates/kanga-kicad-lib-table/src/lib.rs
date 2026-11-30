@@ -31,7 +31,7 @@ use kanga_kicad_sexpr::{
     ReadError, StringSyntax, ToSexpr, Value, from_str,
 };
 
-pub use options::{OPTION_SEPARATOR, format_options, parse_options};
+pub use options::{OPTION_SEPARATOR, UnwritableOptions, format_options, parse_options};
 
 /// The table format version KiCad writes. KiCad writes this regardless of the version it read.
 pub const CURRENT_VERSION: u32 = 7;

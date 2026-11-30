@@ -92,8 +92,9 @@ fn corpus_round_trip() {
 
         if written == source {
             exact += 1;
-        } else if prettify(&source, FormatMode::LibraryTable) == source {
-            // Already formatted as KiCad formats tables, yet we changed it.
+        } else if prettify(&source, FormatMode::LibraryTable) == source && table == expected {
+            // Already formatted as KiCad formats tables, and needing no migration (of the version
+            // or of URI separators), yet we changed it.
             failures.push(format!("{name}: canonically formatted table was not reproduced"));
         } else {
             // Written by an older KiCad (or by hand); rewriting it in the current format is

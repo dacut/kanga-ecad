@@ -1,4 +1,5 @@
-//! nlohmann's floating-point formatting (`nlohmann::detail::to_chars`).
+//! nlohmann's floating-point formatting (`nlohmann::detail::to_chars`), ported under
+//! nlohmann/json's MIT license (see `grisu.rs` for its notice).
 
 use crate::grisu::grisu2;
 

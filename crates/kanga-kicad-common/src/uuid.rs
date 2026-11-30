@@ -69,6 +69,11 @@ impl FromStr for Uuid {
             return Err(error());
         };
 
+        // `from_str_radix` would also accept a sign, as in `+1`.
+        if !hex.iter().all(u8::is_ascii_hexdigit) {
+            return Err(error());
+        }
+
         let mut bytes = [0; 16];
 
         for (byte, pair) in bytes.iter_mut().zip(hex.as_chunks::<2>().0) {
@@ -146,6 +151,8 @@ mod tests {
             "5c0f6ac6-5e0c4-c8c-9a6b-2f8d3b3f6a7e",
             "{5c0f6ac6",
             "g".repeat(32).as_str(),
+            "+1".repeat(16).as_str(),
+            "+1+1+1+1-+1+1-+1+1-+1+1-+1+1+1+1+1+1",
         ] {
             assert!(bad.parse::<Uuid>().is_err(), "{bad}");
         }

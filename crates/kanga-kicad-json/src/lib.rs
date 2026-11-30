@@ -343,6 +343,23 @@ mod tests {
     }
 
     #[test]
+    fn number_range() {
+        let huge = format!("1{}", "0".repeat(400));
+
+        for overflow in ["1e400", "-1e400", "[1.5e309]", huge.as_str(), &format!("-{huge}")] {
+            let error = Json::parse(overflow).unwrap_err();
+            assert_eq!(error.message(), "number overflow", "{overflow}");
+        }
+
+        // Too small becomes zero, as with nlohmann; integers too large for 64 bits are doubles.
+        assert_eq!(Json::parse("1e-400").unwrap(), Json::Float(0.0));
+        assert_eq!(
+            Json::parse("18446744073709551616").unwrap(),
+            Json::Float(18446744073709551616.0)
+        );
+    }
+
+    #[test]
     fn errors() {
         for bad in [
             "",
