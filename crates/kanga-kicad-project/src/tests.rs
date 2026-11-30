@@ -296,11 +296,18 @@ fn missing_roots_keep_the_rest_aligned() {
         TopLevelSheet { uuid: uuid(0x50), name: "Second".into(), filename: "b.kicad_sch".into() };
     assert_eq!(project.top_level_sheets(), std::slice::from_ref(&second));
 
-    // Saving drops the root that did not load, as KiCad does, and keeps the other's identity.
+    // Saving keeps the root that did not load as recorded (where KiCad would drop it), and the
+    // other's identity.
+    let gone = TopLevelSheet {
+        uuid: uuid(0x40),
+        name: "Gone".into(),
+        filename: "missing.kicad_sch".into(),
+    };
     project.normalize();
-    assert_eq!(project.file.top_level_sheets(), std::slice::from_ref(&second));
+    assert_eq!(project.file.top_level_sheets(), [gone.clone(), second.clone()]);
     assert_eq!(project.top_level_sheets(), std::slice::from_ref(&second));
     project.normalize();
+    assert_eq!(project.file.top_level_sheets(), [gone, second.clone()]);
     assert_eq!(project.top_level_sheets(), [second]);
 }
 

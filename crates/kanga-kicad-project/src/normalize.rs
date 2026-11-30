@@ -52,7 +52,8 @@ impl Project {
     ///   only top-level schematics keep `sheet_instances`, holding just their own page number;
     ///   and the legacy `symbol_instances` list is dropped.
     /// - The project file's `meta.filename` and `top_level_sheets` are refreshed (the latter
-    ///   with each top-level sheet's actual UUID).
+    ///   with each loaded top-level sheet's actual UUID; those that did not load keep their
+    ///   recorded entries, where KiCad would drop them).
     ///
     /// Reference suffixes from a sheet's `Sheet reference suffix` field are not applied; such
     /// references are kept as written.
@@ -86,27 +87,33 @@ impl Project {
 
         self.file.set_filename(&format!("{}.kicad_pro", self.name));
 
-        // As `SCHEMATIC::TopLevelSheetInfos`: the loaded top-level sheets, with their files
-        // relative to the project directory (or as recorded, if that cannot be expressed).
+        // As `SCHEMATIC::TopLevelSheetInfos` for the top-level sheets that loaded, with their
+        // files relative to the project directory (or as recorded, if that cannot be expressed).
+        // KiCad drops the ones that did not load; here they keep their recorded entries, in place,
+        // so that saving a project whose root is missing or unreadable does not forget it.
         let directory = files::parent(&self.file_path).to_owned();
         let recorded = self.file.top_level_sheets();
-        let loaded = self.top_level_sheets();
-        let sheets: Vec<TopLevelSheet> = loaded
+        let loaded: BTreeMap<String, TopLevelSheet> = self
+            .top_level_sheets()
+            .into_iter()
+            .map(|sheet| (sheet.filename.clone(), sheet))
+            .collect();
+        let sheets: Vec<TopLevelSheet> = self
+            .top_level
             .iter()
-            .map(|sheet| {
-                let index = self.top_level.iter().position(|file| *file == sheet.filename);
-                let filename = files::relative_to(&directory, &sheet.filename)
-                    .or_else(|| index.and_then(|i| recorded.get(i)).map(|r| r.filename.clone()))
-                    .unwrap_or_else(|| sheet.filename.clone());
-                TopLevelSheet { filename, ..sheet.clone() }
+            .enumerate()
+            .filter_map(|(i, file)| {
+                let entry = recorded.get(i);
+                let Some(sheet) = loaded.get(file) else { return entry.cloned() };
+                let filename = files::relative_to(&directory, file)
+                    .or_else(|| entry.map(|e| e.filename.clone()))
+                    .unwrap_or_else(|| file.clone());
+                Some(TopLevelSheet { filename, ..sheet.clone() })
             })
             .collect();
 
         if !sheets.is_empty() {
             self.file.set_top_level_sheets(&sheets);
-
-            // Keep the files in step with the entries, which now leave out those that did not load.
-            self.top_level = loaded.into_iter().map(|sheet| sheet.filename).collect();
         }
     }
 

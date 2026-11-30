@@ -90,6 +90,7 @@ fn projects() {
     let mut unstable = Vec::new();
     let mut settled_later = Vec::new();
     let mut inexact = Vec::new();
+    let mut unwritable = Vec::new();
 
     for path in &paths {
         let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str()))
@@ -126,6 +127,11 @@ fn projects() {
 
         let written = match project.to_kicad_files() {
             Ok(written) => written,
+            // An older schematic whose unreadable parts are kept as written cannot be saved.
+            Err(_) if project.schematics.values().any(|s| s.check_writable().is_err()) => {
+                unwritable.push(shown);
+                continue;
+            }
             Err(e) => {
                 failures.push(format!("{shown}: cannot write: {e}"));
                 continue;
@@ -186,7 +192,20 @@ fn projects() {
         eprintln!("changed by normalizing:\n{}", show(&inexact));
     }
 
+    if !unwritable.is_empty() {
+        eprintln!(
+            "not writable, with unreadable parts of older schematics:\n{}",
+            show(&unwritable)
+        );
+    }
+
     assert!(loaded > 0, "no projects found");
     assert!(failures.is_empty(), "{} projects failed:\n{}", failures.len(), show(&failures));
     assert!(unstable.is_empty(), "{} projects are unstable:\n{}", unstable.len(), show(&unstable));
+    assert!(
+        inexact.is_empty(),
+        "{} current schematics changed:\n{}",
+        inexact.len(),
+        show(&inexact)
+    );
 }
