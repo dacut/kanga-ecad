@@ -629,3 +629,75 @@ fn reference_prefixes() {
     assert_eq!(reference_prefix("~TP 3"), "TP");
     assert_eq!(reference_prefix("42"), "U");
 }
+
+#[test]
+fn roots_sharing_a_file_keep_their_own_identity() {
+    let project_file = format!(
+        r#"{{"schematic": {{"top_level_sheets": [
+            {{"filename": "a.kicad_sch", "name": "First", "uuid": "{}"}},
+            {{"filename": "a.kicad_sch", "name": "Second", "uuid": "{}"}}
+        ]}}}}"#,
+        u(0x40),
+        u(0x50)
+    );
+
+    let mut files = MemoryFiles::new();
+    files.insert("demo.kicad_pro", project_file);
+    files.insert("a.kicad_sch", schematic(0x10, &root_pages("1")));
+
+    let mut project = load(&files);
+    let sheets = [
+        TopLevelSheet { uuid: uuid(0x40), name: "First".into(), filename: "a.kicad_sch".into() },
+        TopLevelSheet { uuid: uuid(0x50), name: "Second".into(), filename: "a.kicad_sch".into() },
+    ];
+    assert_eq!(project.top_level_sheets(), sheets);
+    project.normalize();
+    assert_eq!(project.file.top_level_sheets(), sheets);
+    assert_eq!(project.top_level_sheets(), sheets);
+}
+
+#[test]
+fn groups_keep_unreadable_members() {
+    let body = format!(
+        "(junction (at 1 1) (diameter 0) (color 0 0 0 0) (uuid \"{}\") (bogus))
+         (junction (at 2 2) (diameter 0) (color 0 0 0 0) (uuid \"{}\"))
+         (group \"\" (uuid \"{}\") (members \"{}\" \"{}\" \"{}\"))
+         {}",
+        u(0x31),
+        u(0x32),
+        u(0x33),
+        u(0x31),
+        u(0x32),
+        u(0x34),
+        root_pages("1"),
+    );
+
+    let mut files = MemoryFiles::new();
+    files.insert("demo.kicad_pro", r#"{"meta": {"filename": "demo.kicad_pro", "version": 3}}"#);
+    files.insert("demo.kicad_sch", schematic(1, &body));
+
+    let options = LoadOptions::default().lenient(true);
+    let mut project = Project::load(&files, "demo.kicad_pro", &options).unwrap();
+    let schematic = &project.schematics["demo.kicad_sch"];
+    assert!(matches!(schematic.items[0], Item::Invalid(_)), "{:?}", schematic.items[0]);
+
+    // The missing item is dropped; the unreadable one is kept, as it is written back.
+    project.normalize();
+    let members = project.schematics["demo.kicad_sch"].items.iter().find_map(|item| match item {
+        Item::Group(group) => Some(group.members.clone()),
+        _ => None,
+    });
+    assert_eq!(members, Some(vec![uuid(0x31), uuid(0x32)]));
+}
+
+#[test]
+fn project_extension_ignores_case() {
+    let mut files = MemoryFiles::new();
+    files.insert("demo.KICAD_PRO", r#"{"meta": {"filename": "demo.kicad_pro", "version": 3}}"#);
+    files.insert("demo.kicad_sch", schematic(1, &root_pages("1")));
+
+    let project = Project::load(&files, "demo.KICAD_PRO", &LoadOptions::default()).unwrap();
+    assert_eq!(project.name, "demo");
+    assert_eq!(project.problems, []);
+    assert_eq!(project.hierarchy.len(), 1);
+}

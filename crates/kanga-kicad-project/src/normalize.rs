@@ -92,23 +92,18 @@ impl Project {
         // KiCad drops the ones that did not load; here they keep their recorded entries, in place,
         // so that saving a project whose root is missing or unreadable does not forget it.
         let directory = files::parent(&self.file_path).to_owned();
+        // Each entry keeps its own UUID and name, even where two name the same file.
         let recorded = self.file.top_level_sheets();
-        let loaded: BTreeMap<String, TopLevelSheet> = self
-            .top_level_sheets()
-            .into_iter()
-            .map(|sheet| (sheet.filename.clone(), sheet))
-            .collect();
-        let sheets: Vec<TopLevelSheet> = self
-            .top_level
-            .iter()
-            .enumerate()
-            .filter_map(|(i, file)| {
+        let sheets: Vec<TopLevelSheet> = (0..self.top_level.len())
+            .filter_map(|i| {
                 let entry = recorded.get(i);
-                let Some(sheet) = loaded.get(file) else { return entry.cloned() };
-                let filename = files::relative_to(&directory, file)
+                let Some(sheet) = self.top_level_sheet(i, &recorded) else {
+                    return entry.cloned();
+                };
+                let filename = files::relative_to(&directory, &sheet.filename)
                     .or_else(|| entry.map(|e| e.filename.clone()))
-                    .unwrap_or_else(|| file.clone());
-                Some(TopLevelSheet { filename, ..sheet.clone() })
+                    .unwrap_or(sheet.filename.clone());
+                Some(TopLevelSheet { filename, ..sheet })
             })
             .collect();
 
@@ -217,7 +212,25 @@ impl Project {
 }
 
 fn normalize_schematic(schematic: &mut Schematic, ordinal: Option<&InstancePath>, ctx: &Context) {
-    let uuids: BTreeSet<Uuid> = schematic.items.iter().filter_map(Item::uuid).copied().collect();
+    // An item that could not be read is still written back, so a group keeps it if its UUID can
+    // be found.
+    let uuids: BTreeSet<Uuid> = schematic
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Invalid(invalid) => invalid
+                .value
+                .as_list()?
+                .child("uuid")?
+                .args()
+                .first()?
+                .as_atom()?
+                .text()
+                .parse()
+                .ok(),
+            item => item.uuid().copied(),
+        })
+        .collect();
 
     for item in &mut schematic.items {
         match item {

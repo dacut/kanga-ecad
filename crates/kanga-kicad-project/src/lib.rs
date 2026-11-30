@@ -211,7 +211,15 @@ impl Project {
     ) -> Result<Self, LoadError> {
         let project_path = files::normalize(project_path);
         let file_name = project_path.rsplit('/').next().unwrap_or(&project_path);
-        let name = file_name.strip_suffix(".kicad_pro").unwrap_or(file_name).to_owned();
+        // The extension is matched ignoring case, as packages and directories accept it.
+        let name = file_name
+            .len()
+            .checked_sub(".kicad_pro".len())
+            .filter(|&at| {
+                file_name.is_char_boundary(at) && file_name[at..].eq_ignore_ascii_case(".kicad_pro")
+            })
+            .map_or(file_name, |at| &file_name[..at])
+            .to_owned();
         let directory = files::parent(&project_path).to_owned();
 
         let mut project = Self {
@@ -296,19 +304,19 @@ impl Project {
     /// nil, the schematic's own.
     pub fn top_level_sheets(&self) -> Vec<TopLevelSheet> {
         let recorded = self.file.top_level_sheets();
+        (0..self.top_level.len()).filter_map(|i| self.top_level_sheet(i, &recorded)).collect()
+    }
 
-        self.top_level
-            .iter()
-            .enumerate()
-            .filter_map(|(i, file)| {
-                let schematic = self.schematics.get(file)?;
-                let entry = recorded.get(i);
-                let uuid =
-                    entry.map(|e| e.uuid).filter(|uuid| !uuid.is_nil()).unwrap_or(schematic.uuid);
-                let name = entry.map_or_else(|| self.name.clone(), |e| e.name.clone());
-                Some(TopLevelSheet { uuid, name, filename: file.clone() })
-            })
-            .collect()
+    /// The `i`th entry of [`top_level`](Self::top_level) as in
+    /// [`top_level_sheets`](Self::top_level_sheets), if its schematic loaded. `recorded` is the
+    /// project file's `top_level_sheets`.
+    fn top_level_sheet(&self, i: usize, recorded: &[TopLevelSheet]) -> Option<TopLevelSheet> {
+        let file = self.top_level.get(i)?;
+        let schematic = self.schematics.get(file)?;
+        let entry = recorded.get(i);
+        let uuid = entry.map(|e| e.uuid).filter(|uuid| !uuid.is_nil()).unwrap_or(schematic.uuid);
+        let name = entry.map_or_else(|| self.name.clone(), |e| e.name.clone());
+        Some(TopLevelSheet { uuid, name, filename: file.clone() })
     }
 
     /// The UUIDs of the top-level sheets, which instance paths of this project start with.
