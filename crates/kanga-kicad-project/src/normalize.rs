@@ -321,10 +321,13 @@ fn normalize_sheet(sheet: &mut Sheet, ctx: &Context) {
 
     for project in std::mem::take(&mut sheet.instances) {
         for instance in project.paths {
-            let Some(&key) = instance.path.0.first() else { continue };
+            // Grouped by the first sheet after any virtual root, as KiCad's paths in memory
+            // leave that out; the paths themselves are kept as written.
+            let stripped = strip_virtual_root(&instance.path);
+            let Some(&key) = stripped.0.first().or(instance.path.0.first()) else { continue };
             let in_project = ctx.in_project(&instance.path);
 
-            if in_project && !ctx.parents.contains(&strip_virtual_root(&instance.path)) {
+            if in_project && !ctx.parents.contains(&stripped) {
                 continue;
             }
 

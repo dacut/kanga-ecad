@@ -587,6 +587,40 @@ fn normalize_sheet_instances() {
 }
 
 #[test]
+fn sheet_instances_group_after_the_virtual_root() {
+    // Both paths start with the virtual root's nil UUID; only the first sheet after it says
+    // which project each is for.
+    let ours = format!("/{}/{}", u(0), u(1));
+    let foreign = format!("/{}/{}", u(0), u(0x99));
+    let root = format!(
+        "{}{}",
+        sheet(0xa, 10, "A", "a.kicad_sch", &[("demo", &ours, "2"), ("x", &foreign, "6")]),
+        root_pages("1"),
+    );
+
+    let mut files = MemoryFiles::new();
+    files.insert("demo.kicad_pro", "{}");
+    files.insert("demo.kicad_sch", schematic(1, &root));
+    files.insert("a.kicad_sch", schematic(2, ""));
+
+    // Saved and opened again, the foreign instance keeps its project and page.
+    for _ in 0..2 {
+        let mut project = load(&files);
+        project.normalize();
+        project.save(&mut files).unwrap();
+
+        let sheet = project.schematics["demo.kicad_sch"].sheets().next().unwrap().clone();
+        let grouped: Vec<(&str, Vec<&str>)> = sheet
+            .instances
+            .iter()
+            .map(|p| (p.name.as_str(), p.paths.iter().map(|i| i.page.as_str()).collect()))
+            .collect();
+        assert_eq!(grouped, [("demo", vec!["2"]), ("x", vec!["6"])]);
+        assert_eq!(sheet.instances[1].paths[0].path, path(&[0, 0x99]));
+    }
+}
+
+#[test]
 fn normalize_project_file() {
     let aliases = "(bus_alias \"DATA\" (members \"D0\" \"D1\"))";
     let child = "(bus_alias \"DATA\" (members \"X\")) (bus_alias \"ADDR\" (members \"A0\"))";
