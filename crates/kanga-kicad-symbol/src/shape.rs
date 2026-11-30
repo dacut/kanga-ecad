@@ -260,10 +260,14 @@ fn finish_list(
 
 /// A circular arc through three points: `(arc (start ...) (mid ...) (end ...) ...)`.
 ///
-/// The points are kept as written. When loading, KiCad recomputes the arc from them and may swap
-/// the ends to match its winding, turn a straight "arc" into a line, or, for files at version
-/// `20230121` or earlier, replace an arc spanning more than 180° with its complement. None of
-/// that is applied here; files saved by KiCad are already normalized.
+/// For files at version `20230121` or earlier, KiCad's correction of arcs in symbols is applied
+/// when reading (an arc spanning more than 180° becomes its complement, and one spanning exactly
+/// 180° is narrowed to 179.5°), since files are written in the current format, which KiCad reads
+/// without it. Arcs drawn on a schematic sheet are not corrected, as in KiCad.
+///
+/// Otherwise the points are kept as written. When loading, KiCad also recomputes the arc from
+/// them, and may swap the ends to match its winding or turn a straight "arc" into a line; that is
+/// not applied here, as files saved by KiCad are already normalized.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Arc {
     /// The start point.

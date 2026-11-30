@@ -22,12 +22,15 @@
 //!
 //! - Order is kept as read. KiCad sorts symbols, fields, and drawing items when it saves;
 //!   [`SymbolLib::sort_like_kicad`] applies its symbol order.
-//! - Arc points are kept as written; KiCad's load-time arc normalization is not applied (see
-//!   [`Arc`]).
+//! - Arc points are kept as written, apart from KiCad's correction of arcs in files at version
+//!   `20230121` or earlier, which is applied (see [`Arc`]). KiCad's other load-time arc
+//!   normalizations are not.
 //! - A symbol that cannot be read fails the whole file with [`SymbolLib::parse`]. KiCad instead
 //!   skips it with a warning and then refuses to save the library, since saving would lose it.
 //!   [`SymbolLib::parse_lenient`] does better: it keeps such symbols as written, reports them in
 //!   [`SymbolLib::invalid`], and writes them back unchanged, so the library stays safe to save.
+//!   (A library older than [`SYMBOLS_UNCHANGED_SINCE`] cannot be saved with such symbols, which
+//!   could read differently in the current format.)
 //! - Libraries stored as a directory of `.kicad_sym` files are not handled; read each file.
 
 mod escape;
