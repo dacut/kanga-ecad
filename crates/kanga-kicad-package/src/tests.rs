@@ -148,6 +148,20 @@ fn plain_archives_open() {
     assert_eq!(package.load_project(&LoadOptions::default()).unwrap_err(), PackageError::NoProject);
     package.set_project_path("b.kicad_pro").unwrap();
     assert_eq!(package.load_project(&LoadOptions::default()).unwrap().name, "b");
+
+    // The project file's extension is matched ignoring case, as packing does.
+    let archive: ZipArchive = [
+        ZipEntry::new("demo.KICAD_PRO", PROJECT.as_bytes()),
+        ZipEntry::new("demo.kicad_sch", root().as_bytes()),
+        ZipEntry::new("sub/child.kicad_sch", schematic(SUB_UUID, "").as_bytes()),
+        ZipEntry::new(".kicad_pro", b"{}"),
+    ]
+    .into_iter()
+    .collect();
+    let package = Package::from_bytes(&archive.to_bytes().unwrap()).unwrap();
+    assert_eq!(package.project_path(), Some("demo.KICAD_PRO"));
+    let project = package.load_project(&LoadOptions::default()).unwrap();
+    assert_eq!((project.name.as_str(), project.hierarchy.len()), ("demo", 2));
 }
 
 #[test]
@@ -163,6 +177,13 @@ fn other_media_types_are_refused() {
     );
 
     assert!(matches!(Package::from_bytes(b"not a zip"), Err(PackageError::Zip(ZipError::NotZip))));
+
+    let huge = vec![b' '; 1 << 20];
+    let archive: ZipArchive = [ZipEntry::new("mimetype", &huge)].into_iter().collect();
+    assert!(matches!(
+        Package::from_bytes(&archive.to_bytes().unwrap()),
+        Err(PackageError::WrongMediaType(_))
+    ));
 
     let newer = r#"{"format": 99, "files": []}"#;
     let archive: ZipArchive =
@@ -250,6 +271,16 @@ fn manifest_problems() {
     archive.insert(ZipEntry::new("META-INF/manifest.json", listed.as_bytes()));
     let package = Package::from_bytes(&archive.to_bytes().unwrap()).unwrap();
     assert_eq!(package.problems(), []);
+
+    // A manifest too large to read safely is ignored, though it compresses small.
+    let mut archive = ZipArchive::read(&bytes).unwrap();
+    let huge = format!(r#"{{"format": 1, "files": []}}{}"#, " ".repeat(17 << 20));
+    archive.insert(ZipEntry::new("META-INF/manifest.json", huge.as_bytes()));
+    let bytes = archive.to_bytes().unwrap();
+    assert!(bytes.len() < 1 << 20);
+    let package = Package::from_bytes(&bytes).unwrap();
+    assert!(matches!(package.problems(), [PackageProblem::InvalidManifest(_)]));
+    assert_eq!(package.project_path(), Some("demo.kicad_pro"));
 }
 
 #[test]

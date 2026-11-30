@@ -81,6 +81,14 @@ pub const MEDIA_TYPE: &str = "application/vnd.kanga.kicad-project+zip";
 /// The file name extension for packages (KiCad/Kanga Project ZIP), without the dot.
 pub const EXTENSION: &str = "kpz";
 
+/// The largest `mimetype` entry read when opening a package. Larger ones are not a package's.
+const MAX_MIMETYPE_SIZE: u64 = 1024;
+
+/// The largest manifest read when opening a package (room for some 200,000 paths), so that a
+/// small, highly compressed archive cannot take much memory before its entries can be looked
+/// at. A larger manifest is reported as invalid and ignored.
+const MAX_MANIFEST_SIZE: u64 = 16 << 20;
+
 /// A project's files in one ZIP container.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Package {
@@ -132,6 +140,10 @@ impl Package {
                     continue;
                 }
 
+                if entry.size() > MAX_MIMETYPE_SIZE {
+                    return Err(PackageError::WrongMediaType(format!("<{} bytes>", entry.size())));
+                }
+
                 let data = entry.data().map_err(|error| PackageError::Corrupt { path, error })?;
                 let media_type = String::from_utf8_lossy(&data).trim().to_owned();
 
@@ -147,9 +159,10 @@ impl Package {
                     continue;
                 }
 
-                let parsed = entry
-                    .data()
-                    .map_err(|e| e.to_string())
+                let parsed = Some(entry.size())
+                    .filter(|&size| size <= MAX_MANIFEST_SIZE)
+                    .ok_or_else(|| format!("larger than {MAX_MANIFEST_SIZE} bytes"))
+                    .and_then(|_| entry.data().map_err(|e| e.to_string()))
                     .and_then(|data| String::from_utf8(data).map_err(|e| e.to_string()))
                     .and_then(|text| Manifest::parse(&text));
 
@@ -210,10 +223,17 @@ impl Package {
         Ok(package)
     }
 
-    /// The only project file among the shallowest ones, if there is exactly one.
+    /// The only project file among the shallowest ones, if there is exactly one. The extension
+    /// is matched ignoring case, as packing a directory does.
     fn find_project(&mut self) -> Option<String> {
-        let projects: Vec<&String> =
-            self.files.keys().filter(|path| path.ends_with(".kicad_pro")).collect();
+        let is_project = |path: &&String| {
+            path.rsplit_once('.').is_some_and(|(stem, extension)| {
+                !stem.ends_with('/')
+                    && !stem.is_empty()
+                    && extension.eq_ignore_ascii_case("kicad_pro")
+            })
+        };
+        let projects: Vec<&String> = self.files.keys().filter(is_project).collect();
         let depth = |path: &str| path.matches('/').count();
         let shallowest = projects.iter().map(|path| depth(path)).min()?;
         let candidates: Vec<String> =
