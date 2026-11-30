@@ -33,7 +33,7 @@ pub enum ShapeKind {
     /// `(ellipse ...)` or `(ellipse_arc ...)`.
     Ellipse(Ellipse),
 
-    /// `(polyline ...)` with more than two points.
+    /// `(polyline ...)` with more than two points. Fewer cannot be written.
     Polyline(Polyline),
 
     /// `(rectangle ...)`.
@@ -138,9 +138,21 @@ pub(crate) fn fix_outline_fill(style: &mut ShapeStyle) {
 }
 
 /// Writes the shape as KiCad's `saveShape` does: the UUID (unless nil) and lock go after the
-/// fill, before custom properties.
+/// fill, before custom properties. A polyline with fewer than three points is an error, since it
+/// would not read back as a shape; a two-point one is a [`Line`](crate::Line) of kind
+/// [`LineKind::Graphic`](crate::LineKind::Graphic).
 impl ToSexpr for Shape {
     fn to_sexpr(&self, ctx: &Context) -> Result<Value, EncodeError> {
+        if let ShapeKind::Polyline(polyline) = &self.kind
+            && polyline.points.len() < 3
+        {
+            return Err(EncodeError::Invalid(format!(
+                "a polyline shape needs at least three points, not {}; write a two-point one as a \
+                 graphic line",
+                polyline.points.len()
+            )));
+        }
+
         encode_shape(&self.kind, &self.uuid, self.locked, ctx)
     }
 }
@@ -438,6 +450,14 @@ impl ToSexpr for Image {
             list.push(List::named("scale")?.with(Atom::number(format_general(self.scale, 6)?)?));
         }
 
+        // Not written when 1, so anything that would not read back is refused.
+        if self.opacity.is_nan() || self.opacity > 1.0 {
+            return Err(EncodeError::Invalid(format!(
+                "image opacity {} is not a number from 0 to 1",
+                self.opacity
+            )));
+        }
+
         if self.opacity < 1.0 {
             list.push(
                 List::named("opacity")?.with(Atom::number(format_general(self.opacity, 6)?)?),
@@ -536,5 +556,25 @@ mod tests {
         let image = Image::from_sexpr(&value, &CTX).unwrap();
         assert_eq!(image.data, data);
         assert_eq!(image.to_sexpr(&CTX).unwrap(), value);
+
+        for opacity in [f64::NAN, f64::INFINITY, 1.5] {
+            let bad = Image { opacity, ..image.clone() };
+            assert!(matches!(bad.to_sexpr(&CTX), Err(EncodeError::Invalid(_))), "{opacity}");
+        }
+    }
+
+    #[test]
+    fn short_polylines_are_refused() {
+        let src = format!(
+            "(polyline (pts (xy 0 0) (xy 1 1) (xy 2 0)) (stroke (width 0) (type default)) (fill (type none)) {UUID})"
+        );
+        let shape = Shape::from_sexpr(&parse(&src).unwrap(), &CTX).unwrap();
+
+        for len in 0..3 {
+            let mut short = shape.clone();
+            let ShapeKind::Polyline(polyline) = &mut short.kind else { unreachable!() };
+            polyline.points.truncate(len);
+            assert!(matches!(short.to_sexpr(&CTX), Err(EncodeError::Invalid(_))), "{len}");
+        }
     }
 }
