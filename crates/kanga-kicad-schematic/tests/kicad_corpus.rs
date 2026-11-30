@@ -82,7 +82,8 @@ fn schematics() {
     let (mut parsed, mut too_old, mut exact, mut items) = (0, 0, 0, 0);
 
     for path in &paths {
-        let name = path.strip_prefix(&kicad).unwrap().display().to_string();
+        let relative = path.strip_prefix(&kicad).unwrap();
+        let name = relative.display().to_string();
         let Ok(source) = fs::read_to_string(path) else { continue };
         let version =
             parse_document(&source).ok().and_then(|d| d.values().next().and_then(version_of));
@@ -92,7 +93,8 @@ fn schematics() {
             continue;
         }
 
-        if DAMAGED.contains(&name.as_str()) {
+        // Compared as paths, so that `/` matches Windows' `\`.
+        if DAMAGED.iter().any(|damaged| relative == Path::new(damaged)) {
             assert!(Schematic::parse(&source).is_err(), "{name}: damaged file was read strictly");
             let lenient = Schematic::parse_lenient(&source).unwrap();
             assert!(lenient.invalid_items().count() > 0, "{name}: nothing was set aside");
