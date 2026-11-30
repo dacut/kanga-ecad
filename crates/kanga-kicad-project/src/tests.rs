@@ -701,3 +701,70 @@ fn project_extension_ignores_case() {
     assert_eq!(project.problems, []);
     assert_eq!(project.hierarchy.len(), 1);
 }
+
+#[test]
+fn roots_sharing_a_file_share_a_stable_page() {
+    let project_file = format!(
+        r#"{{"schematic": {{"top_level_sheets": [
+            {{"filename": "a.kicad_sch", "name": "First", "uuid": "{}"}},
+            {{"filename": "a.kicad_sch", "name": "Second", "uuid": "{}"}}
+        ]}}}}"#,
+        u(0x40),
+        u(0x50)
+    );
+
+    let mut files = MemoryFiles::new();
+    files.insert("demo.kicad_pro", project_file);
+    files.insert("a.kicad_sch", schematic(0x10, &root_pages("1")));
+
+    // Opening, saving, and opening again changes nothing.
+    for _ in 0..3 {
+        let mut project = load(&files);
+        let pages: Vec<&str> = project.hierarchy.iter().map(|p| p.page.as_str()).collect();
+        assert_eq!(pages, ["1", "1"]);
+        project.repair();
+        project.normalize();
+        project.save(&mut files).unwrap();
+    }
+
+    // Unnumbered, they are numbered once.
+    files.insert("a.kicad_sch", schematic(0x10, ""));
+    let project = load(&files);
+    let pages: Vec<&str> = project.hierarchy.iter().map(|p| p.page.as_str()).collect();
+    assert_eq!(pages, ["1", "1"]);
+}
+
+#[test]
+fn legacy_instances_migrate_in_every_root() {
+    // From before 20221002: paths leave out the root, and the root lists every symbol's
+    // reference and every sheet's page. The second root is given another UUID by the project
+    // file, and the first does not load.
+    let project_file = format!(
+        r#"{{"schematic": {{"top_level_sheets": [
+            {{"filename": "missing.kicad_sch", "name": "Gone", "uuid": "{}"}},
+            {{"filename": "b.kicad_sch", "name": "Second", "uuid": "{}"}}
+        ]}}}}"#,
+        u(0x40),
+        u(0x50)
+    );
+    let body = format!(
+        "{}(symbol_instances (path \"/{}\" (reference \"R7\") (unit 2)))
+         (sheet_instances (path \"/\" (page \"4\")))",
+        resistor(0x21, "R?", &[]),
+        u(0x21)
+    );
+
+    let mut files = MemoryFiles::new();
+    files.insert("demo.kicad_pro", project_file);
+    files.insert("b.kicad_sch", schematic(0x20, &body).replace("20261123", "20220914"));
+
+    let project = load(&files);
+    assert_eq!(project.hierarchy[0].page, "4");
+    let symbol = &symbols(&project, "b.kicad_sch")[0];
+    assert_eq!(symbol.reference(), Some("R7"));
+    let instance = &symbol.instances.last().unwrap().paths[0];
+    assert_eq!(
+        (&instance.path, instance.reference.as_str(), instance.unit),
+        (&path(&[0x50]), "R7", 2)
+    );
+}

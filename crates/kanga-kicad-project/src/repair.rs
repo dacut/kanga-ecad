@@ -2,8 +2,10 @@
 
 use {
     crate::{Project, SheetPath, hierarchy::strip_virtual_root},
+    kanga_kicad_common::Uuid,
     kanga_kicad_schematic::{
-        InstancePath, Item, PageInstance, ProjectInstances, SheetInstance, SymbolInstance,
+        InstancePath, Item, LegacySymbolInstance, PageInstance, ProjectInstances, SheetInstance,
+        SymbolInstance,
     },
     std::collections::{BTreeMap, BTreeSet},
 };
@@ -20,15 +22,16 @@ impl Project {
     /// `EESCHEMA_HELPERS::LoadSchematic` for the command line). [`load`](Self::load) does this;
     /// call it again after changing the hierarchy if KiCad's view of the result is wanted.
     ///
-    /// - In projects from before KiCad 7, the references and page numbers that the root schematic
-    ///   lists for the whole hierarchy are moved to the symbols and sheets they belong to.
+    /// - In projects from before KiCad 7, the references and page numbers that each root
+    ///   schematic lists for its whole hierarchy are moved to the symbols and sheets they belong
+    ///   to.
     /// - Every placed symbol gets an instance for each use of its sheet, copied from one it has
     ///   (preferring this project's) or else from its `Reference` field and unit.
     /// - Instances recorded for this project (by name) that are not for a use of the sheet the
     ///   item is on are dropped.
     /// - If no sheet has a page number, the pages are numbered from 1 in hierarchy order;
     ///   otherwise sheets without a number, or repeating an earlier sheet's, get the lowest
-    ///   unused one.
+    ///   unused one. Top-level sheets using the same file share its page number.
     ///
     /// The hierarchy is then rebuilt.
     pub fn repair(&mut self) {
@@ -40,51 +43,86 @@ impl Project {
         self.rebuild_hierarchy();
     }
 
-    /// `SCH_SHEET_LIST::UpdateSymbolInstanceData` and `UpdateSheetInstanceData`, for the root
-    /// schematic (the first top-level sheet).
+    /// `SCH_SHEET_LIST::UpdateSymbolInstanceData` and `UpdateSheetInstanceData`, for each
+    /// top-level sheet that loaded, within its own hierarchy.
+    ///
+    /// KiCad migrates only the first top-level sheet's lists, and matches them by the file's
+    /// UUID rather than the sheet's, so a later root's, or one the project file gives another
+    /// UUID, would lose its references, units, and page numbers.
     fn migrate_legacy_instances(&mut self) {
-        let Some(root_file) = self.top_level.first() else { return };
-        let Some(root) = self.schematics.get_mut(root_file) else { return };
-        let (version, root_uuid) = (root.version, root.uuid);
+        let recorded = self.file.top_level_sheets();
+        let roots: Vec<(String, Uuid)> = (0..self.top_level.len())
+            .filter_map(|i| self.top_level_sheet(i, &recorded))
+            .map(|sheet| (sheet.filename, sheet.uuid))
+            .collect();
 
-        let with_root = |path: &InstancePath| {
-            let mut full = vec![root_uuid];
-            full.extend_from_slice(&path.0);
-            InstancePath(full)
-        };
+        let mut legacy_symbols: BTreeMap<InstancePath, LegacySymbolInstance> = BTreeMap::new();
+        let mut legacy_pages: Vec<PageInstance> = Vec::new();
 
-        let legacy_symbols =
-            if version < SYMBOL_INSTANCES_IN_SYMBOLS { root.symbol_instances.take() } else { None };
+        for (file, root_uuid) in &roots {
+            let Some(root) = self.schematics.get(file) else { continue };
+            let version = root.version;
+            let with_root = |path: &InstancePath| {
+                let mut full = vec![*root_uuid];
+                full.extend_from_slice(&path.0);
+                InstancePath(full)
+            };
 
-        let legacy_pages: Vec<PageInstance> = if version < SHEET_INSTANCES_IN_SHEETS {
-            root.sheet_instances
-                .take()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|mut instance| {
+            if version < SYMBOL_INSTANCES_IN_SYMBOLS {
+                for instance in root.symbol_instances.iter().flatten() {
+                    legacy_symbols.entry(with_root(&instance.path)).or_insert(instance.clone());
+                }
+            }
+
+            if version < SHEET_INSTANCES_IN_SHEETS {
+                for instance in root.sheet_instances.iter().flatten() {
                     // Before 20221002 the paths leave out the root. An empty path is the root's
-                    // own page in any version; KiCad loses it for files from 20221002 to 20221109,
-                    // and keeping it also leaves a second repair with nothing to change.
-                    if version < SYMBOL_INSTANCES_IN_SYMBOLS || instance.path.is_empty() {
-                        instance.path = with_root(&instance.path);
-                    }
-                    instance
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+                    // own page in any version; KiCad loses it for files from 20221002 to
+                    // 20221109, and keeping it also leaves a second repair with nothing to
+                    // change. Otherwise the path starts with the file's UUID, which stands for
+                    // the root sheet.
+                    let path = if version < SYMBOL_INSTANCES_IN_SYMBOLS || instance.path.is_empty()
+                    {
+                        with_root(&instance.path)
+                    } else {
+                        let mut path = instance.path.clone();
 
-        if legacy_symbols.is_none() && legacy_pages.is_empty() {
+                        if let Some(first) = path.0.first_mut()
+                            && *first == root.uuid
+                        {
+                            *first = *root_uuid;
+                        }
+
+                        path
+                    };
+
+                    legacy_pages.push(PageInstance { path, page: instance.page.clone() });
+                }
+            }
+        }
+
+        // The lists are consumed once every root sharing their file has read them.
+        for (file, _) in &roots {
+            let Some(root) = self.schematics.get_mut(file) else { continue };
+
+            if root.version < SYMBOL_INSTANCES_IN_SYMBOLS {
+                root.symbol_instances = None;
+            }
+
+            if root.version < SHEET_INSTANCES_IN_SHEETS {
+                root.sheet_instances = None;
+            }
+        }
+
+        if legacy_symbols.is_empty() && legacy_pages.is_empty() {
             return;
         }
 
         self.rebuild_hierarchy();
         let hierarchy = self.hierarchy.clone();
 
-        if let Some(legacy) = legacy_symbols {
-            let legacy: BTreeMap<InstancePath, _> =
-                legacy.into_iter().map(|instance| (with_root(&instance.path), instance)).collect();
+        if !legacy_symbols.is_empty() {
+            let legacy = &legacy_symbols;
 
             for sheet_path in &hierarchy {
                 let Some(schematic) = self.schematics.get_mut(&sheet_path.file) else { continue };
@@ -189,8 +227,18 @@ impl Project {
     }
 
     /// `SCH_SHEET_LIST::SetInitialPageNumbers` and `RepairPageNumbers`.
+    ///
+    /// Top-level sheets using the same file keep their page in that file, so they share one
+    /// page number: only the first in page order is numbered. (KiCad numbers each, but writes
+    /// the file once, so the numbers change each time the project is opened and saved.)
     fn repair_page_numbers(&mut self) {
-        let hierarchy = self.hierarchy.clone();
+        let mut root_files = BTreeSet::new();
+        let hierarchy: Vec<SheetPath> = self
+            .hierarchy
+            .iter()
+            .filter(|path| path.path.0.len() != 1 || root_files.insert(path.file.as_str()))
+            .cloned()
+            .collect();
 
         if hierarchy.iter().all(|path| path.page.is_empty()) {
             for (i, path) in hierarchy.iter().enumerate() {
