@@ -441,6 +441,14 @@ impl FromSexpr for PlacedSymbol {
 /// Writes `(symbol ...)` as KiCad's `saveSymbol` does.
 impl ToSexpr for PlacedSymbol {
     fn to_sexpr(&self, ctx: &Context) -> Result<Value, EncodeError> {
+        // What reading accepts, so that the symbol can be read back.
+        if !matches!(self.rotation, 0 | 90 | 180 | 270) {
+            return Err(EncodeError::Invalid(format!(
+                "symbol rotation {} is not 0, 90, 180, or 270",
+                self.rotation
+            )));
+        }
+
         let mut list = List::named("symbol")?;
 
         if let Some(lib_name) = &self.lib_name {
@@ -554,6 +562,13 @@ mod tests {
         assert_eq!(symbol.pins[1].alternate.as_deref(), Some("ALT"));
         assert!(symbol.instances[0].paths[0].variants["Lite"].dnp);
         assert_eq!(symbol.to_sexpr(&CTX).unwrap(), value);
+    }
+
+    #[test]
+    fn unreadable_rotations_are_not_written() {
+        let mut symbol = PlacedSymbol::from_sexpr(&parse(SRC).unwrap(), &CTX).unwrap();
+        symbol.rotation = 45;
+        assert!(matches!(symbol.to_sexpr(&CTX), Err(EncodeError::Invalid(_))));
     }
 
     #[test]

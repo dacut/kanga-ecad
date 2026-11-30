@@ -138,7 +138,15 @@ impl FromSexpr for SheetPin {
 }
 
 impl ToSexpr for SheetPin {
+    /// Fails for a shape that only directive labels have, which a sheet pin cannot be read with.
     fn to_sexpr(&self, ctx: &Context) -> Result<Value, EncodeError> {
+        if !self.shape.is_electrical() {
+            return Err(EncodeError::Invalid(format!(
+                "sheet pin {:?} has a shape only directive labels have ({:?})",
+                self.name, self.shape
+            )));
+        }
+
         let mut at = List::named("at")?;
         self.position.encode_into(&mut at, ctx)?;
         at.push(Atom::from(self.side.degrees()));
@@ -470,6 +478,17 @@ mod tests {
         assert_eq!(sheet.name(), Some("Power"));
         assert_eq!(sheet.pins[0].side, SheetSide::Left);
         assert_eq!(sheet.to_sexpr(&CTX).unwrap(), value);
+    }
+
+    #[test]
+    fn directive_shapes_are_not_written_for_sheet_pins() {
+        let src = r#"(pin "CLK" input (at 50 30 180) (uuid "00000000-0000-0000-0000-000000000001")
+            (effects (font (size 1.27 1.27)) (justify left)))"#;
+        let mut pin = SheetPin::from_sexpr(&parse(src).unwrap(), &CTX).unwrap();
+        assert!(pin.to_sexpr(&CTX).is_ok());
+
+        pin.shape = LabelShape::Round;
+        assert!(matches!(pin.to_sexpr(&CTX), Err(EncodeError::Invalid(_))));
     }
 
     #[test]
