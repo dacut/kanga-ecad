@@ -13,3 +13,4 @@ version = "0.1.0"
 
 [workspace.dependencies]
 kanga-kicad-sexpr = { path = "crates/kanga-kicad-sexpr", version = "0.1.0" }
+kanga-kicad-common = { path = "crates/kanga-kicad-common", version = "0.1.0" }

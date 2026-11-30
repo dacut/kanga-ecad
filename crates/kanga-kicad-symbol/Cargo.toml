@@ -1,0 +1,16 @@
+[package]
+name = "kanga-kicad-symbol"
+description = "Reading and writing KiCad symbol libraries (.kicad_sym)"
+keywords = ["kicad", "eda", "schematic", "symbol"]
+categories = ["parser-implementations"]
+authors.workspace = true
+edition.workspace = true
+homepage.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[dependencies]
+kanga-kicad-common.workspace = true
+kanga-kicad-sexpr.workspace = true
