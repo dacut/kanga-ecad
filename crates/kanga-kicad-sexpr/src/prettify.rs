@@ -15,6 +15,14 @@
 //!   the token. KiCad also counts backslashes (to recognize `\"`) across token boundaries.
 //! - A line never wraps just before a bare token starting with `#`, which would then read back as
 //!   a comment.
+//! - `#` comments are recognized where the parser recognizes them: at the start of a line, at any
+//!   depth. KiCad recognizes them only outside lists, and only when its output is at the start of
+//!   a line, so a comment inside a list became tokens (or, with a parenthesis in it, unbalanced
+//!   the text), and one after a top-level value was joined onto that value's line. Here comments
+//!   inside lists are dropped, as the parser drops them, and those outside lists are kept on lines
+//!   of their own.
+//! - Bare tokens outside lists stay apart. KiCad drops all whitespace outside lists, which would
+//!   join `a b` into `ab`.
 //! - KiCad treats a `#` after a raw newline inside a top-level quoted string as the start of a
 //!   comment line. Here quoted strings are always copied whole.
 
@@ -54,7 +62,8 @@ const XY_RUN_COLUMN: usize = 99;
 /// - The `)` of a list that spans lines goes on its own line, at the list's indentation.
 /// - Consecutive `(xy ...)` lists share a line until column 99.
 /// - Long runs of tokens wrap after column 72 (but not before a token starting with `#`).
-/// - A `#` comment line before the first list is copied through unchanged.
+/// - A `#` comment line outside any list is copied through unchanged, on a line of its own; one
+///   inside a list is dropped (the parser ignores it).
 /// - The output ends with a newline.
 pub fn prettify(source: &str, mode: FormatMode) -> String {
     let mut layout = Layout::new(source, mode);
@@ -89,6 +98,10 @@ struct Layout<'a> {
 
     /// Inside a library table row opened at this depth.
     lib_row_at: Option<usize>,
+
+    /// Only whitespace has been read since the last line break in the source (or its start), so a
+    /// `#` here starts a comment, as the parser reads it.
+    line_start: bool,
 }
 
 impl<'a> Layout<'a> {
@@ -105,22 +118,25 @@ impl<'a> Layout<'a> {
             after_xy: false,
             compact_at: None,
             lib_row_at: None,
+            line_start: true,
         }
     }
 
     fn run(&mut self) {
         while let Some(&byte) = self.src.as_bytes().get(self.pos) {
-            if byte == b'#' && self.depth == 0 && self.at_line_start() {
+            if is_space(byte) {
+                self.whitespace();
+            } else if byte == b'#' && self.depth == 0 && self.line_start {
                 self.comment();
-                continue;
-            }
+            } else {
+                self.line_start = false;
 
-            match byte {
-                _ if is_space(byte) => self.whitespace(),
-                b'(' => self.open(),
-                b')' => self.close(),
-                b'"' => self.quoted(),
-                _ => self.token(),
+                match byte {
+                    b'(' => self.open(),
+                    b')' => self.close(),
+                    b'"' => self.quoted(),
+                    _ => self.token(),
+                }
             }
         }
 
@@ -148,26 +164,64 @@ impl<'a> Layout<'a> {
         self.pos = end;
     }
 
-    /// A `#` line outside any list: copied as is, through the end of the line.
+    /// A `#` line outside any list: copied as is, through the end of the line, on a line of its
+    /// own.
     fn comment(&mut self) {
+        if !self.at_line_start() {
+            self.out.push('\n');
+        }
+
         let rest = &self.src[self.pos..];
         let line_len = rest.find('\n').unwrap_or(rest.len());
         self.out.push_str(&rest[..line_len]);
         self.out.push('\n');
         self.pos += (line_len + 1).min(rest.len());
+        self.line_start = true;
     }
 
-    /// A run of whitespace between tokens: dropped, or replaced by one space or a line break.
+    /// A run of whitespace between tokens, with any comment lines inside a list (which the
+    /// parser discards): dropped, or replaced by one space or a line break.
     fn whitespace(&mut self) {
-        let rest = &self.src[self.pos..];
-        let run = rest.bytes().position(|b| !is_space(b)).unwrap_or(rest.len());
-        self.pos += run;
+        let bytes = self.src.as_bytes();
 
-        // Never needed at the top level, after `(`, or before a parenthesis (`(` starts its own
-        // line or is preceded by a space where needed; `)` closes up).
-        let next = self.src.as_bytes().get(self.pos).copied();
+        loop {
+            while let Some(&b) = bytes.get(self.pos)
+                && is_space(b)
+            {
+                self.line_start |= b == b'\n';
+                self.pos += 1;
+            }
 
-        if self.depth == 0 || self.last == b'(' || matches!(next, Some(b'(' | b')')) {
+            if self.depth > 0 && self.line_start && bytes.get(self.pos) == Some(&b'#') {
+                let rest = &bytes[self.pos..];
+                self.pos += rest.iter().position(|&b| b == b'\n').unwrap_or(rest.len());
+                continue;
+            }
+
+            break;
+        }
+
+        // Never needed after `(`, or before a parenthesis (`(` starts its own line or is preceded
+        // by a space where needed; `)` closes up).
+        let next = bytes.get(self.pos).copied();
+
+        if self.last == b'('
+            || matches!(next, Some(b'(' | b')'))
+            || (self.depth == 0 && next.is_none())
+        {
+            return;
+        }
+
+        // Outside lists, only bare tokens need separating (a comment gets a line of its own).
+        if self.depth == 0 {
+            if !self.at_line_start()
+                && !self.out.ends_with(')')
+                && !(self.line_start && next == Some(b'#'))
+            {
+                self.out.push(' ');
+                self.column += 1;
+            }
+
             return;
         }
 
@@ -338,6 +392,64 @@ mod tests {
         let out = normal(&format!("(group{tokens})"));
         assert!(out.lines().count() > 2, "{out}");
         assert!(out.ends_with("\n)\n"), "{out}");
+    }
+
+    #[test]
+    fn comments_as_the_parser_reads_them() {
+        // Inside a list, a comment is dropped, keeping the tokens around it apart.
+        assert_eq!(normal("(a\n# ignored\nb)"), "(a b)\n");
+        assert_eq!(normal("(a\n  # indented (x \"y\n  b)"), "(a b)\n");
+        assert_eq!(normal("(a (b)\n\t# c\n)"), "(a\n\t(b)\n)\n");
+
+        // Outside lists, it keeps a line of its own.
+        assert_eq!(normal("(a)\n# top comment\n(b)"), "(a)\n# top comment\n(b)\n");
+        assert_eq!(normal("x\n  # indented\n# next\ny"), "x\n# indented\n# next\ny\n");
+
+        // A `#` that does not start a line is a token.
+        assert_eq!(normal("(a #b)"), "(a #b)\n");
+        assert_eq!(normal("(a) #b"), "(a)#b\n");
+    }
+
+    #[test]
+    fn top_level_tokens_stay_apart() {
+        assert_eq!(normal("a b"), "a b\n");
+        assert_eq!(normal("a \"x\" (b) c"), "a \"x\"\n(b)c\n");
+    }
+
+    /// Laying out text never changes what the parser reads from it.
+    #[test]
+    fn preserves_what_parses() {
+        let items = |source: &str| -> Vec<String> {
+            crate::parse_document(source)
+                .unwrap()
+                .items
+                .iter()
+                .map(|item| match item {
+                    crate::Item::Value(v) => v.to_string(),
+                    crate::Item::Comment(c) => format!("#{}", c.text()),
+                })
+                .collect()
+        };
+
+        let long = "s".repeat(72);
+        let sources = [
+            "(a\n# ignored\nb)".to_owned(),
+            "(a\n  # indented (x\n  b)".to_owned(),
+            "# header\r\n(rule a\n  # inner\n  (x))\n# between\n(rule b) #sym\n".to_owned(),
+            "a b \"c  d\" e\"f g".to_owned(),
+            format!("(a {long} #notcomment (b {long} #x #y))"),
+            "(a\"b \"x  y\" b\"c  d\"e \"f\\\\\" \"g\\\"h\")".to_owned(),
+            "(a\0b\t\r\n c)".to_owned(),
+        ];
+
+        for mode in
+            [FormatMode::Normal, FormatMode::CompactTextProperties, FormatMode::LibraryTable]
+        {
+            for source in &sources {
+                let out = prettify(source, mode);
+                assert_eq!(items(&out), items(source), "{source:?} became {out:?}");
+            }
+        }
     }
 
     #[test]
