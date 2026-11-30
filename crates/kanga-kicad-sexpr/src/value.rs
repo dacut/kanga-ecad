@@ -42,14 +42,22 @@ impl Document {
     /// written on the line of the value before it. With no value before it on its line (it is
     /// first, or follows a comment), it cannot be written, and this returns
     /// [`BuildError::CommentLikeSymbol`].
+    ///
+    /// In [`FormatMode::LibraryTable`], text is read with
+    /// [`StringSyntax::LibraryTable`](crate::StringSyntax::LibraryTable), which has no comments: a
+    /// `#` symbol is written like any other, and a comment cannot be written
+    /// ([`BuildError::CommentInLibraryTable`]).
     pub fn to_kicad_string(&self, mode: FormatMode) -> Result<String, BuildError> {
+        let comments = mode != FormatMode::LibraryTable;
         let mut out = String::new();
         let mut after_value = false;
 
         for item in &self.items {
             match item {
                 Item::Value(Value::Atom(atom))
-                    if atom.kind() == AtomKind::Symbol && atom.text().starts_with('#') =>
+                    if comments
+                        && atom.kind() == AtomKind::Symbol
+                        && atom.text().starts_with('#') =>
                 {
                     if !after_value {
                         return Err(BuildError::CommentLikeSymbol(atom.text().to_owned()));
@@ -64,6 +72,9 @@ impl Document {
                 Item::Value(v) => {
                     out.push_str(&v.to_kicad_string(mode));
                     after_value = true;
+                }
+                Item::Comment(c) if !comments => {
+                    return Err(BuildError::CommentInLibraryTable(c.text().to_owned()));
                 }
                 Item::Comment(c) => {
                     out.push('#');
@@ -510,6 +521,27 @@ mod tests {
 
         let reread = crate::parse(&written).unwrap();
         assert_eq!(reread.as_list().unwrap().items[2].as_string(), Some("p  q"));
+    }
+
+    #[test]
+    fn library_tables_have_no_comments() {
+        let table = crate::ParseOptions::new().with_strings(crate::StringSyntax::LibraryTable);
+
+        // `#` is an ordinary token, wherever it is.
+        let document = crate::parse_document_with("# not a comment\n(t #x)", &table).unwrap();
+        let written = document.to_kicad_string(FormatMode::LibraryTable).unwrap();
+        let reread = crate::parse_document_with(&written, &table).unwrap();
+        let values = |d: &Document| d.values().map(Value::to_string).collect::<Vec<_>>();
+        assert_eq!(values(&reread), values(&document));
+        assert_eq!(values(&reread), ["#", "not", "a", "comment", "(t #x)"]);
+
+        // A comment would read back as values, so it cannot be written there.
+        let document = parse_document("# comment\n(t)").unwrap();
+        assert_eq!(
+            document.to_kicad_string(FormatMode::LibraryTable),
+            Err(BuildError::CommentInLibraryTable(" comment".into()))
+        );
+        assert!(document.to_kicad_string(FormatMode::Normal).is_ok());
     }
 
     #[test]
