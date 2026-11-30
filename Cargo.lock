@@ -3,5 +3,23 @@
 version = 4
 
 [[package]]
+name = "kanga-kicad-common"
+version = "0.1.0"
+dependencies = [
+ "kanga-kicad-sexpr",
+]
+
+[[package]]
+name = "kanga-kicad-json"
+version = "0.1.0"
+
+[[package]]
+name = "kanga-kicad-lib-table"
+version = "0.1.0"
+dependencies = [
+ "kanga-kicad-sexpr",
+]
+
+[[package]]
 name = "kanga-kicad-sexpr"
 version = "0.1.0"

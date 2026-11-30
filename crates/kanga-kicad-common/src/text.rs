@@ -1,0 +1,470 @@
+//! Text effects: font, size, justification.
+
+use {
+    crate::{
+        Color, SchCoord,
+        util::{bool_pair, is_before, maybe_absent_bool, pair, symbol},
+    },
+    kanga_kicad_sexpr::{
+        Context, DecodeError, EncodeError, Entry, FileFormat, FromSexpr, List, ListDecoder,
+        ToSexpr, Value,
+    },
+};
+
+/// Files before this version stored bold text's stroke width already multiplied for boldness.
+const BOLD_BASE_WIDTH_VERSION: u32 = 20260826;
+
+/// KiCad's `BOLD_STROKE_MULTIPLIER`.
+const BOLD_STROKE_MULTIPLIER: f64 = 1.6;
+
+/// Text sizes are clamped to 1 µm–250 mm when read (`TEXT_MIN_SIZE_MM`, `TEXT_MAX_SIZE_MM`).
+const MIN_TEXT_SIZE: SchCoord = SchCoord(10);
+const MAX_TEXT_SIZE: SchCoord = SchCoord(2_500_000);
+
+/// Font names KiCad treats as its built-in stroke font.
+const STROKE_FONT_NAMES: [&str; 2] = ["KiCad Font", "Default Font"];
+
+/// Horizontal text alignment.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub enum HorizontalAlign {
+    /// `left`.
+    Left,
+
+    /// Centered (the default; not written).
+    #[default]
+    Center,
+
+    /// `right`.
+    Right,
+}
+
+/// Vertical text alignment.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub enum VerticalAlign {
+    /// `top`.
+    Top,
+
+    /// Centered (the default; not written).
+    #[default]
+    Center,
+
+    /// `bottom`.
+    Bottom,
+}
+
+/// Text justification: `(justify left bottom)`.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub struct Justify {
+    /// Horizontal alignment.
+    pub horizontal: HorizontalAlign,
+
+    /// Vertical alignment.
+    pub vertical: VerticalAlign,
+
+    /// Whether the text is mirrored. KiCad ignores `mirror` in schematics and symbol libraries,
+    /// so it is not read there.
+    pub mirror: bool,
+}
+
+impl Justify {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// A text size. Files write the height first: `(size 1.27 1.27)` is height, then width.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct TextSize {
+    /// Character width.
+    pub width: SchCoord,
+
+    /// Character height.
+    pub height: SchCoord,
+}
+
+impl TextSize {
+    /// KiCad's default text size, 50 mils (1.27 mm) square.
+    pub const DEFAULT: Self =
+        Self { width: SchCoord::from_mils(50), height: SchCoord::from_mils(50) };
+}
+
+impl Default for TextSize {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// Font settings: `(font (face "Arial") (size 1.27 1.27) (thickness 0.254) (bold yes))`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Font {
+    /// The font name; `None` (or empty) for KiCad's built-in stroke font.
+    pub face: Option<String>,
+
+    /// The character size.
+    pub size: TextSize,
+
+    /// The stroke width; zero means automatic.
+    ///
+    /// For bold text this is the base width, which KiCad multiplies when drawing. (Files before
+    /// version `20260826` stored the multiplied width; it is converted when read.)
+    pub thickness: SchCoord,
+
+    /// Bold.
+    pub bold: bool,
+
+    /// Italic.
+    pub italic: bool,
+
+    /// The text color, or `None` for the default.
+    pub color: Option<Color>,
+
+    /// Line spacing, as a multiple of the normal spacing.
+    pub line_spacing: f64,
+}
+
+impl Default for Font {
+    fn default() -> Self {
+        Self {
+            face: None,
+            size: TextSize::DEFAULT,
+            thickness: SchCoord::ZERO,
+            bold: false,
+            italic: false,
+            color: None,
+            line_spacing: 1.0,
+        }
+    }
+}
+
+impl Font {
+    /// Whether the font is KiCad's built-in stroke font (as opposed to an outline font such as a
+    /// TrueType font).
+    pub fn is_stroke_font(&self) -> bool {
+        match self.face.as_deref() {
+            None | Some("") => true,
+            Some(face) => STROKE_FONT_NAMES.contains(&face),
+        }
+    }
+
+    fn decode_into(
+        &mut self,
+        mut d: ListDecoder<'_>,
+        ctx: &Context,
+        clamp_size: bool,
+    ) -> Result<(), DecodeError> {
+        for entry in d.entries() {
+            let entry = entry?;
+
+            match (entry.name(), entry) {
+                ("bold", entry) => self.bold = maybe_absent_bool(entry, true, ctx)?,
+                ("italic", entry) => self.italic = maybe_absent_bool(entry, true, ctx)?,
+                ("face", Entry::List(child)) => self.face = Some(child.single(ctx)?),
+                ("thickness", Entry::List(child)) => self.thickness = child.single(ctx)?,
+                ("line_spacing", Entry::List(child)) => self.line_spacing = child.single(ctx)?,
+                ("color", Entry::List(child)) => self.color = Color::decode_optional(&child, ctx)?,
+
+                ("size", Entry::List(mut child)) => {
+                    let clamp = |size: SchCoord| {
+                        if clamp_size { size.clamp(MIN_TEXT_SIZE, MAX_TEXT_SIZE) } else { size }
+                    };
+                    let height = clamp(child.next(ctx)?);
+                    let width = clamp(child.next(ctx)?);
+                    child.finish()?;
+                    self.size = TextSize { width, height };
+                }
+
+                (_, entry) => return Err(entry.unexpected()),
+            }
+        }
+
+        Ok(())
+    }
+
+    /// KiCad's `EDA_TEXT::MigrateLegacyBoldStrokeWidth`: older files stored bold text's
+    /// multiplied stroke width.
+    fn migrate_legacy_bold_width(&mut self) {
+        if self.bold && self.thickness.iu() > 1 && self.is_stroke_font() {
+            let base = (f64::from(self.thickness.iu()) / BOLD_STROKE_MULTIPLIER).round();
+            self.thickness = SchCoord((base as i32).max(2));
+        }
+    }
+
+    fn encode(&self, ctx: &Context) -> Result<List, EncodeError> {
+        let mut list = List::named("font")?;
+
+        if let Some(face) = self.face.as_deref().filter(|face| !face.is_empty()) {
+            list.push(pair("face", face, ctx)?);
+        }
+
+        list.push(
+            List::named("size")?
+                .with(self.size.height.to_sexpr(ctx)?)
+                .with(self.size.width.to_sexpr(ctx)?),
+        );
+
+        if self.line_spacing != 1.0 {
+            list.push(pair("line_spacing", &self.line_spacing, ctx)?);
+        }
+
+        if self.thickness != SchCoord::ZERO {
+            list.push(pair("thickness", &self.thickness, ctx)?);
+        }
+
+        if self.bold {
+            list.push(bool_pair("bold", true, ctx)?);
+        }
+
+        if self.italic {
+            list.push(bool_pair("italic", true, ctx)?);
+        }
+
+        if let Some(color) = &self.color {
+            list.push(color.to_sexpr(ctx)?);
+        }
+
+        Ok(list)
+    }
+}
+
+/// How text is drawn: `(effects (font (size 1.27 1.27)) (justify left))`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TextEffects {
+    /// Font settings.
+    pub font: Font,
+
+    /// Justification.
+    pub justify: Justify,
+
+    /// A hyperlink the text opens, if any. `(href "...")`.
+    pub hyperlink: Option<String>,
+}
+
+impl TextEffects {
+    /// Reads `(effects ...)`, also returning the visibility flag that older files put inside it
+    /// (`hide`, `(hide)`, or `(hide yes)`) if present: `Some(true)` means hidden.
+    ///
+    /// KiCad moves that flag to the text's owner, which writes it outside `effects`; owners
+    /// should do the same. Reading with [`FromSexpr`] discards it.
+    ///
+    /// Text sizes are clamped to 1 µm–250 mm.
+    pub fn decode_with_visibility(
+        value: &Value,
+        ctx: &Context,
+    ) -> Result<(Self, Option<bool>), DecodeError> {
+        Self::decode(value, ctx, true)
+    }
+
+    /// Like [`decode_with_visibility`](Self::decode_with_visibility), but without clamping text
+    /// sizes. KiCad reads pin names and numbers this way, so a zero size is kept.
+    pub fn decode_unclamped(
+        value: &Value,
+        ctx: &Context,
+    ) -> Result<(Self, Option<bool>), DecodeError> {
+        Self::decode(value, ctx, false)
+    }
+
+    fn decode(
+        value: &Value,
+        ctx: &Context,
+        clamp_size: bool,
+    ) -> Result<(Self, Option<bool>), DecodeError> {
+        let mut d = ListDecoder::new(value, "effects")?;
+        let mut effects = Self::default();
+        let mut hidden = None;
+
+        for entry in d.entries() {
+            let entry = entry?;
+
+            match (entry.name(), entry) {
+                ("hide", entry) => hidden = Some(maybe_absent_bool(entry, true, ctx)?),
+                ("font", Entry::List(child)) => effects.font.decode_into(child, ctx, clamp_size)?,
+                ("justify", Entry::List(child)) => {
+                    decode_justify(&mut effects.justify, child, ctx)?
+                }
+                ("href", Entry::List(child)) => effects.hyperlink = Some(child.single(ctx)?),
+                (_, entry) => return Err(entry.unexpected()),
+            }
+        }
+
+        if is_before(ctx, BOLD_BASE_WIDTH_VERSION) {
+            effects.font.migrate_legacy_bold_width();
+        }
+
+        Ok((effects, hidden))
+    }
+}
+
+fn decode_justify(
+    justify: &mut Justify,
+    mut d: ListDecoder<'_>,
+    ctx: &Context,
+) -> Result<(), DecodeError> {
+    let ignore_mirror = matches!(ctx.format, FileFormat::Schematic | FileFormat::SymbolLibrary);
+
+    for entry in d.entries() {
+        let flag = match entry? {
+            Entry::Flag(flag) => flag,
+            list @ Entry::List(_) => return Err(list.unexpected()),
+        };
+
+        match flag.name() {
+            "left" => justify.horizontal = HorizontalAlign::Left,
+            "right" => justify.horizontal = HorizontalAlign::Right,
+            "top" => justify.vertical = VerticalAlign::Top,
+            "bottom" => justify.vertical = VerticalAlign::Bottom,
+            "mirror" => justify.mirror |= !ignore_mirror,
+            _ => return Err(flag.unexpected()),
+        }
+    }
+
+    Ok(())
+}
+
+/// Reads `(effects ...)` as KiCad's schematic `parseEDA_TEXT` does, discarding any legacy
+/// visibility flag (see [`TextEffects::decode_with_visibility`]).
+impl FromSexpr for TextEffects {
+    fn from_sexpr(value: &Value, ctx: &Context) -> Result<Self, DecodeError> {
+        Self::decode_with_visibility(value, ctx).map(|(effects, _)| effects)
+    }
+}
+
+/// Writes `(effects ...)` as KiCad's `EDA_TEXT::Format` does, omitting default values.
+impl ToSexpr for TextEffects {
+    fn to_sexpr(&self, ctx: &Context) -> Result<Value, EncodeError> {
+        let mut list = List::named("effects")?.with(self.font.encode(ctx)?);
+
+        if !self.justify.is_default() {
+            let mut justify = List::named("justify")?;
+
+            match self.justify.horizontal {
+                HorizontalAlign::Left => justify.push(symbol("left")?),
+                HorizontalAlign::Right => justify.push(symbol("right")?),
+                HorizontalAlign::Center => {}
+            }
+
+            match self.justify.vertical {
+                VerticalAlign::Top => justify.push(symbol("top")?),
+                VerticalAlign::Bottom => justify.push(symbol("bottom")?),
+                VerticalAlign::Center => {}
+            }
+
+            if self.justify.mirror {
+                justify.push(symbol("mirror")?);
+            }
+
+            list.push(justify);
+        }
+
+        if let Some(link) = self.hyperlink.as_deref().filter(|link| !link.is_empty()) {
+            list.push(pair("href", link, ctx)?);
+        }
+
+        Ok(list.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use {super::*, kanga_kicad_sexpr::parse};
+
+    const SCH: Context = Context::for_format(FileFormat::Schematic, crate::SCHEMATIC_VERSION);
+
+    fn decode(src: &str, ctx: &Context) -> (TextEffects, Option<bool>) {
+        TextEffects::decode_with_visibility(&parse(src).unwrap(), ctx).unwrap()
+    }
+
+    fn encode(effects: &TextEffects) -> String {
+        effects.to_sexpr(&SCH).unwrap().to_string()
+    }
+
+    #[test]
+    fn round_trip() {
+        for src in [
+            "(effects (font (size 1.27 1.27)))",
+            "(effects (font (size 1.524 1.27) (thickness 0.254) (bold yes) (italic yes)) (justify \
+             left bottom))",
+            "(effects (font (face \"Arial\") (size 2 1) (line_spacing 1.5) (color 255 0 0 1)) \
+             (justify right top) (href \"https://kicad.org\"))",
+        ] {
+            let (effects, hidden) = decode(src, &SCH);
+            assert_eq!(hidden, None);
+            assert_eq!(encode(&effects), src);
+        }
+    }
+
+    #[test]
+    fn size_is_height_then_width() {
+        let (effects, _) = decode("(effects (font (size 2 1)))", &SCH);
+        assert_eq!(
+            effects.font.size,
+            TextSize { width: SchCoord(10_000), height: SchCoord(20_000) }
+        );
+    }
+
+    #[test]
+    fn flags_in_every_form() {
+        for (src, bold) in [
+            ("(effects (font bold))", true),
+            ("(effects (font (bold)))", true),
+            ("(effects (font (bold yes)))", true),
+            ("(effects (font (bold no)))", false),
+        ] {
+            assert_eq!(decode(src, &SCH).0.font.bold, bold, "{src}");
+        }
+
+        for (src, hidden) in [
+            ("(effects (font (size 1 1)) hide)", Some(true)),
+            ("(effects (font (size 1 1)) (hide))", Some(true)),
+            ("(effects (font (size 1 1)) (hide yes))", Some(true)),
+            ("(effects (font (size 1 1)) (hide no))", Some(false)),
+        ] {
+            assert_eq!(decode(src, &SCH).1, hidden, "{src}");
+        }
+    }
+
+    #[test]
+    fn mirror_ignored_in_schematics() {
+        let src = "(effects (font (size 1 1)) (justify left mirror))";
+        assert!(!decode(src, &SCH).0.justify.mirror);
+        assert!(decode(src, &Context::new(0)).0.justify.mirror);
+    }
+
+    #[test]
+    fn sizes_are_clamped() {
+        let src = "(effects (font (size 0 1000)))";
+        let (effects, _) = decode(src, &SCH);
+        assert_eq!(effects.font.size, TextSize { width: MAX_TEXT_SIZE, height: MIN_TEXT_SIZE });
+
+        let (unclamped, _) = TextEffects::decode_unclamped(&parse(src).unwrap(), &SCH).unwrap();
+        assert_eq!(
+            unclamped.font.size,
+            TextSize { width: SchCoord(10_000_000), height: SchCoord::ZERO }
+        );
+    }
+
+    #[test]
+    fn legacy_bold_width_migrates() {
+        let src = "(effects (font (size 1.27 1.27) (thickness 0.254) bold))";
+        let old = Context::for_format(FileFormat::Schematic, 20231120);
+        assert_eq!(decode(src, &old).0.font.thickness, SchCoord(1588));
+        assert_eq!(decode(src, &SCH).0.font.thickness, SchCoord(2540));
+
+        // Outline fonts and non-bold text are not migrated.
+        let outline = "(effects (font (face \"Arial\") (thickness 0.254) bold))";
+        assert_eq!(decode(outline, &old).0.font.thickness, SchCoord(2540));
+        let plain = "(effects (font (thickness 0.254)))";
+        assert_eq!(decode(plain, &old).0.font.thickness, SchCoord(2540));
+    }
+
+    #[test]
+    fn errors() {
+        let bad = |src: &str| TextEffects::from_sexpr(&parse(src).unwrap(), &SCH).is_err();
+        assert!(bad("(effects (font (size 1)))"));
+        assert!(bad("(effects (font (size 1 1 1)))"));
+        assert!(bad("(effects (font (weight 1)))"));
+        assert!(bad("(effects (justify middle))"));
+        assert!(bad("(effects (justify (left)))"));
+        assert!(bad("(effects (font (bold maybe)))"));
+        assert!(bad("(effects shadow)"));
+    }
+}

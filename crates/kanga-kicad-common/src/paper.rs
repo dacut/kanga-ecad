@@ -1,0 +1,268 @@
+//! Paper (page) sizes.
+
+use {
+    crate::util::symbol,
+    kanga_kicad_sexpr::{
+        Atom, Context, DecodeError, EncodeError, FromSexpr, List, ListDecoder, ToSexpr, Value,
+    },
+};
+
+/// Custom page dimensions are clamped to this range when read, in millimeters
+/// (`MIN_PAGE_SIZE_MM` and `MAX_PAGE_SIZE_EESCHEMA_MM`).
+const MIN_PAGE_SIZE_MM: f64 = 25.4;
+const MAX_PAGE_SIZE_MM: f64 = 120_000.0 * 0.0254;
+
+const MILS_PER_MM: f64 = 1000.0 / 25.4;
+
+/// A standard paper size.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub enum PaperSize {
+    /// ISO A5.
+    A5,
+
+    /// ISO A4.
+    #[default]
+    A4,
+
+    /// ISO A3.
+    A3,
+
+    /// ISO A2.
+    A2,
+
+    /// ISO A1.
+    A1,
+
+    /// ISO A0.
+    A0,
+
+    /// ANSI A.
+    A,
+
+    /// ANSI B.
+    B,
+
+    /// ANSI C.
+    C,
+
+    /// ANSI D.
+    D,
+
+    /// ANSI E.
+    E,
+
+    /// KiCad's Gerber page (32 × 32 inches).
+    Gerber,
+
+    /// US Letter.
+    UsLetter,
+
+    /// US Legal.
+    UsLegal,
+
+    /// US Ledger.
+    UsLedger,
+}
+
+impl PaperSize {
+    /// All standard sizes.
+    pub const ALL: [Self; 15] = [
+        Self::A5,
+        Self::A4,
+        Self::A3,
+        Self::A2,
+        Self::A1,
+        Self::A0,
+        Self::A,
+        Self::B,
+        Self::C,
+        Self::D,
+        Self::E,
+        Self::Gerber,
+        Self::UsLetter,
+        Self::UsLegal,
+        Self::UsLedger,
+    ];
+
+    /// The name KiCad writes.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::A5 => "A5",
+            Self::A4 => "A4",
+            Self::A3 => "A3",
+            Self::A2 => "A2",
+            Self::A1 => "A1",
+            Self::A0 => "A0",
+            Self::A => "A",
+            Self::B => "B",
+            Self::C => "C",
+            Self::D => "D",
+            Self::E => "E",
+            Self::Gerber => "GERBER",
+            Self::UsLetter => "USLetter",
+            Self::UsLegal => "USLegal",
+            Self::UsLedger => "USLedger",
+        }
+    }
+
+    /// The size with `name`, ignoring ASCII case, as KiCad does.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|size| size.name().eq_ignore_ascii_case(name))
+    }
+}
+
+/// The page a schematic is drawn on: `(paper "A4")`, `(paper "USLetter" portrait)`, or
+/// `(paper "User" 431.8 279.4)`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Paper {
+    /// A standard size, in landscape unless `portrait`.
+    Standard {
+        /// The size.
+        size: PaperSize,
+
+        /// Whether the page is in portrait orientation.
+        portrait: bool,
+    },
+
+    /// A custom size. KiCad stores these in mils and writes them in millimeters.
+    User {
+        /// The width in mils.
+        width_mils: f64,
+
+        /// The height in mils.
+        height_mils: f64,
+    },
+}
+
+impl Default for Paper {
+    fn default() -> Self {
+        Self::Standard { size: PaperSize::A4, portrait: false }
+    }
+}
+
+impl Paper {
+    /// A custom size from millimeters.
+    pub fn user_mm(width: f64, height: f64) -> Self {
+        Self::User { width_mils: width * MILS_PER_MM, height_mils: height * MILS_PER_MM }
+    }
+}
+
+/// Reads `(paper ...)` as KiCad's `parsePAGE_INFO` does: names are case-insensitive, and custom
+/// dimensions are clamped to 25.4–3048 mm.
+impl FromSexpr for Paper {
+    fn from_sexpr(value: &Value, ctx: &Context) -> Result<Self, DecodeError> {
+        let mut d = ListDecoder::new(value, "paper")?;
+        let name_value = d.peek().unwrap_or(value);
+        let name: String = d.next(ctx)?;
+
+        let mut paper = if name.eq_ignore_ascii_case("User") {
+            let clamp = |mm: f64| mm.clamp(MIN_PAGE_SIZE_MM, MAX_PAGE_SIZE_MM);
+
+            let width = clamp(d.next(ctx)?);
+            let height = clamp(d.next(ctx)?);
+            Self::user_mm(width, height)
+        } else {
+            let size = PaperSize::from_name(&name).ok_or_else(|| {
+                DecodeError::invalid(format!("invalid page type `{name}`"), name_value)
+            })?;
+            Self::Standard { size, portrait: false }
+        };
+
+        if d.next_flag("portrait") {
+            match &mut paper {
+                Self::Standard { portrait, .. } => *portrait = true,
+
+                // KiCad swaps a custom page's sides to make it portrait if it is not already.
+                Self::User { width_mils, height_mils } => {
+                    if height_mils <= width_mils {
+                        std::mem::swap(width_mils, height_mils);
+                    }
+                }
+            }
+        }
+
+        d.finish()?;
+        Ok(paper)
+    }
+}
+
+/// Writes `(paper ...)` as KiCad's `PAGE_INFO::Format` does.
+impl ToSexpr for Paper {
+    fn to_sexpr(&self, ctx: &Context) -> Result<Value, EncodeError> {
+        let mut list = List::named("paper")?;
+
+        match *self {
+            Self::Standard { size, portrait } => {
+                list.push(Atom::string(size.name()));
+
+                if portrait {
+                    list.push(symbol("portrait")?);
+                }
+            }
+
+            Self::User { width_mils, height_mils } => {
+                list.push(Atom::string("User"));
+                list.push((width_mils * 25.4 / 1000.0).to_sexpr(ctx)?);
+                list.push((height_mils * 25.4 / 1000.0).to_sexpr(ctx)?);
+            }
+        }
+
+        Ok(list.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use {super::*, kanga_kicad_sexpr::parse};
+
+    const CTX: Context = Context::new(0);
+
+    fn decode(src: &str) -> Result<Paper, DecodeError> {
+        Paper::from_sexpr(&parse(src).unwrap(), &CTX)
+    }
+
+    fn encode(paper: Paper) -> String {
+        paper.to_sexpr(&CTX).unwrap().to_string()
+    }
+
+    #[test]
+    fn round_trip() {
+        for src in
+            ["(paper \"A4\")", "(paper \"USLetter\" portrait)", "(paper \"User\" 431.8 279.4)"]
+        {
+            assert_eq!(encode(decode(src).unwrap()), src);
+        }
+    }
+
+    #[test]
+    fn lenient_names_and_clamping() {
+        assert_eq!(
+            decode("(paper a3)").unwrap(),
+            Paper::Standard { size: PaperSize::A3, portrait: false }
+        );
+        assert_eq!(encode(decode("(paper \"gerber\")").unwrap()), "(paper \"GERBER\")");
+        assert_eq!(
+            encode(decode("(paper \"User\" 1 99999)").unwrap()),
+            "(paper \"User\" 25.4 3048)"
+        );
+    }
+
+    #[test]
+    fn custom_portrait_swaps_sides() {
+        assert_eq!(
+            encode(decode("(paper \"User\" 300 200 portrait)").unwrap()),
+            "(paper \"User\" 200 300)"
+        );
+        assert_eq!(
+            encode(decode("(paper \"User\" 200 300 portrait)").unwrap()),
+            "(paper \"User\" 200 300)"
+        );
+    }
+
+    #[test]
+    fn errors() {
+        assert!(decode("(paper \"A7\")").is_err());
+        assert!(decode("(paper \"User\" 100)").is_err());
+        assert!(decode("(paper \"A4\" landscape)").is_err());
+    }
+}
