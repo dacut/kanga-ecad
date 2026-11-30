@@ -142,9 +142,14 @@ impl FromSexpr for Property {
 /// Writes `(property ...)`. KiCad lays properties out differently in symbol libraries (including
 /// the library symbols embedded in a schematic) than in schematics, so this follows
 /// [`Context::format`]: [`FileFormat::SymbolLibrary`] gives the library layout and anything else
-/// the schematic layout.
+/// the schematic layout. Fails for an empty name, which KiCad (and [`Property::from_sexpr`])
+/// cannot read.
 impl ToSexpr for Property {
     fn to_sexpr(&self, ctx: &Context) -> Result<Value, EncodeError> {
+        if self.name.is_empty() {
+            return Err(EncodeError::Invalid("a property has an empty name".to_owned()));
+        }
+
         let library = ctx.format == FileFormat::SymbolLibrary;
         let mut list = List::named("property")?;
 
@@ -310,5 +315,9 @@ mod tests {
         assert!(bad("(property \"n\" \"v\" (hide))"));
         assert!(bad("(property \"n\" \"v\" (layer F.Cu))"));
         assert!(bad("(property \"n\" \"v\" (custom_property \"k\"))"));
+
+        // What cannot be read is not written either.
+        let unnamed = Property::new("", "v");
+        assert!(matches!(unnamed.to_sexpr(&SCH), Err(EncodeError::Invalid(_))));
     }
 }

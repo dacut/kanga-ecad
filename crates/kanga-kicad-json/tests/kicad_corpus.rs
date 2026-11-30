@@ -68,7 +68,8 @@ fn json_files() {
     let mut mismatches = Vec::new();
 
     for path in &paths {
-        let name = path.strip_prefix(&kicad).unwrap().display().to_string();
+        let relative = path.strip_prefix(&kicad).unwrap();
+        let name = relative.display().to_string();
         let Ok(source) = fs::read_to_string(path) else { continue };
         let is_kicad_file = !name.ends_with(".json");
 
@@ -91,7 +92,9 @@ fn json_files() {
         if is_kicad_file {
             kicad_files += 1;
 
-            let expected_to_differ = NOT_AS_KICAD_WRITES.iter().any(|(file, _)| *file == name);
+            // Compared as paths, so that `/` matches Windows' `\`.
+            let expected_to_differ =
+                NOT_AS_KICAD_WRITES.iter().any(|(file, _)| relative == Path::new(file));
 
             if written == source {
                 exact += 1;
