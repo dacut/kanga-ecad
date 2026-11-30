@@ -7,7 +7,8 @@ use {
         Angle, CustomProperties, Fill, FillType, LineStyle, Point, SchCoord, Stroke,
     },
     kanga_kicad_sexpr::{
-        Atom, Context, DecodeError, EncodeError, FromSexpr, List, ListDecoder, ToSexpr, Value, pair,
+        Atom, Context, DecodeError, EncodeError, FileFormat, FromSexpr, List, ListDecoder, ToSexpr,
+        Value, pair,
     },
 };
 
@@ -321,8 +322,10 @@ impl FromSexpr for Arc {
         let mid = mid.ok_or_else(|| d.missing("a `(mid ...)` point"))?;
 
         // Applied when reading, since the current format, which is what is written, is read
-        // without it.
-        let (start, mid, end) = if ctx.is_before(ARC_CORRECTION_VERSION + 1) {
+        // without it. KiCad corrects arcs in symbols only, not those drawn on a schematic sheet
+        // (whose shapes are read in the schematic format).
+        let in_symbol = ctx.format == FileFormat::SymbolLibrary;
+        let (start, mid, end) = if in_symbol && ctx.is_before(ARC_CORRECTION_VERSION + 1) {
             correct_legacy_arc(start, mid, end)
         } else {
             (start, mid, end)
@@ -726,7 +729,8 @@ mod tests {
                 mm(mid),
                 mm(end)
             );
-            let arc = Arc::from_sexpr(&parse(&src).unwrap(), &Context::new(version)).unwrap();
+            let ctx = Context::for_format(FileFormat::SymbolLibrary, version);
+            let arc = Arc::from_sexpr(&parse(&src).unwrap(), &ctx).unwrap();
             let p = |p: Point| (p.x.0, p.y.0);
             (p(arc.start), p(arc.mid), p(arc.end))
         };
@@ -736,6 +740,12 @@ mod tests {
         // runs back from the end, through the near side.
         assert_eq!(arc(s, (-70_711, -70_711), e, 20230121), (e, (70_711, 70_711), s));
         assert_eq!(arc(s, (-70_711, -70_711), e, 20230122), (s, (-70_711, -70_711), e));
+
+        // Not in a schematic's own drawings.
+        let src = "(arc (start 10 0) (mid -7.0711 -7.0711) (end 0 10))";
+        let ctx = Context::for_format(FileFormat::Schematic, 20230121);
+        let sheet_arc = Arc::from_sexpr(&parse(src).unwrap(), &ctx).unwrap();
+        assert_eq!(sheet_arc.start, Point::new(SchCoord(100_000), SchCoord(0)));
 
         // Less than 180°: unchanged.
         assert_eq!(arc(s, (70_711, 70_711), e, 20230121), (s, (70_711, 70_711), e));

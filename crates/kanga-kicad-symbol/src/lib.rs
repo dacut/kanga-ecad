@@ -263,35 +263,42 @@ impl SymbolLib {
         // Without a version, KiCad assumes the current one.
         let mut ctx = Context::for_format(FileFormat::SymbolLibrary, SCHEMATIC_VERSION);
 
+        // The version decides how everything else is read, so it is read first, wherever it is.
+        if let Some(version) = value.as_list().and_then(|list| {
+            list.items.iter().find(|item| item.as_list().is_some_and(|l| l.is("version")))
+        }) {
+            let child = ListDecoder::new(version, "version")?;
+            let version_value = child.value();
+            lib.version = child.single(&ctx)?;
+
+            if lib.version < MIN_SCHEMATIC_VERSION {
+                return Err(DecodeError::invalid(
+                    format!(
+                        "symbol library version {} is older than the oldest supported \
+                                 version {MIN_SCHEMATIC_VERSION} (KiCad 7)",
+                        lib.version
+                    ),
+                    version_value,
+                ));
+            }
+
+            if lib.version > SCHEMATIC_VERSION {
+                return Err(DecodeError::unsupported_version(
+                    lib.version,
+                    SCHEMATIC_VERSION,
+                    version_value,
+                ));
+            }
+
+            ctx = ctx.with_version(lib.version);
+        }
+
         for child in d.children() {
             let child = child?;
 
             match child.head() {
-                "version" => {
-                    let version_value = child.value();
-                    lib.version = child.single(&ctx)?;
-
-                    if lib.version < MIN_SCHEMATIC_VERSION {
-                        return Err(DecodeError::invalid(
-                            format!(
-                                "symbol library version {} is older than the oldest supported \
-                                 version {MIN_SCHEMATIC_VERSION} (KiCad 7)",
-                                lib.version
-                            ),
-                            version_value,
-                        ));
-                    }
-
-                    if lib.version > SCHEMATIC_VERSION {
-                        return Err(DecodeError::unsupported_version(
-                            lib.version,
-                            SCHEMATIC_VERSION,
-                            version_value,
-                        ));
-                    }
-
-                    ctx = ctx.with_version(lib.version);
-                }
+                // Read first, above.
+                "version" => {}
 
                 "generator" => lib.generator = child.single(&ctx)?,
                 "generator_version" => lib.generator_version = Some(child.single(&ctx)?),
@@ -691,6 +698,22 @@ mod tests {
         assert_eq!(order, ["A", "B", "C", "D"]);
         assert!(text.contains("(symbol \"D\" CORRUPT_DATA_HERE"));
         assert_eq!(reread.invalid.len(), 2);
+    }
+
+    #[test]
+    fn version_applies_wherever_it_is() {
+        // A `~` pin name meant empty before 20250318, even with the version after the symbol.
+        let src = r#"(kicad_symbol_lib
+            (symbol "A" (symbol "A_1_1" (pin input line (at 0 0 0) (length 2.54)
+                (name "~" (effects (font (size 1 1)))) (number "1" (effects (font (size 1 1)))))))
+            (version 20250101) (generator x))"#;
+        let lib = SymbolLib::parse(src).unwrap();
+        assert_eq!(lib.version, 20250101);
+        let pin = lib.symbols[0].units[0].items.iter().find_map(|item| match item {
+            DrawItem::Pin(pin) => Some(pin),
+            _ => None,
+        });
+        assert_eq!(pin.unwrap().name, "");
     }
 
     #[test]
