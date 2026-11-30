@@ -489,6 +489,30 @@ impl FromSexpr for Rectangle {
     }
 }
 
+/// A corner radius written so that it reads back the same. It is read by truncation (as KiCad
+/// reads it), so its usual form may read back one unit less (3 units are `0.0003` mm, which
+/// truncates to 2); then the value half a unit above is written instead (`0.00035`).
+fn corner_radius(radius: SchCoord) -> Result<Atom, EncodeError> {
+    let reads_back = |text: &str| {
+        text.parse::<f64>().is_ok_and(|mm| (mm * SchCoord::IU_PER_MM) as i32 == radius.0)
+    };
+    let usual = kanga_kicad_sexpr::number::format_internal_units(radius.0, SchCoord::IU_PER_MM)?;
+
+    if reads_back(&usual) {
+        return Ok(Atom::number(usual)?);
+    }
+
+    let halfway = kanga_kicad_sexpr::number::format_double(
+        (f64::from(radius.0) + 0.5) / SchCoord::IU_PER_MM,
+    )?;
+
+    if reads_back(&halfway) {
+        Ok(Atom::number(halfway)?)
+    } else {
+        Err(EncodeError::Invalid(format!("corner radius {} cannot be written", radius.0)))
+    }
+}
+
 impl ToSexpr for Rectangle {
     fn to_sexpr(&self, ctx: &Context) -> Result<Value, EncodeError> {
         let mut list = begin_list("rectangle", &self.style)?
@@ -496,7 +520,7 @@ impl ToSexpr for Rectangle {
             .with(point_list("end", &self.end, ctx)?);
 
         if self.corner_radius > SchCoord::ZERO {
-            list.push(pair("radius", &self.corner_radius, ctx)?);
+            list.push(List::named("radius")?.with(corner_radius(self.corner_radius)?));
         }
 
         finish_list(list, &self.style, None, ctx)
@@ -822,6 +846,18 @@ mod tests {
         let src = "(rectangle (start 0 0) (end 1 1) (radius 0.00019))";
         let rectangle = Rectangle::from_sexpr(&parse(src).unwrap(), &CTX).unwrap();
         assert_eq!(rectangle.corner_radius, SchCoord(1));
+
+        // What is written reads back the same, although `0.0003` would truncate to 2 units.
+        for radius in [1, 2, 3, 7, 12_700, 254_000, 999_999] {
+            let mut rectangle = rectangle.clone();
+            rectangle.corner_radius = SchCoord(radius);
+            let reread = Rectangle::from_sexpr(&rectangle.to_sexpr(&CTX).unwrap(), &CTX).unwrap();
+            assert_eq!(reread.corner_radius, SchCoord(radius));
+        }
+
+        let mut three = rectangle.clone();
+        three.corner_radius = SchCoord(3);
+        assert!(three.to_sexpr(&CTX).unwrap().to_string().contains("(radius 0.00035)"));
     }
 
     #[test]

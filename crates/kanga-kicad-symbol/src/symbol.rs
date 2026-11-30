@@ -3,7 +3,7 @@
 use {
     crate::{
         DrawItem,
-        escape::{escape_spaces, unescape},
+        escape::{escape_filter, unescape},
     },
     kanga_kicad_common::{Property, SchCoord},
     kanga_kicad_sexpr::{
@@ -777,8 +777,17 @@ impl Symbol {
         }
 
         if !self.footprint_filters.is_empty() {
-            let filters: Vec<String> =
-                self.footprint_filters.iter().map(|f| escape_spaces(f)).collect();
+            let filters: Vec<String> = self
+                .footprint_filters
+                .iter()
+                .map(|filter| {
+                    escape_filter(filter).ok_or_else(|| {
+                        EncodeError::Invalid(format!(
+                            "footprint filter {filter:?} cannot be written"
+                        ))
+                    })
+                })
+                .collect::<Result<_, _>>()?;
             list.push(key_field("ki_fp_filters", filters.join(" "), true).to_sexpr(ctx)?);
         }
 

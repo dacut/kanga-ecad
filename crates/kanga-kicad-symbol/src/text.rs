@@ -88,8 +88,10 @@ impl ToSexpr for Text {
             )));
         }
 
+        // Written from the rounded value's own digits (with `-0` as `0`), as narrowing to an
+        // integer type would change angles too large for it.
         let mut at = point_list("at", &self.position, ctx)?;
-        at.push(Atom::from(tenths as i64));
+        at.push(Atom::number(format!("{:.0}", tenths + 0.0))?);
         list.push(at);
 
         let mut effects = self.effects.to_sexpr(ctx)?;
@@ -286,6 +288,17 @@ mod tests {
         let text = Text::from_sexpr(&parse(src).unwrap(), &CTX).unwrap();
         assert_eq!(text.angle, Angle(90.0));
         assert_eq!(text.to_sexpr(&CTX).unwrap(), parse(src).unwrap());
+    }
+
+    #[test]
+    fn large_angles_are_kept() {
+        for (written, tenths) in [("1e20", "100000000000000000000"), ("-0", "0"), ("900.4", "900")]
+        {
+            let src = format!("(text \"Hi\" (at 0 0 {written}) (effects (font (size 1.27 1.27))))");
+            let text = Text::from_sexpr(&parse(&src).unwrap(), &CTX).unwrap();
+            let out = text.to_sexpr(&CTX).unwrap().to_string();
+            assert!(out.contains(&format!("(at 0 0 {tenths})")), "{out}");
+        }
     }
 
     #[test]

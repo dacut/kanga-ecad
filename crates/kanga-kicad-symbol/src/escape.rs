@@ -94,9 +94,31 @@ fn unescape_at_depth(source: &str, depth: usize) -> String {
     out
 }
 
-/// Escapes spaces as `{space}`, as KiCad's `EscapeString` does in its `CTX_NO_SPACE` context.
-pub(crate) fn escape_spaces(source: &str) -> String {
-    source.replace(' ', "{space}")
+/// Escapes a footprint filter for the space-separated `ki_fp_filters` field, so that it reads back
+/// as the same filter: whitespace (which KiCad splits the field at) as `{space}`, `{tab}`, or
+/// `{return}`, and a `{` that would start an escape as `{brace}`. A `{` after `$`, `~`, `^`, or `_`
+/// is kept, as unescaping keeps it. `None` if the filter cannot be written so that it reads back
+/// the same (a carriage return, which has no escape).
+///
+/// KiCad's own `EscapeString(..., CTX_NO_SPACE)` escapes only spaces, so a filter with a tab or an
+/// escape-like `{...}` does not survive it; for other filters the result is the same.
+pub(crate) fn escape_filter(filter: &str) -> Option<String> {
+    let mut out = String::with_capacity(filter.len());
+    let mut prev = '\0';
+
+    for c in filter.chars() {
+        match c {
+            ' ' => out.push_str("{space}"),
+            '\t' => out.push_str("{tab}"),
+            '\n' => out.push_str("{return}"),
+            '{' if !matches!(prev, '$' | '~' | '^' | '_') => out.push_str("{brace}"),
+            c => out.push(c),
+        }
+
+        prev = c;
+    }
+
+    (unescape(&out) == filter && !out.contains(['\r'])).then_some(out)
 }
 
 #[cfg(test)]
@@ -123,7 +145,18 @@ mod tests {
 
     #[test]
     fn escaping() {
-        assert_eq!(escape_spaces("SOIC 8*"), "SOIC{space}8*");
-        assert_eq!(unescape(&escape_spaces("a b")), "a b");
+        assert_eq!(escape_filter("SOIC 8*").as_deref(), Some("SOIC{space}8*"));
+        assert_eq!(escape_filter("A\tB*").as_deref(), Some("A{tab}B*"));
+        assert_eq!(escape_filter("A{slash}B*").as_deref(), Some("A{brace}slash}B*"));
+        assert_eq!(escape_filter("${VAR}_~{over}").as_deref(), Some("${VAR}_~{over}"));
+        assert_eq!(escape_filter("a\rb"), None);
+
+        for filter in
+            ["a b", "A\tB*", "A{slash}B*", "x\ny", "{unknown}", "${VAR}", "~{over}", "{", "a{b"]
+        {
+            let escaped = escape_filter(filter).unwrap();
+            assert_eq!(unescape(&escaped), filter, "{escaped}");
+            assert!(!escaped.contains([' ', '\t', '\n']), "{escaped}");
+        }
     }
 }
