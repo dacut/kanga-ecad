@@ -1,0 +1,17 @@
+edition = "2024"
+force_explicit_abi = true
+fn_params_layout = "Tall"
+hard_tabs = false
+imports_granularity = "One"
+max_width = 100
+merge_derives = true
+newline_style = "Unix"
+remove_nested_parens = true
+reorder_imports = true
+reorder_modules = true
+single_line_if_else_max_width = 100
+single_line_let_else_max_width = 100
+tab_spaces = 4
+use_field_init_shorthand = true
+use_small_heuristics = "Max"
+use_try_shorthand = true

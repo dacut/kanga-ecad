@@ -1,0 +1,14 @@
+[package]
+name = "kanga-kicad-sexpr"
+description = "Lossless reader and KiCad-compatible writer for KiCad's S-expression file formats"
+keywords = ["kicad", "eda", "sexpr", "s-expression"]
+categories = ["parser-implementations", "encoding"]
+authors.workspace = true
+edition.workspace = true
+homepage.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[dependencies]
