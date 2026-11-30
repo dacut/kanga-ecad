@@ -120,8 +120,9 @@ impl Project {
     /// Writes the data KiCad keeps once for the whole schematic in the files KiCad's `Format`
     /// writes it to.
     fn move_schematic_data(&mut self) {
-        let first =
-            self.top_level.first().filter(|file| self.schematics.contains_key(*file)).cloned();
+        // The first top-level sheet that loaded (KiCad's `GetTopLevelSheet( 0 )`, as it has only
+        // those).
+        let first = self.top_level.iter().find(|file| self.schematics.contains_key(*file)).cloned();
         let fonts = self.schematics.values().any(|s| s.embedded_fonts == Some(true));
 
         // KiCad merges every file's embedded files, the first of a name winning, and writes

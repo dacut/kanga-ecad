@@ -260,8 +260,11 @@ impl Project {
     fn migrate_top_level_sheets(&mut self, files: &dyn FileSource) {
         let directory = files::parent(&self.file_path).to_owned();
         let default_file = format!("{}.kicad_sch", self.name);
-        let exists =
-            |file: &str| matches!(files.read(&files::resolve(&directory, file)), Ok(Some(_)));
+        // Only a file that is not there counts as missing; one that cannot be read is left for
+        // loading to report.
+        let read = |file: &str| files.read(&files::resolve(&directory, file));
+        let missing = |file: &str| matches!(read(file), Ok(None));
+        let exists = |file: &str| matches!(read(file), Ok(Some(_)));
         let mut sheets = self.file.top_level_sheets();
 
         if sheets.is_empty() {
@@ -274,7 +277,7 @@ impl Project {
         let mut changed = false;
 
         for sheet in &mut sheets {
-            if sheet.filename != default_file && !exists(&sheet.filename) && exists(&default_file) {
+            if sheet.filename != default_file && missing(&sheet.filename) && exists(&default_file) {
                 sheet.filename = default_file.clone();
                 sheet.name = self.name.clone();
                 changed = true;

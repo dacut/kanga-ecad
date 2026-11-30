@@ -312,6 +312,75 @@ fn missing_roots_keep_the_rest_aligned() {
 }
 
 #[test]
+fn unreadable_roots_are_reported_not_replaced() {
+    struct Files;
+
+    impl FileSource for Files {
+        fn read(&self, path: &str) -> Result<Option<String>, FileError> {
+            match path {
+                "demo.kicad_pro" => Ok(Some(
+                    r#"{"schematic": {"top_level_sheets": [{"filename": "other.kicad_sch", "name": "Other", "uuid": "00000000-0000-0000-0000-000000000000"}]}}"#.into(),
+                )),
+                "demo.kicad_sch" => Ok(Some(schematic(1, &root_pages("1")))),
+                _ => Err(FileError(format!("{path}: denied"))),
+            }
+        }
+    }
+
+    // Only a missing root is replaced by the default; an unreadable one is reported.
+    let project = Project::load(&Files, "demo.kicad_pro", &LoadOptions::default()).unwrap();
+    assert_eq!(project.top_level, ["other.kicad_sch"]);
+    assert!(
+        matches!(&project.problems[..], [Problem::Unreadable { file, .. }] if file == "other.kicad_sch")
+    );
+}
+
+#[test]
+fn schematic_data_goes_to_the_first_root_that_loaded() {
+    let project_file = format!(
+        r#"{{"schematic": {{"top_level_sheets": [
+            {{"filename": "missing.kicad_sch", "name": "Gone", "uuid": "{}"}},
+            {{"filename": "b.kicad_sch", "name": "B", "uuid": "{}"}},
+            {{"filename": "c.kicad_sch", "name": "C", "uuid": "{}"}}
+        ]}}}}"#,
+        u(0x40),
+        u(0x50),
+        u(0x60)
+    );
+
+    let mut files = MemoryFiles::new();
+    files.insert("demo.kicad_pro", project_file);
+    files.insert("b.kicad_sch", schematic(0x20, &root_pages("1")));
+    files.insert(
+        "c.kicad_sch",
+        schematic(0x30, &format!("{} (embedded_fonts yes)", root_pages("2"))),
+    );
+
+    let mut project = load(&files);
+    project.normalize();
+    assert_eq!(project.schematics["b.kicad_sch"].embedded_fonts, Some(true));
+    assert_eq!(project.schematics["c.kicad_sch"].embedded_fonts, None);
+
+    // Normalizing again changes nothing.
+    let written = project.to_kicad_files().unwrap();
+    project.normalize();
+    assert_eq!(project.to_kicad_files().unwrap(), written);
+}
+
+#[test]
+fn repairing_again_keeps_legacy_root_pages() {
+    // From between 20221002 and 20221110, when page numbers were in `sheet_instances`.
+    let mut files = MemoryFiles::new();
+    files.insert("demo.kicad_pro", "{}");
+    files.insert("demo.kicad_sch", schematic(1, &root_pages("7")).replace("20261123", "20221004"));
+
+    let mut project = load(&files);
+    assert_eq!(project.hierarchy[0].page, "7");
+    project.repair();
+    assert_eq!(project.hierarchy[0].page, "7");
+}
+
+#[test]
 fn roots_outside_the_project_directory() {
     let mut files = MemoryFiles::new();
     files.insert(

@@ -163,32 +163,38 @@ pub(crate) fn relative_to(dir: &str, path: &str) -> Option<String> {
     Some(up.chain(path[common..].iter().cloned()).collect::<Vec<_>>().join("/"))
 }
 
-/// Removes `.` steps, empty steps, and `..` steps that follow a named step. A leading `//` (a
-/// Windows network share) is kept.
+/// Removes `.` steps and empty steps, and `..` steps after a named step. A `..` at a root (`/`,
+/// a drive such as `C:/`, or a network share such as `//server/share`) is dropped, as the root's
+/// parent is the root; a relative path keeps its leading `..` steps.
 pub(crate) fn normalize(path: &str) -> String {
-    let unc = path.starts_with("//");
-    let absolute = path.starts_with('/');
+    let bytes = path.as_bytes();
+    let drive = bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic();
+
+    // The root, the rest, and how many of the rest's first steps belong to the root.
+    let (root, rest, fixed) = if let Some(rest) = path.strip_prefix("//") {
+        ("//".to_owned(), rest, 2)
+    } else if drive {
+        (format!("{}/", &path[..2]), path[2..].trim_start_matches('/'), 0)
+    } else if let Some(rest) = path.strip_prefix('/') {
+        ("/".to_owned(), rest, 0)
+    } else {
+        (String::new(), path, 0)
+    };
+
     let mut steps: Vec<&str> = Vec::new();
 
-    for step in path.split('/') {
+    for step in rest.split('/') {
         match step {
             "" | "." => {}
-            ".." if steps.last().is_some_and(|last| *last != "..") => {
+            ".." if steps.len() > fixed && steps.last().is_some_and(|last| *last != "..") => {
                 steps.pop();
             }
+            ".." if !root.is_empty() => {}
             step => steps.push(step),
         }
     }
 
-    let joined = steps.join("/");
-
-    if unc {
-        format!("//{joined}")
-    } else if absolute {
-        format!("/{joined}")
-    } else {
-        joined
-    }
+    root + &steps.join("/")
 }
 
 /// Replaces `${NAME}` with the project's text variable `NAME`, leaving unknown names as they are.
@@ -244,6 +250,17 @@ mod tests {
             "//server/share/root.kicad_sch"
         );
         assert_eq!(resolve("//server/share", "a/../b.kicad_sch"), "//server/share/b.kicad_sch");
+    }
+
+    #[test]
+    fn parents_of_roots() {
+        assert_eq!(resolve("/", "../demo.kicad_sch"), "/demo.kicad_sch");
+        assert_eq!(normalize("/../../a"), "/a");
+        assert_eq!(normalize("C:/../demo.kicad_sch"), "C:/demo.kicad_sch");
+        assert_eq!(normalize("C:\\x".replace('\\', "/").as_str()), "C:/x");
+        assert_eq!(normalize("//server/share/../../x"), "//server/share/x");
+        assert_eq!(normalize("../../a/b/.."), "../../a");
+        assert_eq!(normalize("a/../../b"), "../b");
     }
 
     #[test]

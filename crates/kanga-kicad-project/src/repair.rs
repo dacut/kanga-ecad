@@ -62,7 +62,10 @@ impl Project {
                 .unwrap_or_default()
                 .into_iter()
                 .map(|mut instance| {
-                    if version < SYMBOL_INSTANCES_IN_SYMBOLS {
+                    // Before 20221002 the paths leave out the root. An empty path is the root's
+                    // own page in any version; KiCad loses it for files from 20221002 to 20221109,
+                    // and keeping it also leaves a second repair with nothing to change.
+                    if version < SYMBOL_INSTANCES_IN_SYMBOLS || instance.path.is_empty() {
                         instance.path = with_root(&instance.path);
                     }
                     instance
