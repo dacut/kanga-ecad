@@ -1,0 +1,14 @@
+[package]
+name = "kanga-kicad-json"
+description = "JSON values formatted exactly as KiCad writes its JSON files (.kicad_pro, .kicad_prl)"
+keywords = ["kicad", "eda", "json"]
+categories = ["parser-implementations", "encoding"]
+authors.workspace = true
+edition.workspace = true
+homepage.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[dependencies]

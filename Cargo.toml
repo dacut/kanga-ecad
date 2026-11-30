@@ -10,3 +10,6 @@ license = "MIT"
 repository = "https://github.com/dacut/kanga-ecad.git"
 rust-version = "1.100"
 version = "0.1.0"
+
+[workspace.dependencies]
+kanga-kicad-sexpr = { path = "crates/kanga-kicad-sexpr", version = "0.1.0" }
