@@ -389,9 +389,16 @@ impl FromSexpr for Sheet {
     }
 }
 
-/// Writes `(sheet ...)` as KiCad's `saveSheet` does.
+/// Writes `(sheet ...)` as KiCad's `saveSheet` does. A sheet without its name or file property
+/// is an error, as it could not be read back.
 impl ToSexpr for Sheet {
     fn to_sexpr(&self, ctx: &Context) -> Result<Value, EncodeError> {
+        if self.name().is_none() || self.file_name().is_none() {
+            return Err(EncodeError::Invalid(format!(
+                "a sheet needs {SHEET_NAME_FIELD:?} and {SHEET_FILE_FIELD:?} properties"
+            )));
+        }
+
         let mut at = List::named("at")?;
         self.position.encode_into(&mut at, ctx)?;
         let mut size = List::named("size")?;
@@ -478,6 +485,12 @@ mod tests {
         assert_eq!(sheet.name(), Some("Power"));
         assert_eq!(sheet.pins[0].side, SheetSide::Left);
         assert_eq!(sheet.to_sexpr(&CTX).unwrap(), value);
+
+        for field in [SHEET_NAME_FIELD, SHEET_FILE_FIELD] {
+            let mut bad = sheet.clone();
+            bad.properties.retain(|p| p.name != field);
+            assert!(matches!(bad.to_sexpr(&CTX), Err(EncodeError::Invalid(_))), "{field}");
+        }
     }
 
     #[test]
