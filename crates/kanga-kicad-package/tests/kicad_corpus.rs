@@ -94,7 +94,7 @@ fn projects() {
         let bytes = package.to_bytes().unwrap();
         let opened = Package::from_bytes(&bytes).unwrap();
         files += opened.paths().count();
-        original_bytes += opened.paths().map(|p| opened.entry(p).unwrap().size()).sum::<u64>();
+        original_bytes += opened.paths().map(|p| opened.info(p).unwrap().size).sum::<u64>();
         package_bytes += bytes.len() as u64;
 
         if !opened.problems().is_empty() {

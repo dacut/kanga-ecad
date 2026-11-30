@@ -1,16 +1,20 @@
 //! Packing project directories, and extracting packages into them.
 
 use {
-    crate::{Package, PackageError, PackageProblem, paths},
+    crate::{DateTime, Package, PackageError, PackageProblem, paths},
     kanga_kicad_project::{DirectoryFiles, LoadOptions, Problem, Project},
-    kanga_zip::{ZipEntry, ZipTime},
     std::{
         fs,
         io::{self, Write as _},
         path::{Path, PathBuf},
-        time::UNIX_EPOCH,
+        time::{Duration, UNIX_EPOCH},
     },
+    time::{OffsetDateTime, PrimitiveDateTime},
 };
+
+/// A file found when packing: its path in the package, contents, modification time, and Unix
+/// mode.
+type Found = (String, Vec<u8>, DateTime, Option<u32>);
 
 /// The extensions of the files KiCad's *Archive Project* includes
 /// (`PROJECT_ARCHIVER::Archive`).
@@ -97,11 +101,22 @@ fn is_gerber(extension: &str) -> bool {
         || digits(rest("g"))
 }
 
-fn modified_time(metadata: &fs::Metadata) -> ZipTime {
+/// A file's modification time as a ZIP time, in UTC; the start of 1980 if it has none or it is
+/// outside the years a ZIP time holds.
+fn modified_time(metadata: &fs::Metadata) -> DateTime {
     let seconds = metadata.modified().ok().and_then(|time| time.duration_since(UNIX_EPOCH).ok());
-    seconds.map_or(ZipTime::MIN, |d| {
-        ZipTime::from_unix_seconds(i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
-    })
+    seconds
+        .and_then(|d| OffsetDateTime::from_unix_timestamp(i64::try_from(d.as_secs()).ok()?).ok())
+        .and_then(|time| DateTime::try_from(PrimitiveDateTime::new(time.date(), time.time())).ok())
+        .unwrap_or_default()
+}
+
+/// A ZIP time, taken as UTC, as seconds since 1970.
+fn unix_seconds(time: DateTime) -> u64 {
+    PrimitiveDateTime::try_from(time)
+        .ok()
+        .and_then(|time| u64::try_from(time.assume_utc().unix_timestamp()).ok())
+        .unwrap_or(0)
 }
 
 #[cfg(unix)]
@@ -131,10 +146,10 @@ impl Package {
         let mut found = Vec::new();
         collect(dir, "", options.include_extra_files, &mut found)?;
 
-        // Through `insert_entry`, so paths are checked as for any other file; the package's own
+        // Through `write_file`, so paths are checked as for any other file; the package's own
         // (as left by extracting a package with another tool) are skipped.
-        for (path, entry) in found {
-            match package.insert_entry(entry) {
+        for (path, data, modified, unix_mode) in found {
+            match package.write_file(&path, &data, modified, unix_mode) {
                 Ok(()) => {}
                 Err(PackageError::Reserved(_)) => {
                     package.problems.push(PackageProblem::ReservedPath(path))
@@ -198,10 +213,8 @@ impl Package {
 
         fs::create_dir_all(&dir).map_err(io_error(&dir))?;
 
-        for (path, entry) in &self.files {
-            let data = entry
-                .data()
-                .map_err(|error| PackageError::Corrupt { path: path.clone(), error })?;
+        for (path, file) in &self.files {
+            let data = self.contents(path, file)?;
 
             let (parents, name) = path.rsplit_once('/').unwrap_or(("", path));
             let mut target = dir.clone();
@@ -215,17 +228,16 @@ impl Package {
             remove_existing_file(&target)?;
 
             // `create_new` fails rather than follow a link, should one appear here meanwhile.
-            let mut file = fs::File::options()
+            let mut output = fs::File::options()
                 .write(true)
                 .create_new(true)
                 .open(&target)
                 .map_err(io_error(&target))?;
-            file.write_all(&data).map_err(io_error(&target))?;
+            output.write_all(&data).map_err(io_error(&target))?;
 
-            let seconds = u64::try_from(entry.modified().to_unix_seconds()).unwrap_or(0);
-            let modified = UNIX_EPOCH + std::time::Duration::from_secs(seconds);
-            file.set_modified(modified).map_err(io_error(&target))?;
-            set_mode(&file, &target, entry.unix_mode())?;
+            let modified = UNIX_EPOCH + Duration::from_secs(unix_seconds(file.info.modified));
+            output.set_modified(modified).map_err(io_error(&target))?;
+            set_mode(&output, &target, file.info.unix_mode)?;
         }
 
         Ok(())
@@ -286,7 +298,7 @@ fn collect(
     dir: &Path,
     prefix: &str,
     extras: bool,
-    out: &mut Vec<(String, ZipEntry)>,
+    out: &mut Vec<Found>,
 ) -> Result<(), PackageError> {
     let mut entries: Vec<_> = fs::read_dir(dir)
         .map_err(io_error(dir))?
@@ -316,14 +328,7 @@ fn collect(
             }
 
             let data = fs::read(&path).map_err(io_error(&path))?;
-            let mut entry =
-                ZipEntry::new(package_path.clone(), &data).with_modified(modified_time(&metadata));
-
-            if let Some(mode) = unix_mode(&metadata) {
-                entry = entry.with_unix_mode(mode);
-            }
-
-            out.push((package_path, entry));
+            out.push((package_path, data, modified_time(&metadata), unix_mode(&metadata)));
         }
     }
 

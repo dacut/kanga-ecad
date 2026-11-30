@@ -5,6 +5,48 @@ use {
     kanga_kicad_project::{MemoryFiles, Problem},
 };
 
+/// An archive of `entries`: deflated, but `mimetype` stored, and a name ending in `/` a
+/// directory.
+fn zip_of(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    edit(None, &[], entries)
+}
+
+/// The archive `bytes` (or an empty one) with the entries named in `remove` left out and
+/// `add` appended.
+fn edit(bytes: Option<&[u8]>, remove: &[&str], add: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+
+    if let Some(bytes) = bytes {
+        let mut archive = ZipArchive::new(Cursor::new(bytes)).unwrap();
+
+        for index in 0..archive.len() {
+            let entry = archive.by_index_raw(index).unwrap();
+
+            if !remove.contains(&&*entry.name().unwrap()) {
+                writer.raw_copy_file(entry).unwrap();
+            }
+        }
+    }
+
+    for (name, data) in add {
+        let options = SimpleFileOptions::default().last_modified_time(DateTime::default());
+
+        if let Some(directory) = name.strip_suffix('/') {
+            writer.add_directory(directory, options).unwrap();
+        } else {
+            let method = if *name == "mimetype" {
+                CompressionMethod::Stored
+            } else {
+                CompressionMethod::Deflated
+            };
+            writer.start_file(*name, options.compression_method(method)).unwrap();
+            writer.write_all(data).unwrap();
+        }
+    }
+
+    writer.finish().unwrap().into_inner()
+}
+
 const PROJECT: &str = r#"{"meta": {"filename": "demo.kicad_pro", "version": 3}}"#;
 
 fn schematic(uuid: &str, body: &str) -> String {
@@ -45,7 +87,8 @@ fn demo_package() -> (Project, Vec<u8>) {
 }
 
 fn names(bytes: &[u8]) -> Vec<String> {
-    ZipArchive::read(bytes).unwrap().entries().iter().map(|e| e.name().to_owned()).collect()
+    let mut archive = ZipArchive::new(Cursor::new(bytes)).unwrap();
+    (0..archive.len()).map(|i| archive.by_index_raw(i).unwrap().name().unwrap().into()).collect()
 }
 
 #[test]
@@ -85,11 +128,10 @@ fn round_trip() {
 #[test]
 fn manifest_reports_lost_and_added_files() {
     let (_, bytes) = demo_package();
-    let mut archive = ZipArchive::read(&bytes).unwrap();
-    archive.remove("sub/child.kicad_sch");
-    archive.push(ZipEntry::new("notes.kicad_wks", b"(kicad_wks)"));
+    let edited =
+        edit(Some(&bytes), &["sub/child.kicad_sch"], &[("notes.kicad_wks", b"(kicad_wks)")]);
 
-    let package = Package::from_bytes(&archive.to_bytes().unwrap()).unwrap();
+    let package = Package::from_bytes(&edited).unwrap();
     assert_eq!(
         package.problems(),
         [
@@ -116,17 +158,15 @@ fn manifest_reports_lost_and_added_files() {
 #[test]
 fn plain_archives_open() {
     // As KiCad's Archive Project writes: project files at the top, nothing else.
-    let archive: ZipArchive = [
-        ZipEntry::new("demo.kicad_sch", root().as_bytes()),
-        ZipEntry::new("demo.kicad_pro", PROJECT.as_bytes()),
-        ZipEntry::directory("sub"),
-        ZipEntry::new("sub/child.kicad_sch", schematic(SUB_UUID, "").as_bytes()),
-        ZipEntry::new("sub/other.kicad_pro", b"{}"),
-    ]
-    .into_iter()
-    .collect();
+    let archive = zip_of(&[
+        ("demo.kicad_sch", root().as_bytes()),
+        ("demo.kicad_pro", PROJECT.as_bytes()),
+        ("sub/", b""),
+        ("sub/child.kicad_sch", schematic(SUB_UUID, "").as_bytes()),
+        ("sub/other.kicad_pro", b"{}"),
+    ]);
 
-    let package = Package::from_bytes(&archive.to_bytes().unwrap()).unwrap();
+    let package = Package::from_bytes(&archive).unwrap();
     assert_eq!(package.problems(), []);
     assert_eq!(package.project_path(), Some("demo.kicad_pro"));
     assert_eq!(package.load_project(&LoadOptions::default()).unwrap().hierarchy.len(), 2);
@@ -136,11 +176,8 @@ fn plain_archives_open() {
     assert_eq!(&names(&bytes)[..3], ["mimetype", "META-INF/manifest.json", "demo.kicad_pro"]);
 
     // With two project files at the top, the project must be chosen.
-    let archive: ZipArchive =
-        [ZipEntry::new("a.kicad_pro", b"{}"), ZipEntry::new("b.kicad_pro", b"{}")]
-            .into_iter()
-            .collect();
-    let mut package = Package::from_bytes(&archive.to_bytes().unwrap()).unwrap();
+    let archive = zip_of(&[("a.kicad_pro", b"{}"), ("b.kicad_pro", b"{}")]);
+    let mut package = Package::from_bytes(&archive).unwrap();
     assert_eq!(
         package.problems(),
         [PackageProblem::AmbiguousProject(vec!["a.kicad_pro".into(), "b.kicad_pro".into()])]
@@ -150,15 +187,13 @@ fn plain_archives_open() {
     assert_eq!(package.load_project(&LoadOptions::default()).unwrap().name, "b");
 
     // The project file's extension is matched ignoring case, as packing does.
-    let archive: ZipArchive = [
-        ZipEntry::new("demo.KICAD_PRO", PROJECT.as_bytes()),
-        ZipEntry::new("demo.kicad_sch", root().as_bytes()),
-        ZipEntry::new("sub/child.kicad_sch", schematic(SUB_UUID, "").as_bytes()),
-        ZipEntry::new(".kicad_pro", b"{}"),
-    ]
-    .into_iter()
-    .collect();
-    let package = Package::from_bytes(&archive.to_bytes().unwrap()).unwrap();
+    let archive = zip_of(&[
+        ("demo.KICAD_PRO", PROJECT.as_bytes()),
+        ("demo.kicad_sch", root().as_bytes()),
+        ("sub/child.kicad_sch", schematic(SUB_UUID, "").as_bytes()),
+        (".kicad_pro", b"{}"),
+    ]);
+    let package = Package::from_bytes(&archive).unwrap();
     assert_eq!(package.project_path(), Some("demo.KICAD_PRO"));
     let project = package.load_project(&LoadOptions::default()).unwrap();
     assert_eq!((project.name.as_str(), project.hierarchy.len()), ("demo", 2));
@@ -166,50 +201,38 @@ fn plain_archives_open() {
 
 #[test]
 fn other_media_types_are_refused() {
-    let archive: ZipArchive =
-        [ZipEntry::stored("mimetype", b"application/vnd.oasis.opendocument.text")]
-            .into_iter()
-            .collect();
-    let error = Package::from_bytes(&archive.to_bytes().unwrap()).unwrap_err();
+    let archive = zip_of(&[("mimetype", b"application/vnd.oasis.opendocument.text")]);
+    let error = Package::from_bytes(&archive).unwrap_err();
     assert_eq!(
         error,
         PackageError::WrongMediaType("application/vnd.oasis.opendocument.text".into())
     );
 
-    assert!(matches!(Package::from_bytes(b"not a zip"), Err(PackageError::Zip(ZipError::NotZip))));
+    assert!(matches!(Package::from_bytes(b"not a zip"), Err(PackageError::Zip(_))));
 
     let huge = vec![b' '; 1 << 20];
-    let archive: ZipArchive = [ZipEntry::new("mimetype", &huge)].into_iter().collect();
-    assert!(matches!(
-        Package::from_bytes(&archive.to_bytes().unwrap()),
-        Err(PackageError::WrongMediaType(_))
-    ));
+    let archive = zip_of(&[("mimetype", &huge)]);
+    assert!(matches!(Package::from_bytes(&archive), Err(PackageError::WrongMediaType(_))));
 
     let newer = r#"{"format": 99, "files": []}"#;
-    let archive: ZipArchive =
-        [ZipEntry::new("META-INF/manifest.json", newer.as_bytes())].into_iter().collect();
-    assert_eq!(
-        Package::from_bytes(&archive.to_bytes().unwrap()).unwrap_err(),
-        PackageError::UnsupportedFormat(99)
-    );
+    let archive = zip_of(&[("META-INF/manifest.json", newer.as_bytes())]);
+    assert_eq!(Package::from_bytes(&archive).unwrap_err(), PackageError::UnsupportedFormat(99));
 }
 
 #[test]
 fn unsafe_and_odd_entries() {
-    let archive: ZipArchive = [
-        ZipEntry::new("../escape.kicad_sch", b"x"),
-        ZipEntry::new("/etc/passwd", b"x"),
-        ZipEntry::new("C:\\Windows\\x.kicad_sch", b"x"),
-        ZipEntry::new("lib\\fp.pretty\\R.kicad_mod", b"(footprint \"R\")"),
-        ZipEntry::new("./a/./b.kicad_sym", b"first"),
-        ZipEntry::new("a/b.kicad_sym", b"second"),
-        ZipEntry::new("META-INF/signatures.xml", b"<kept/>"),
-        ZipEntry::new("META-INF/manifest.json", b"{ broken"),
-    ]
-    .into_iter()
-    .collect();
+    let archive = zip_of(&[
+        ("../escape.kicad_sch", b"x"),
+        ("/etc/passwd", b"x"),
+        ("C:\\Windows\\x.kicad_sch", b"x"),
+        ("lib\\fp.pretty\\R.kicad_mod", b"(footprint \"R\")"),
+        ("./a/./b.kicad_sym", b"first"),
+        ("a/b.kicad_sym", b"second"),
+        ("META-INF/signatures.xml", b"<kept/>"),
+        ("META-INF/manifest.json", b"{ broken"),
+    ]);
 
-    let package = Package::from_bytes(&archive.to_bytes().unwrap()).unwrap();
+    let package = Package::from_bytes(&archive).unwrap();
     let paths: Vec<&str> = package.paths().collect();
     assert_eq!(paths, ["a/b.kicad_sym", "lib/fp.pretty/R.kicad_mod"]);
     assert_eq!(package.read("a/b.kicad_sym").unwrap().unwrap(), b"first");
@@ -229,15 +252,20 @@ fn unsafe_and_odd_entries() {
 #[test]
 fn reserved_names_are_checked_like_others() {
     let (_, bytes) = demo_package();
-    let mut archive = ZipArchive::read(&bytes).unwrap();
 
     // An alias of the manifest, after the real one; an escape through META-INF; a drive after
     // a `.` step.
-    archive.push(ZipEntry::new("./META-INF/manifest.json", br#"{"format": 1, "files": []}"#));
-    archive.push(ZipEntry::new("META-INF/../../escape.kicad_sch", b"x"));
-    archive.push(ZipEntry::new("./C:/outside.kicad_sch", b"x"));
+    let edited = edit(
+        Some(&bytes),
+        &[],
+        &[
+            ("./META-INF/manifest.json", br#"{"format": 1, "files": []}"#),
+            ("META-INF/../../escape.kicad_sch", b"x"),
+            ("./C:/outside.kicad_sch", b"x"),
+        ],
+    );
 
-    let package = Package::from_bytes(&archive.to_bytes().unwrap()).unwrap();
+    let package = Package::from_bytes(&edited).unwrap();
     assert_eq!(
         package.problems(),
         [
@@ -258,25 +286,22 @@ fn reserved_names_are_checked_like_others() {
 fn manifest_problems() {
     let (_, bytes) = demo_package();
 
+    const MANIFEST_NAME: &str = "META-INF/manifest.json";
+
     // A package without its manifest says so, as lost files can no longer be detected.
-    let mut archive = ZipArchive::read(&bytes).unwrap();
-    archive.remove("META-INF/manifest.json");
-    let package = Package::from_bytes(&archive.to_bytes().unwrap()).unwrap();
+    let package = Package::from_bytes(&edit(Some(&bytes), &[MANIFEST_NAME], &[])).unwrap();
     assert!(matches!(package.problems(), [PackageProblem::InvalidManifest(_)]));
 
     // A manifest naming a file by an alias still lists it.
-    let mut archive = ZipArchive::read(&bytes).unwrap();
     let listed = r#"{"format": 1, "project": "demo.kicad_pro", "files": ["./demo.kicad_pro", "demo.kicad_sch",
         "sub//child.kicad_sch", "sym-lib-table", "demo.kicad_sch"]}"#;
-    archive.insert(ZipEntry::new("META-INF/manifest.json", listed.as_bytes()));
-    let package = Package::from_bytes(&archive.to_bytes().unwrap()).unwrap();
+    let edited = edit(Some(&bytes), &[MANIFEST_NAME], &[(MANIFEST_NAME, listed.as_bytes())]);
+    let package = Package::from_bytes(&edited).unwrap();
     assert_eq!(package.problems(), []);
 
     // A manifest too large to read safely is ignored, though it compresses small.
-    let mut archive = ZipArchive::read(&bytes).unwrap();
     let huge = format!(r#"{{"format": 1, "files": []}}{}"#, " ".repeat(17 << 20));
-    archive.insert(ZipEntry::new("META-INF/manifest.json", huge.as_bytes()));
-    let bytes = archive.to_bytes().unwrap();
+    let bytes = edit(Some(&bytes), &[MANIFEST_NAME], &[(MANIFEST_NAME, huge.as_bytes())]);
     assert!(bytes.len() < 1 << 20);
     let package = Package::from_bytes(&bytes).unwrap();
     assert!(matches!(package.problems(), [PackageProblem::InvalidManifest(_)]));
@@ -310,21 +335,29 @@ fn manifests_too_large_to_reopen_are_not_written() {
 #[test]
 fn rewriting_a_file_keeps_only_its_permissions() {
     let mut package = Package::new();
-    package
-        .insert_entry(ZipEntry::new("run.sh", b"#!/bin/sh\n").with_unix_mode(0o104_755))
-        .unwrap();
-    package.insert_entry(ZipEntry::new("link", b"target").with_unix_mode(0o120_777)).unwrap();
+    package.write_file("run.sh", b"#!/bin/sh\n", DateTime::default(), Some(0o104_755)).unwrap();
+    assert_eq!(package.info("run.sh").unwrap().unix_mode, Some(0o100_755));
 
-    package.write("run.sh", b"#!/bin/sh\nexit 0\n").unwrap();
-    package.write("link", b"contents").unwrap();
-    assert_eq!(package.entry("run.sh").unwrap().unix_mode(), Some(0o100_755));
-    assert_eq!(package.entry("link").unwrap().unix_mode(), Some(0o100_777));
+    // A symbolic link from another archive, replaced with contents, becomes a regular file.
+    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+    writer.add_symlink("link", "target", SimpleFileOptions::default()).unwrap();
+    let mut linked = Package::from_bytes(&writer.finish().unwrap().into_inner()).unwrap();
+    assert_eq!(linked.info("link").unwrap().unix_mode.map(|m| m & 0o170_000), Some(0o120_000));
+    linked.write("link", b"contents").unwrap();
+    assert_eq!(linked.info("link").unwrap().unix_mode.map(|m| m & 0o170_000), Some(0o100_000));
+
+    // As written.
+    let reopened = Package::from_bytes(&package.to_bytes().unwrap()).unwrap();
+    assert_eq!(reopened.info("run.sh").unwrap().unix_mode, Some(0o100_755));
+    let reopened = Package::from_bytes(&linked.to_bytes().unwrap()).unwrap();
+    assert_eq!(reopened.info("link").unwrap().unix_mode.map(|m| m & 0o170_000), Some(0o100_000));
+    assert_eq!(reopened.read("link").unwrap().unwrap(), b"contents");
 }
 
 #[test]
 fn reopening_keeps_the_write_time() {
     let mut package = Package::new();
-    package.set_write_time(ZipTime::new(2026, 11, 29, 12, 0, 0).unwrap());
+    package.set_write_time(DateTime::from_date_and_time(2026, 11, 29, 12, 0, 0).unwrap());
     package.write("a.kicad_sch", b"(kicad_sch)").unwrap();
     let bytes = package.to_bytes().unwrap();
 
@@ -334,21 +367,37 @@ fn reopening_keeps_the_write_time() {
 }
 
 #[test]
-fn directory_entries_are_ignored() {
-    let mut package = Package::new();
-    package.insert_entry(ZipEntry::directory("sub")).unwrap();
-    package.insert_entry(ZipEntry::new("sub/child.kicad_sch", b"x")).unwrap();
-    assert_eq!(package.paths().collect::<Vec<_>>(), ["sub/child.kicad_sch"]);
+fn duplicate_names_are_reported() {
+    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+    writer.start_file("a.kicad_sch", SimpleFileOptions::default()).unwrap();
+    writer.write_all(b"first").unwrap();
+    let bytes = writer.finish().unwrap().into_inner();
+
+    // The same entry listed twice in the central directory.
+    let end = bytes.len() - 22;
+    let directory = u32::from_le_bytes(bytes[end + 16..end + 20].try_into().unwrap()) as usize;
+    let header = bytes[directory..end].to_vec();
+    let mut doubled = bytes[..end].to_vec();
+    doubled.extend(&header);
+    let mut record = bytes[end..].to_vec();
+    record[8..10].copy_from_slice(&2u16.to_le_bytes());
+    record[10..12].copy_from_slice(&2u16.to_le_bytes());
+    record[12..16].copy_from_slice(&(2 * header.len() as u32).to_le_bytes());
+    doubled.extend(record);
+
+    let package = Package::from_bytes(&doubled).unwrap();
+    assert_eq!(package.problems(), [PackageProblem::DuplicateNames]);
+    assert_eq!(package.read("a.kicad_sch").unwrap().unwrap(), b"first");
 }
 
 #[test]
 fn file_access() {
     let mut package = Package::new();
-    package.set_write_time(ZipTime::new(2026, 11, 29, 12, 0, 0).unwrap());
+    package.set_write_time(DateTime::from_date_and_time(2026, 11, 29, 12, 0, 0).unwrap());
     package.write("dir/./x.kicad_sch", b"text").unwrap();
 
     assert!(package.contains("dir/x.kicad_sch"));
-    assert_eq!(package.entry("dir/x.kicad_sch").unwrap().modified(), package.write_time());
+    assert_eq!(package.info("dir/x.kicad_sch").unwrap().modified, package.write_time());
     assert_eq!(FileSource::read(&package, "dir/x.kicad_sch").unwrap().as_deref(), Some("text"));
 
     // Paths outside the package are simply not there; writing them is an error.

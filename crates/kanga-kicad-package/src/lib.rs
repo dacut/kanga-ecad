@@ -46,6 +46,8 @@
 //!   changed are copied as they were stored, and new ones are written with
 //!   [`Package::write_time`], so writing the same project gives the same bytes.
 //!
+//! The ZIP format itself is read and written with the [`zip`] crate.
+//!
 //! Plain ZIP archives, such as KiCad's *Archive Project* writes, open too; their project file is
 //! the one `.kicad_pro` nearest the top.
 //!
@@ -62,18 +64,21 @@ use {
     kanga_kicad_project::{
         FileError, FileSource, FileStore, LoadError, LoadOptions, Project, SaveError,
     },
-    kanga_zip::{ZipArchive, ZipEntry, ZipError, ZipTime},
     manifest::Manifest,
     paths::{MANIFEST, MIMETYPE},
     std::{
-        collections::{BTreeMap, BTreeSet},
+        collections::{BTreeMap, BTreeSet, btree_map::Entry},
         error::Error,
         fmt,
+        io::{Cursor, Read as _, Write as _},
+        sync::Arc,
     },
+    zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions},
 };
 
 #[cfg(feature = "fs")]
 pub use fs::PackOptions;
+pub use zip::DateTime;
 
 /// The media type in a package's `mimetype` entry.
 pub const MEDIA_TYPE: &str = "application/vnd.kanga.kicad-project+zip";
@@ -92,18 +97,79 @@ const MAX_MIMETYPE_SIZE: u64 = 1024;
 /// at. A larger manifest is reported as invalid and ignored; writing one is an error.
 const MAX_MANIFEST_SIZE: u64 = 16 << 20;
 
-/// A project's files in one ZIP container.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Package {
-    /// The project's files, by path.
-    files: BTreeMap<String, ZipEntry>,
+/// An archive a package was opened from. Cloning it shares the bytes and the directory.
+type Archive = ZipArchive<Cursor<Arc<[u8]>>>;
 
-    /// Entries under `META-INF/` other than the manifest, kept as they are.
-    reserved: Vec<ZipEntry>,
+/// What a file in a package holds.
+#[derive(Clone, Debug)]
+enum Contents {
+    /// An entry of the archive the package was opened from, by index, copied as it is stored.
+    Archived(usize),
+
+    /// New contents, compressed when the package is written.
+    New(Vec<u8>),
+}
+
+#[derive(Clone, Debug)]
+struct File {
+    contents: Contents,
+    info: FileInfo,
+}
+
+/// What a package records about a file besides its contents.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct FileInfo {
+    /// When the file was last modified (a ZIP time: local, to two seconds).
+    pub modified: DateTime,
+
+    /// The size of the contents.
+    pub size: u64,
+
+    /// The Unix file type and permissions, if recorded.
+    pub unix_mode: Option<u32>,
+}
+
+/// A project's files in one ZIP container.
+#[derive(Clone, Debug, Default)]
+pub struct Package {
+    /// The archive the package was opened from, if any.
+    archive: Option<Archive>,
+
+    /// The project's files, by path.
+    files: BTreeMap<String, File>,
+
+    /// Entries under `META-INF/` other than the manifest, kept as they are: their paths and
+    /// indexes in the archive.
+    reserved: Vec<(String, usize)>,
 
     project: Option<String>,
-    write_time: ZipTime,
+    write_time: DateTime,
     problems: Vec<PackageProblem>,
+}
+
+fn zip_error(error: impl fmt::Display) -> PackageError {
+    PackageError::Zip(error.to_string())
+}
+
+/// Decompresses entry `index` of `archive`, refusing more than `limit` bytes whatever its header
+/// says.
+fn read_entry(archive: &Archive, index: usize, limit: u64) -> Result<Vec<u8>, String> {
+    let mut archive = archive.clone();
+    let file = archive.by_index(index).map_err(|e| e.to_string())?;
+
+    if file.size() > limit {
+        return Err(format!("larger than {limit} bytes"));
+    }
+
+    let mut data = Vec::new();
+    file.take(limit.saturating_add(1)).read_to_end(&mut data).map_err(|e| e.to_string())?;
+
+    if data.len() as u64 > limit {
+        return Err(format!("larger than {limit} bytes"));
+    }
+
+    Ok(data)
 }
 
 impl Package {
@@ -118,22 +184,41 @@ impl Package {
     /// does not stop it opening (a file missing from the manifest, an unsafe path) is in
     /// [`problems`](Self::problems).
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, PackageError> {
-        let archive = ZipArchive::read(bytes).map_err(PackageError::Zip)?;
+        let archive: Archive = ZipArchive::new(Cursor::new(Arc::from(bytes))).map_err(zip_error)?;
         let mut package = Self::new();
         let mut manifest = None;
 
+        // The archive keeps one entry of each name; the others cannot be reached.
+        if archive.has_duplicate_names() {
+            package.problems.push(PackageProblem::DuplicateNames);
+        }
+
         let (mut seen_mimetype, mut seen_manifest) = (false, false);
 
-        for entry in archive.into_entries() {
-            if entry.is_dir() {
+        for index in 0..archive.len() {
+            let (name, is_dir, info) = {
+                let mut archive = archive.clone();
+                let entry = archive.by_index_raw(index).map_err(zip_error)?;
+                let name = entry
+                    .name()
+                    .map(|name| name.into_owned())
+                    .map_err(|_| String::from_utf8_lossy(entry.name_raw()).into_owned());
+                let info = FileInfo {
+                    modified: entry.last_modified().unwrap_or_default(),
+                    size: entry.size(),
+                    unix_mode: entry.unix_mode(),
+                };
+                (name, entry.is_dir(), info)
+            };
+
+            if is_dir {
                 continue;
             }
 
             // Every name is made safe first, the package's own included, so that an alias such
             // as `./META-INF/manifest.json` is recognized and `META-INF/../../x` is refused.
-            let name = entry.name().to_owned();
-            let Some(path) = paths::normalize(&name) else {
-                package.problems.push(PackageProblem::UnsafePath(name));
+            let Some(path) = name.as_deref().ok().and_then(paths::normalize) else {
+                package.problems.push(PackageProblem::UnsafePath(name.unwrap_or_else(|n| n)));
                 continue;
             };
 
@@ -143,11 +228,12 @@ impl Package {
                     continue;
                 }
 
-                if entry.size() > MAX_MIMETYPE_SIZE {
-                    return Err(PackageError::WrongMediaType(format!("<{} bytes>", entry.size())));
+                if info.size > MAX_MIMETYPE_SIZE {
+                    return Err(PackageError::WrongMediaType(format!("<{} bytes>", info.size)));
                 }
 
-                let data = entry.data().map_err(|error| PackageError::Corrupt { path, error })?;
+                let data = read_entry(&archive, index, MAX_MIMETYPE_SIZE)
+                    .map_err(|error| PackageError::Corrupt { path, error })?;
                 let media_type = String::from_utf8_lossy(&data).trim().to_owned();
 
                 if media_type != MEDIA_TYPE {
@@ -155,17 +241,14 @@ impl Package {
                 }
 
                 // Writing the package again dates its own entries as they were.
-                package.write_time = entry.modified();
+                package.write_time = info.modified;
             } else if path == MANIFEST {
                 if std::mem::replace(&mut seen_manifest, true) {
                     package.problems.push(PackageProblem::DuplicateFile(path));
                     continue;
                 }
 
-                let parsed = Some(entry.size())
-                    .filter(|&size| size <= MAX_MANIFEST_SIZE)
-                    .ok_or_else(|| format!("larger than {MAX_MANIFEST_SIZE} bytes"))
-                    .and_then(|_| entry.data().map_err(|e| e.to_string()))
+                let parsed = read_entry(&archive, index, MAX_MANIFEST_SIZE)
                     .and_then(|data| String::from_utf8(data).map_err(|e| e.to_string()))
                     .and_then(|text| Manifest::parse(&text));
 
@@ -177,13 +260,20 @@ impl Package {
                     Err(e) => package.problems.push(PackageProblem::InvalidManifest(e)),
                 }
             } else if paths::is_reserved(&path) {
-                package.reserved.push(entry.with_name(path));
-            } else if package.files.contains_key(&path) {
-                package.problems.push(PackageProblem::DuplicateFile(path));
+                package.reserved.push((path, index));
             } else {
-                package.files.insert(path.clone(), entry.with_name(path));
+                match package.files.entry(path) {
+                    Entry::Occupied(entry) => {
+                        package.problems.push(PackageProblem::DuplicateFile(entry.key().clone()));
+                    }
+                    Entry::Vacant(entry) => {
+                        entry.insert(File { contents: Contents::Archived(index), info });
+                    }
+                }
             }
         }
+
+        package.archive = Some(archive);
 
         if let Some(manifest) = &manifest {
             // Listed paths are made safe as entry names are, so that an alias such as
@@ -254,11 +344,15 @@ impl Package {
 
     /// The package's bytes: `mimetype`, the manifest, any other `META-INF/` entries, the
     /// project file, and the other files in path order.
+    ///
+    /// Files from the archive the package was opened from are copied without being
+    /// decompressed. (Their general-purpose flags that are specific to a compression method
+    /// are not kept, which matters only for methods other than Deflate that use them.)
     pub fn to_bytes(&self) -> Result<Vec<u8>, PackageError> {
         let manifest = Manifest {
             format: manifest::FORMAT,
             project: self.project.clone(),
-            files: self.ordered_files().map(|entry| entry.name().to_owned()).collect(),
+            files: self.ordered_files().map(|(path, _)| path.clone()).collect(),
         };
 
         // A manifest larger than opening reads would be ignored when the package is opened.
@@ -268,24 +362,71 @@ impl Package {
             return Err(PackageError::ManifestTooLarge(manifest.len() as u64));
         }
 
-        let mut archive = ZipArchive::new();
-        archive
-            .push(ZipEntry::stored(MIMETYPE, MEDIA_TYPE.as_bytes()).with_modified(self.write_time));
-        archive.push(ZipEntry::new(MANIFEST, manifest.as_bytes()).with_modified(self.write_time));
-        self.reserved.iter().cloned().for_each(|entry| archive.push(entry));
-        self.ordered_files().cloned().for_each(|entry| archive.push(entry));
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        let options = SimpleFileOptions::default().last_modified_time(self.write_time);
 
-        archive.to_bytes().map_err(PackageError::Zip)
+        writer
+            .start_file(MIMETYPE, options.compression_method(CompressionMethod::Stored))
+            .map_err(zip_error)?;
+        writer.write_all(MEDIA_TYPE.as_bytes()).map_err(zip_error)?;
+        writer
+            .start_file(MANIFEST, options.compression_method(CompressionMethod::Deflated))
+            .map_err(zip_error)?;
+        writer.write_all(manifest.as_bytes()).map_err(zip_error)?;
+
+        for (path, index) in &self.reserved {
+            self.copy_entry(&mut writer, *index, path)?;
+        }
+
+        for (path, file) in self.ordered_files() {
+            match &file.contents {
+                Contents::Archived(index) => self.copy_entry(&mut writer, *index, path)?,
+                Contents::New(data) => {
+                    let mut options = options
+                        .compression_method(CompressionMethod::Deflated)
+                        .last_modified_time(file.info.modified)
+                        .large_file(data.len() as u64 >= u64::from(u32::MAX));
+
+                    if let Some(mode) = file.info.unix_mode {
+                        options = options.unix_permissions(mode);
+                    }
+
+                    writer.start_file(path.as_str(), options).map_err(zip_error)?;
+                    writer.write_all(data).map_err(zip_error)?;
+                }
+            }
+        }
+
+        Ok(writer.finish().map_err(zip_error)?.into_inner())
+    }
+
+    /// Copies entry `index` of the archive the package was opened from, as it is stored, under
+    /// `path` (renaming it only if its name was not already that).
+    fn copy_entry(
+        &self,
+        writer: &mut ZipWriter<Cursor<Vec<u8>>>,
+        index: usize,
+        path: &str,
+    ) -> Result<(), PackageError> {
+        let Some(archive) = &self.archive else {
+            return Err(PackageError::Zip("the package's archive is missing".to_owned()));
+        };
+
+        let mut archive = archive.clone();
+        let entry = archive.by_index_raw(index).map_err(zip_error)?;
+
+        if entry.name().is_ok_and(|name| name == path) {
+            writer.raw_copy_file(entry)
+        } else {
+            writer.raw_copy_file_rename(entry, path)
+        }
+        .map_err(zip_error)
     }
 
     /// The files, with the project file first.
-    fn ordered_files(&self) -> impl Iterator<Item = &ZipEntry> {
-        let project = self.project.as_ref().and_then(|path| self.files.get(path));
-        let others = self
-            .files
-            .iter()
-            .filter(|(path, _)| Some(*path) != self.project.as_ref())
-            .map(|(_, e)| e);
+    fn ordered_files(&self) -> impl Iterator<Item = (&String, &File)> {
+        let project = self.project.as_ref().and_then(|path| self.files.get_key_value(path));
+        let others = self.files.iter().filter(|(path, _)| Some(*path) != self.project.as_ref());
         project.into_iter().chain(others)
     }
 
@@ -310,51 +451,61 @@ impl Package {
         self.files.keys().map(String::as_str)
     }
 
-    /// The entry for a file, with its modification time and sizes.
-    pub fn entry(&self, path: &str) -> Option<&ZipEntry> {
-        self.files.get(&paths::normalize(path)?)
+    /// A file's modification time, size, and Unix mode.
+    pub fn info(&self, path: &str) -> Option<FileInfo> {
+        Some(self.files.get(&paths::normalize(path)?)?.info)
     }
 
     /// Whether the package has a file at `path`.
     pub fn contains(&self, path: &str) -> bool {
-        self.entry(path).is_some()
+        self.info(path).is_some()
     }
 
     /// The contents of the file at `path`, or `None` if there is none.
     pub fn read(&self, path: &str) -> Result<Option<Vec<u8>>, PackageError> {
-        let Some(entry) = self.entry(path) else { return Ok(None) };
-        entry
-            .data()
-            .map(Some)
-            .map_err(|error| PackageError::Corrupt { path: entry.name().to_owned(), error })
+        let Some(path) = paths::normalize(path) else { return Ok(None) };
+        let Some(file) = self.files.get(&path) else { return Ok(None) };
+        self.contents(&path, file).map(Some)
     }
 
-    /// Writes `data` as the file at `path`, modified at [`write_time`](Self::write_time).
+    /// The contents of `file`, at `path`.
+    fn contents(&self, path: &str, file: &File) -> Result<Vec<u8>, PackageError> {
+        let corrupt = |error: String| PackageError::Corrupt { path: path.to_owned(), error };
+
+        match &file.contents {
+            Contents::New(data) => Ok(data.clone()),
+            Contents::Archived(index) => {
+                let archive = self.archive.as_ref().ok_or_else(|| corrupt("not found".into()))?;
+                read_entry(archive, *index, file.info.size).map_err(corrupt)
+            }
+        }
+    }
+
+    /// Writes `data` as the file at `path`, modified at [`write_time`](Self::write_time). A file
+    /// being replaced keeps its permissions.
     pub fn write(&mut self, path: &str, data: &[u8]) -> Result<(), PackageError> {
         let path = Self::file_path(path)?;
-
-        // Keep the file's permissions if it is being replaced, but not its type (a symbolic
-        // link's data is its target) or set-ID and sticky bits: the new entry is a regular file.
-        let mut entry = ZipEntry::new(path.clone(), data).with_modified(self.write_time);
-
-        if let Some(mode) = self.files.get(&path).and_then(ZipEntry::unix_mode) {
-            entry = entry.with_unix_mode(REGULAR_FILE | (mode & 0o777));
-        }
-
-        self.files.insert(path, entry);
-        Ok(())
+        let unix_mode = self.files.get(&path).and_then(|file| file.info.unix_mode);
+        self.write_file(&path, data, self.write_time, unix_mode)
     }
 
-    /// Adds an entry as it is (keeping its time, permissions, and compressed data), under its
-    /// name made safe. A directory entry is ignored.
-    pub fn insert_entry(&mut self, entry: ZipEntry) -> Result<(), PackageError> {
-        // A package holds files; directories follow from their paths.
-        if entry.is_dir() {
-            return Ok(());
-        }
-
-        let path = Self::file_path(entry.name())?;
-        self.files.insert(path.clone(), entry.with_name(path));
+    /// Writes `data` as the file at `path`, with a modification time and Unix permissions. It
+    /// is a regular file: only the permission bits of `unix_mode` are kept (not a file type, nor
+    /// set-ID and sticky bits).
+    pub fn write_file(
+        &mut self,
+        path: &str,
+        data: &[u8],
+        modified: DateTime,
+        unix_mode: Option<u32>,
+    ) -> Result<(), PackageError> {
+        let path = Self::file_path(path)?;
+        let info = FileInfo {
+            modified,
+            size: data.len() as u64,
+            unix_mode: unix_mode.map(|mode| REGULAR_FILE | (mode & 0o777)),
+        };
+        self.files.insert(path, File { contents: Contents::New(data.to_vec()), info });
         Ok(())
     }
 
@@ -363,15 +514,15 @@ impl Package {
         paths::normalize(path).is_some_and(|path| self.files.remove(&path).is_some())
     }
 
-    /// The modification time given to files written to the package; [`ZipTime::MIN`] unless
-    /// set. (A library cannot read the clock everywhere it runs, so set this to the current
-    /// time where one is wanted.)
-    pub fn write_time(&self) -> ZipTime {
+    /// The modification time given to files written to the package; [`DateTime::default`]
+    /// (the start of 1980) unless set. (A library cannot read the clock everywhere it runs, so
+    /// set this to the current time where one is wanted.)
+    pub fn write_time(&self) -> DateTime {
         self.write_time
     }
 
     /// Sets the modification time given to files written to the package.
-    pub fn set_write_time(&mut self, time: ZipTime) {
+    pub fn set_write_time(&mut self, time: DateTime) {
         self.write_time = time;
     }
 
@@ -433,6 +584,9 @@ pub enum PackageProblem {
     /// Several entries have this path; the first was used.
     DuplicateFile(String),
 
+    /// Several entries have exactly the same name; only one of each can be read.
+    DuplicateNames,
+
     /// The manifest could not be read, so it was ignored.
     InvalidManifest(String),
 
@@ -463,6 +617,9 @@ impl fmt::Display for PackageProblem {
             Self::DuplicateFile(path) => {
                 write!(f, "{path} appears more than once; the first was used")
             }
+            Self::DuplicateNames => {
+                f.write_str("several entries have the same name; only one of each was used")
+            }
             Self::InvalidManifest(e) => write!(f, "the manifest cannot be read ({e}); ignored"),
             Self::AmbiguousProject(paths) => {
                 write!(f, "several project files: {}", paths.join(", "))
@@ -482,8 +639,8 @@ impl fmt::Display for PackageProblem {
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum PackageError {
-    /// The bytes are not a readable ZIP archive.
-    Zip(ZipError),
+    /// The bytes are not a readable ZIP archive, or the archive could not be written.
+    Zip(String),
 
     /// The archive's `mimetype` is for something other than a package.
     WrongMediaType(String),
@@ -497,7 +654,7 @@ pub enum PackageError {
         path: String,
 
         /// Why.
-        error: ZipError,
+        error: String,
     },
 
     /// A path is absolute or leads outside the package.

@@ -15,9 +15,10 @@ version.workspace = true
 default = ["fs"]
 
 # Packing project directories into packages and extracting packages into directories.
-fs = []
+fs = ["dep:time"]
 
 [dependencies]
 kanga-kicad-json.workspace = true
 kanga-kicad-project.workspace = true
-kanga-zip.workspace = true
+time = { workspace = true, optional = true }
+zip.workspace = true
