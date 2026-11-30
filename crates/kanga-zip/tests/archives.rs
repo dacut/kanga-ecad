@@ -247,6 +247,30 @@ fn end_records_inside_comments_are_ignored() {
 }
 
 #[test]
+fn end_records_inside_entries_are_ignored() {
+    // A stored file holding an empty archive's end record, whose comment would run exactly to
+    // the end of the input, as the real record's (empty) comment does.
+    let build = |comment_len: u16| {
+        let mut data = b"before ".to_vec();
+        data.extend(0x0605_4b50u32.to_le_bytes());
+        data.extend([0; 16]);
+        data.extend(comment_len.to_le_bytes());
+        data.extend(b" after");
+        let archive: ZipArchive = [ZipEntry::stored("data.bin", &data)].into_iter().collect();
+        archive.to_bytes().unwrap()
+    };
+
+    let bytes = build(0);
+    let fake = bytes.windows(4).position(|w| w == 0x0605_4b50u32.to_le_bytes()).unwrap();
+    let bytes = build((bytes.len() - fake - 22) as u16);
+    assert_eq!(bytes.windows(4).position(|w| w == 0x0605_4b50u32.to_le_bytes()), Some(fake));
+
+    let read = ZipArchive::read(&bytes).unwrap();
+    assert_eq!(read.entries().len(), 1);
+    assert!(read.get("data.bin").unwrap().data().unwrap().starts_with(b"before "));
+}
+
+#[test]
 fn shared_data_is_refused() {
     let archive: ZipArchive = [ZipEntry::stored("big", &vec![7; 100_000])].into_iter().collect();
     let bytes = archive.to_bytes().unwrap();

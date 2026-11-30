@@ -86,7 +86,7 @@ const MAX_MIMETYPE_SIZE: u64 = 1024;
 
 /// The largest manifest read when opening a package (room for some 200,000 paths), so that a
 /// small, highly compressed archive cannot take much memory before its entries can be looked
-/// at. A larger manifest is reported as invalid and ignored.
+/// at. A larger manifest is reported as invalid and ignored; writing one is an error.
 const MAX_MANIFEST_SIZE: u64 = 16 << 20;
 
 /// A project's files in one ZIP container.
@@ -258,12 +258,17 @@ impl Package {
             files: self.ordered_files().map(|entry| entry.name().to_owned()).collect(),
         };
 
+        // A manifest larger than opening reads would be ignored when the package is opened.
+        let manifest = manifest.to_json();
+
+        if manifest.len() as u64 > MAX_MANIFEST_SIZE {
+            return Err(PackageError::ManifestTooLarge(manifest.len() as u64));
+        }
+
         let mut archive = ZipArchive::new();
         archive
             .push(ZipEntry::stored(MIMETYPE, MEDIA_TYPE.as_bytes()).with_modified(self.write_time));
-        archive.push(
-            ZipEntry::new(MANIFEST, manifest.to_json().as_bytes()).with_modified(self.write_time),
-        );
+        archive.push(ZipEntry::new(MANIFEST, manifest.as_bytes()).with_modified(self.write_time));
         self.reserved.iter().cloned().for_each(|entry| archive.push(entry));
         self.ordered_files().cloned().for_each(|entry| archive.push(entry));
 
@@ -500,6 +505,10 @@ pub enum PackageError {
     /// The package has no project file.
     NoProject,
 
+    /// The package lists too many files, or paths too long, for its manifest to be read when it
+    /// is opened: the manifest would be this many bytes.
+    ManifestTooLarge(u64),
+
     /// The project could not be loaded.
     Load(LoadError),
 
@@ -524,6 +533,11 @@ impl fmt::Display for PackageError {
             Self::InvalidPath(path) => write!(f, "{path:?} is not a path inside the package"),
             Self::Reserved(path) => write!(f, "{path} is reserved for the package itself"),
             Self::NoProject => f.write_str("the package has no project file"),
+            Self::ManifestTooLarge(size) => write!(
+                f,
+                "the package's manifest would be {size} bytes, more than the {MAX_MANIFEST_SIZE} \
+                 that can be read"
+            ),
             Self::Load(e) => write!(f, "{e}"),
             Self::Save(e) => write!(f, "{e}"),
             Self::Io(e) => write!(f, "{e}"),

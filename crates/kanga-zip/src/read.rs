@@ -1,6 +1,9 @@
 //! Reading archives through their central directory.
 
-use crate::{Method, ZipEntry, ZipError, ZipTime, names};
+use {
+    crate::{Method, ZipEntry, ZipError, ZipTime, names},
+    std::ops::Range,
+};
 
 const LOCAL_HEADER: u32 = 0x0403_4b50;
 const CENTRAL_HEADER: u32 = 0x0201_4b50;
@@ -72,29 +75,67 @@ struct Directory {
     /// Where the directory actually ends: at the ZIP64 end record if there is one, else at the
     /// end record.
     end: u64,
+
+    /// Where the end record is.
+    record: u64,
+}
+
+/// A central directory as read from one possible end record: its entries (each without its
+/// data, and where that data is), and the parts of the input the archive occupies.
+struct Reading {
+    end: u64,
+    entries: Vec<(ZipEntry, Range<u64>)>,
+    occupied: Vec<Range<u64>>,
 }
 
 pub(crate) fn read(data: &[u8]) -> Result<Vec<ZipEntry>, ZipError> {
     let bytes = Bytes(data);
-    let candidates = end_records(bytes);
+    let mut readings = Vec::new();
     let mut first_error = None;
 
-    // A comment may hold what looks like an end record, so each candidate is tried in turn and
-    // the first whose directory reads is taken.
-    for end in candidates {
+    // A comment, or an entry's data, may hold what looks like an end record, so every candidate
+    // is read.
+    for end in end_records(bytes) {
         match find_directory(bytes, end).and_then(|directory| read_directory(bytes, &directory)) {
-            Ok(entries) => return Ok(entries),
+            Ok(reading) => readings.push(reading),
             Err(error) => {
                 first_error.get_or_insert(error);
             }
         }
     }
 
-    Err(first_error.unwrap_or(ZipError::NotZip))
+    // One inside another's entries or directory is part of that archive's data, not its end.
+    // Of the rest, the first in the order tried is taken; failing that (each inside another),
+    // the first.
+    let inside_another = |i: usize| {
+        let end = readings[i].end;
+        readings
+            .iter()
+            .enumerate()
+            .any(|(j, other)| j != i && other.occupied.iter().any(|range| range.contains(&end)))
+    };
+    let chosen = (0..readings.len()).find(|&i| !inside_another(i)).unwrap_or(0);
+
+    let Some(reading) = readings.into_iter().nth(chosen) else {
+        return Err(first_error.unwrap_or(ZipError::NotZip));
+    };
+
+    // The data is copied only now, so that candidates not taken cost no memory for it.
+    reading
+        .entries
+        .into_iter()
+        .map(|(mut entry, range)| {
+            entry.stored = bytes
+                .slice(range.start, range.end - range.start)
+                .ok_or_else(|| malformed(&format!("{}: data", entry.name)))?
+                .to_vec();
+            Ok(entry)
+        })
+        .collect()
 }
 
 /// Reads the entries of the central directory described by `directory`.
-fn read_directory(bytes: Bytes, directory: &Directory) -> Result<Vec<ZipEntry>, ZipError> {
+fn read_directory(bytes: Bytes, directory: &Directory) -> Result<Reading, ZipError> {
     let data = bytes.0;
 
     // Data before the archive (as in a self-extracting archive) moves everything by the
@@ -106,9 +147,10 @@ fn read_directory(bytes: Bytes, directory: &Directory) -> Result<Vec<ZipEntry>, 
     let shift =
         start.checked_sub(directory.offset).ok_or_else(|| malformed("central directory offset"))?;
 
-    let mut entries = Vec::with_capacity(
-        usize::try_from(directory.count.min(directory.size / CENTRAL_SIZE as u64)).unwrap_or(0),
-    );
+    let capacity =
+        usize::try_from(directory.count.min(directory.size / CENTRAL_SIZE as u64)).unwrap_or(0);
+    let mut entries = Vec::with_capacity(capacity);
+    let mut occupied = Vec::with_capacity(capacity + 1);
     let mut at = start;
 
     // Entries' data does not overlap, so all of it fits in the input. Holding to that keeps
@@ -116,8 +158,9 @@ fn read_directory(bytes: Bytes, directory: &Directory) -> Result<Vec<ZipEntry>, 
     let mut budget = data.len() as u64;
 
     for _ in 0..directory.count {
-        let (entry, next) = read_entry(bytes, at, shift, &mut budget)?;
-        entries.push(entry);
+        let (entry, local, data, next) = read_entry(bytes, at, shift, &mut budget)?;
+        occupied.push(local..data.end);
+        entries.push((entry, data));
         at = next;
     }
 
@@ -129,10 +172,11 @@ fn read_directory(bytes: Bytes, directory: &Directory) -> Result<Vec<ZipEntry>, 
         return Err(malformed("the entry count does not match the central directory's size"));
     }
 
-    Ok(entries)
+    // The directory, and any ZIP64 end record and locator, up to the end record.
+    occupied.push(start..directory.record);
+    Ok(Reading { end: directory.record, entries, occupied })
 }
 
-/// Finds the end of central directory record, searching back over a comment of up to 64 KiB.
 /// The places an end of central directory record may be, within the last 64 KiB (its comment's
 /// limit), in the order to try them. First those whose comment runs exactly to the end of the
 /// input, earliest first: a later one is inside the earlier one's comment. Then, tolerating data
@@ -169,6 +213,7 @@ fn find_directory(bytes: Bytes, end: u64) -> Result<Directory, ZipError> {
         size: u64::from(field32(12)?),
         offset: u64::from(field32(16)?),
         end,
+        record: end,
     };
 
     // A ZIP64 end record, found through the locator just before the end record.
@@ -193,21 +238,27 @@ fn find_directory(bytes: Bytes, end: u64) -> Result<Directory, ZipError> {
             .ok_or_else(|| malformed("ZIP64 end record"))?;
 
         let field = |offset| bytes.u64(zip64 + offset).ok_or_else(|| malformed("ZIP64 end record"));
-        directory =
-            Directory { count: field(32)?, size: field(40)?, offset: field(48)?, end: zip64 };
+        directory = Directory {
+            count: field(32)?,
+            size: field(40)?,
+            offset: field(48)?,
+            end: zip64,
+            record: end,
+        };
     }
 
     Ok(directory)
 }
 
-/// Reads the central directory header at `at`, and the entry's data through its local header.
-/// Returns the entry and where the next header starts.
+/// Reads the central directory header at `at`, and finds the entry's data through its local
+/// header. Returns the entry (without its data), where its local header starts, where its data
+/// is, and where the next header starts.
 fn read_entry(
     bytes: Bytes,
     at: u64,
     shift: u64,
     budget: &mut u64,
-) -> Result<(ZipEntry, u64), ZipError> {
+) -> Result<(ZipEntry, u64, Range<u64>, u64), ZipError> {
     let header =
         |offset| bytes.u16(at + offset).ok_or_else(|| malformed("central directory header"));
     let header32 =
@@ -266,10 +317,9 @@ fn read_entry(
         .checked_sub(stored_size)
         .ok_or_else(|| malformed(&format!("{name}: data overlaps another entry's")))?;
 
-    let stored = bytes
-        .slice(data_at, stored_size)
-        .ok_or_else(|| malformed(&format!("{name}: data")))?
-        .to_vec();
+    if bytes.slice(data_at, stored_size).is_none() {
+        return Err(malformed(&format!("{name}: data")));
+    }
 
     let entry = ZipEntry {
         name,
@@ -277,14 +327,14 @@ fn read_entry(
         method: Method::from_code(method),
         crc32,
         size,
-        stored,
+        stored: Vec::new(),
         // Traditional (bit 0) or strong (bit 6) encryption.
         encrypted: flags & 0x0041 != 0,
         flags,
         unix_mode: (made_by >> 8 == HOST_UNIX && external >> 16 != 0).then_some(external >> 16),
     };
 
-    Ok((entry, name_at + name_len + extra_len + comment_len))
+    Ok((entry, local, data_at..data_at + stored_size, name_at + name_len + extra_len + comment_len))
 }
 
 /// Splits an extra field into its (ID, data) blocks, ignoring a malformed tail.

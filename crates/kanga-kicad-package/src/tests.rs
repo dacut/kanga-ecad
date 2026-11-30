@@ -284,6 +284,30 @@ fn manifest_problems() {
 }
 
 #[test]
+fn manifests_too_large_to_reopen_are_not_written() {
+    let mut package = Package::new();
+    let directory = vec!["d".repeat(200); 5].join("/");
+
+    for i in 0..17_000 {
+        package.write(&format!("{directory}/{i}.txt"), b"").unwrap();
+    }
+
+    assert!(
+        matches!(package.to_bytes(), Err(PackageError::ManifestTooLarge(size)) if size > 16 << 20)
+    );
+
+    // Just under the limit, it is written and opens with its manifest.
+    let paths: Vec<String> = package.paths().map(str::to_owned).collect();
+    for path in &paths[15_000..] {
+        package.remove(path);
+    }
+
+    let reopened = Package::from_bytes(&package.to_bytes().unwrap()).unwrap();
+    assert_eq!(reopened.problems(), []);
+    assert_eq!(reopened.paths().count(), 15_000);
+}
+
+#[test]
 fn reopening_keeps_the_write_time() {
     let mut package = Package::new();
     package.set_write_time(ZipTime::new(2026, 11, 29, 12, 0, 0).unwrap());
