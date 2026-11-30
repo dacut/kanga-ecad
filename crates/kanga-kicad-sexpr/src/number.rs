@@ -26,9 +26,19 @@ pub const SCHEMATIC_UNITS_LIMIT: f64 = i32::MAX as f64 * 0.7071;
 const MAX_SIGNIFICANT_DIGITS: usize = 767;
 
 /// Reads a number as KiCad's `DSNLEXER::parseDouble` does (with `fast_float`), for text that has
-/// already been recognized as a number: `None` if it is out of range, that is, if it overflows to
-/// infinity or if nonzero digits underflow to zero.
+/// already been recognized as a number: `None` if it starts with `+` (which `fast_float` accepts
+/// only when asked to, and KiCad does not ask) or is out of range.
 pub(crate) fn parse_double(text: &str) -> Option<f64> {
+    if text.starts_with('+') {
+        return None;
+    }
+
+    parse_in_range(text)
+}
+
+/// Reads a number, or `None` if it is out of range for an `f64`: if it overflows to infinity, or
+/// if nonzero digits underflow to zero.
+pub(crate) fn parse_in_range(text: &str) -> Option<f64> {
     let value: f64 = text.parse().ok()?;
     let mantissa = text.split(['e', 'E']).next().unwrap_or(text);
     let underflow = value == 0.0 && mantissa.bytes().any(|b| matches!(b, b'1'..=b'9'));
@@ -173,6 +183,10 @@ mod tests {
         assert_eq!(parse_double("-1e999"), None);
         assert_eq!(parse_double("1e-999"), None);
         assert_eq!(parse_double("0.0001e-999"), None);
+
+        // KiCad's `fast_float` is not asked to allow a leading `+`.
+        assert_eq!(parse_double("+1.5"), None);
+        assert_eq!(parse_in_range("+1.5"), Some(1.5));
     }
 
     #[test]

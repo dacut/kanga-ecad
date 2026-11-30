@@ -26,7 +26,7 @@
 //! - KiCad treats a `#` after a raw newline inside a top-level quoted string as the start of a
 //!   comment line. Here quoted strings are always copied whole.
 
-use crate::parse::{is_sep, is_space};
+use crate::{StringSyntax, parse::space_for};
 
 /// Layout variants, matching KiCad's `KICAD_FORMAT::FORMAT_MODE`.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
@@ -42,6 +42,10 @@ pub enum FormatMode {
 
     /// Keeps each `lib` row of a library table on one line. Used for `fp-lib-table`,
     /// `sym-lib-table`, and `design-block-lib-table`.
+    ///
+    /// Text is read as the library-table grammar reads it (as with
+    /// [`StringSyntax::LibraryTable`](crate::StringSyntax::LibraryTable)): `#` never starts a
+    /// comment, and NUL is not whitespace.
     LibraryTable,
 }
 
@@ -102,6 +106,12 @@ struct Layout<'a> {
     /// Only whitespace has been read since the last line break in the source (or its start), so a
     /// `#` here starts a comment, as the parser reads it.
     line_start: bool,
+
+    /// Whitespace, as the text's syntax defines it.
+    space: fn(u8) -> bool,
+
+    /// Whether `#` lines are comments (they are not in library tables).
+    comments: bool,
 }
 
 impl<'a> Layout<'a> {
@@ -119,14 +129,24 @@ impl<'a> Layout<'a> {
             compact_at: None,
             lib_row_at: None,
             line_start: true,
+            space: space_for(Self::syntax(mode)),
+            comments: Self::syntax(mode) == StringSyntax::Standard,
+        }
+    }
+
+    /// The syntax text laid out in `mode` is read with.
+    fn syntax(mode: FormatMode) -> StringSyntax {
+        match mode {
+            FormatMode::LibraryTable => StringSyntax::LibraryTable,
+            FormatMode::Normal | FormatMode::CompactTextProperties => StringSyntax::Standard,
         }
     }
 
     fn run(&mut self) {
         while let Some(&byte) = self.src.as_bytes().get(self.pos) {
-            if is_space(byte) {
+            if (self.space)(byte) {
                 self.whitespace();
-            } else if byte == b'#' && self.depth == 0 && self.line_start {
+            } else if byte == b'#' && self.comments && self.depth == 0 && self.line_start {
                 self.comment();
             } else {
                 self.line_start = false;
@@ -186,13 +206,17 @@ impl<'a> Layout<'a> {
 
         loop {
             while let Some(&b) = bytes.get(self.pos)
-                && is_space(b)
+                && (self.space)(b)
             {
                 self.line_start |= b == b'\n';
                 self.pos += 1;
             }
 
-            if self.depth > 0 && self.line_start && bytes.get(self.pos) == Some(&b'#') {
+            if self.comments
+                && self.depth > 0
+                && self.line_start
+                && bytes.get(self.pos) == Some(&b'#')
+            {
                 let rest = &bytes[self.pos..];
                 self.pos += rest.iter().position(|&b| b == b'\n').unwrap_or(rest.len());
                 continue;
@@ -216,7 +240,7 @@ impl<'a> Layout<'a> {
         if self.depth == 0 {
             if !self.at_line_start()
                 && !self.out.ends_with(')')
-                && !(self.line_start && next == Some(b'#'))
+                && !(self.comments && self.line_start && next == Some(b'#'))
             {
                 self.out.push(' ');
                 self.column += 1;
@@ -313,7 +337,10 @@ impl<'a> Layout<'a> {
     /// `"` inside it is part of it).
     fn token(&mut self) {
         let rest = &self.src.as_bytes()[self.pos..];
-        let len = rest.iter().position(|&b| is_sep(b)).unwrap_or(rest.len());
+        let len = rest
+            .iter()
+            .position(|&b| (self.space)(b) || matches!(b, b'(' | b')'))
+            .unwrap_or(rest.len());
 
         // `run` only calls this on a byte that is not a separator, so the token is never empty.
         self.copy_to(self.pos + len.max(1));
@@ -419,16 +446,15 @@ mod tests {
     /// Laying out text never changes what the parser reads from it.
     #[test]
     fn preserves_what_parses() {
-        let items = |source: &str| -> Vec<String> {
-            crate::parse_document(source)
-                .unwrap()
-                .items
-                .iter()
-                .map(|item| match item {
-                    crate::Item::Value(v) => v.to_string(),
-                    crate::Item::Comment(c) => format!("#{}", c.text()),
-                })
-                .collect()
+        // The values and comments `source` parses to, read as text laid out in `mode` is read.
+        let items = |source: &str, mode: FormatMode| -> Option<Vec<String>> {
+            let options = crate::ParseOptions::new().with_strings(Layout::syntax(mode));
+            let document = crate::parse_document_with(source, &options).ok()?;
+            let items = document.items.iter().map(|item| match item {
+                crate::Item::Value(v) => v.to_string(),
+                crate::Item::Comment(c) => format!("#{}", c.text()),
+            });
+            Some(items.collect())
         };
 
         let long = "s".repeat(72);
@@ -440,16 +466,38 @@ mod tests {
             format!("(a {long} #notcomment (b {long} #x #y))"),
             "(a\"b \"x  y\" b\"c  d\"e \"f\\\\\" \"g\\\"h\")".to_owned(),
             "(a\0b\t\r\n c)".to_owned(),
+            // A library table's string may span lines.
+            "(t\n  #(lib (name x))\n  (lib (name \"a\\b\nc\")))".to_owned(),
         ];
 
-        for mode in
-            [FormatMode::Normal, FormatMode::CompactTextProperties, FormatMode::LibraryTable]
-        {
-            for source in &sources {
+        let modes =
+            [FormatMode::Normal, FormatMode::CompactTextProperties, FormatMode::LibraryTable];
+
+        for source in &sources {
+            let mut parsed = false;
+
+            for mode in modes {
+                let Some(before) = items(source, mode) else { continue };
                 let out = prettify(source, mode);
-                assert_eq!(items(&out), items(source), "{source:?} became {out:?}");
+                assert_eq!(
+                    items(&out, mode),
+                    Some(before),
+                    "{source:?} became {out:?} in {mode:?}"
+                );
+                parsed = true;
             }
+
+            assert!(parsed, "{source:?} parses in no mode");
         }
+    }
+
+    #[test]
+    fn library_tables_have_no_comments() {
+        let table = |s: &str| prettify(s, FormatMode::LibraryTable);
+        assert_eq!(table("(t\n  #(lib x)\n  a)"), "(t #\n\t(lib x) a)\n");
+        assert_eq!(table("(t a\0b)"), "(t a\0b)\n");
+        // Outside lists too, `#` is a token to keep apart from the one before it.
+        assert_eq!(table("a\n#b"), "a #b\n");
     }
 
     #[test]

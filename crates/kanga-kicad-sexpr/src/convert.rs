@@ -720,7 +720,9 @@ impl ToSexpr for f64 {
 macro_rules! impl_int {
     ($($t:ty),*) => {
         $(
-            /// Reads a number written as an integer that fits in the type.
+            /// Reads a number written as an integer that fits in the type. (This is stricter than
+            /// KiCad's `strtol`-based `parseInt`, which reads `1.5` as 1; KiCad never writes such
+            /// text where it expects an integer.)
             impl FromSexpr for $t {
                 fn from_sexpr(value: &Value, _ctx: &Context) -> Result<Self, DecodeError> {
                     let Some(atom) = value.as_atom().filter(|a| a.kind() == AtomKind::Number) else {

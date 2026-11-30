@@ -363,7 +363,7 @@ impl Atom {
     pub fn number(text: impl Into<String>) -> Result<Self, BuildError> {
         let text = text.into();
 
-        if !is_number(text.as_bytes()) {
+        if !is_number(text.as_bytes()) || crate::number::parse_in_range(&text).is_none() {
             return Err(BuildError::InvalidNumber(text));
         }
 
@@ -371,7 +371,8 @@ impl Atom {
     }
 
     /// Creates a number from a floating-point value, formatted as KiCad does (see
-    /// [`format_double`](crate::number::format_double)). Fails for NaN and infinities.
+    /// [`format_double`](crate::number::format_double)). Fails for NaN and infinities, and for
+    /// values within about 5e298 of `f64::MAX`, whose ten-digit form is too large to read back.
     pub fn from_f64(value: f64) -> Result<Self, BuildError> {
         Self::number(crate::number::format_double(value)?)
     }
@@ -411,8 +412,9 @@ impl Atom {
         (self.kind == AtomKind::String).then_some(self.text.as_str())
     }
 
-    /// The value as an `f64` if this is a number that an `f64` can hold. A number too large for an
-    /// `f64`, or too small to be told from zero, gives `None`, as KiCad refuses such a number.
+    /// The value as an `f64` if this is a number that KiCad reads as a double: `None` for a number
+    /// too large for an `f64`, too small to be told from zero, or written with a leading `+`, all
+    /// of which KiCad refuses.
     pub fn as_f64(&self) -> Option<f64> {
         (self.kind == AtomKind::Number).then(|| crate::number::parse_double(&self.text)).flatten()
     }
@@ -552,6 +554,13 @@ mod tests {
     #[test]
     fn numeric_accessors() {
         assert_eq!(Atom::number("1.270").unwrap().as_f64(), Some(1.27));
+        assert_eq!(Atom::number("+1.5").unwrap().as_f64(), None);
+        assert_eq!(
+            Atom::from_f64(1.7976931345e308),
+            Err(BuildError::InvalidNumber("1.797693135e+308".into()))
+        );
+        assert!(Atom::number("1e999").is_err() && Atom::number("1e-999").is_err());
+        assert!(Atom::number("0e999").is_ok());
         assert_eq!(Atom::number("+42").unwrap().as_i64(), Some(42));
         assert_eq!(Atom::number("1.5").unwrap().as_i64(), None);
         assert_eq!(Atom::string("42").as_i64(), None);
