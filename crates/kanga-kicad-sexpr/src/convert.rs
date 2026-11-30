@@ -696,14 +696,19 @@ impl ToSexpr for bool {
     }
 }
 
-/// Reads a number. Fails, as KiCad does, for a number too large for an `f64` or too small to be
-/// told from zero.
+/// Reads a number. Fails, as KiCad does, for a number written with a leading `+`, too large for
+/// an `f64`, or too small to be told from zero.
 impl FromSexpr for f64 {
     fn from_sexpr(value: &Value, _ctx: &Context) -> Result<Self, DecodeError> {
         match value.as_atom() {
-            Some(atom) if atom.kind() == AtomKind::Number => atom
-                .as_f64()
-                .ok_or_else(|| DecodeError::invalid("a number out of range for a double", value)),
+            Some(atom) if atom.kind() == AtomKind::Number => atom.as_f64().ok_or_else(|| {
+                let problem = if atom.text().starts_with('+') {
+                    "a number with a leading `+`, which KiCad does not accept"
+                } else {
+                    "a number out of range for a double"
+                };
+                DecodeError::invalid(problem, value)
+            }),
             _ => Err(DecodeError::expected("a number", value)),
         }
     }
@@ -779,6 +784,13 @@ mod tests {
         for out_of_range in ["1e999", "-1e999", "1e-999"] {
             let error = decode::<f64>(out_of_range).unwrap_err();
             assert!(error.to_string().contains("out of range"), "{error}");
+        }
+
+        // A leading `+`, which KiCad's lexer also refuses, is reported as such, even when the
+        // number is also out of range.
+        for plus in ["+1.5", "+1e999"] {
+            let error = decode::<f64>(plus).unwrap_err().to_string();
+            assert!(error.contains("leading `+`") && !error.contains("out of range"), "{error}");
         }
 
         assert_eq!(decode::<i32>("-42").unwrap(), -42);
