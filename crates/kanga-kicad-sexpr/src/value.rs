@@ -42,14 +42,22 @@ impl Document {
     /// written on the line of the value before it. With no value before it on its line (it is
     /// first, or follows a comment), it cannot be written, and this returns
     /// [`BuildError::CommentLikeSymbol`].
+    ///
+    /// In [`FormatMode::LibraryTable`], text is read with
+    /// [`StringSyntax::LibraryTable`](crate::StringSyntax::LibraryTable), which has no comments: a
+    /// `#` symbol is written like any other, and a comment cannot be written
+    /// ([`BuildError::CommentInLibraryTable`]).
     pub fn to_kicad_string(&self, mode: FormatMode) -> Result<String, BuildError> {
+        let comments = mode != FormatMode::LibraryTable;
         let mut out = String::new();
         let mut after_value = false;
 
         for item in &self.items {
             match item {
                 Item::Value(Value::Atom(atom))
-                    if atom.kind() == AtomKind::Symbol && atom.text().starts_with('#') =>
+                    if comments
+                        && atom.kind() == AtomKind::Symbol
+                        && atom.text().starts_with('#') =>
                 {
                     if !after_value {
                         return Err(BuildError::CommentLikeSymbol(atom.text().to_owned()));
@@ -64,6 +72,9 @@ impl Document {
                 Item::Value(v) => {
                     out.push_str(&v.to_kicad_string(mode));
                     after_value = true;
+                }
+                Item::Comment(c) if !comments => {
+                    return Err(BuildError::CommentInLibraryTable(c.text().to_owned()));
                 }
                 Item::Comment(c) => {
                     out.push('#');
@@ -185,7 +196,7 @@ impl Value {
         self.as_atom().and_then(Atom::as_string)
     }
 
-    /// Returns the value as an `f64` if this is a number.
+    /// Returns the value as an `f64` if this is a number in range (see [`Atom::as_f64`]).
     pub fn as_f64(&self) -> Option<f64> {
         self.as_atom().and_then(Atom::as_f64)
     }
@@ -363,7 +374,7 @@ impl Atom {
     pub fn number(text: impl Into<String>) -> Result<Self, BuildError> {
         let text = text.into();
 
-        if !is_number(text.as_bytes()) {
+        if !is_number(text.as_bytes()) || crate::number::parse_in_range(&text).is_none() {
             return Err(BuildError::InvalidNumber(text));
         }
 
@@ -371,7 +382,8 @@ impl Atom {
     }
 
     /// Creates a number from a floating-point value, formatted as KiCad does (see
-    /// [`format_double`](crate::number::format_double)). Fails for NaN and infinities.
+    /// [`format_double`](crate::number::format_double)). Fails for NaN and infinities, and for
+    /// values within about 5e298 of `f64::MAX`, whose ten-digit form is too large to read back.
     pub fn from_f64(value: f64) -> Result<Self, BuildError> {
         Self::number(crate::number::format_double(value)?)
     }
@@ -411,9 +423,11 @@ impl Atom {
         (self.kind == AtomKind::String).then_some(self.text.as_str())
     }
 
-    /// The value as an `f64` if this is a number.
+    /// The value as an `f64` if this is a number that KiCad reads as a double: `None` for a number
+    /// too large for an `f64`, too small to be told from zero, or written with a leading `+`, all
+    /// of which KiCad refuses.
     pub fn as_f64(&self) -> Option<f64> {
-        (self.kind == AtomKind::Number).then(|| self.text.parse().ok()).flatten()
+        (self.kind == AtomKind::Number).then(|| crate::number::parse_double(&self.text)).flatten()
     }
 
     /// The value as an `i64` if this is a number written as an integer that fits.
@@ -510,6 +524,27 @@ mod tests {
     }
 
     #[test]
+    fn library_tables_have_no_comments() {
+        let table = crate::ParseOptions::new().with_strings(crate::StringSyntax::LibraryTable);
+
+        // `#` is an ordinary token, wherever it is.
+        let document = crate::parse_document_with("# not a comment\n(t #x)", &table).unwrap();
+        let written = document.to_kicad_string(FormatMode::LibraryTable).unwrap();
+        let reread = crate::parse_document_with(&written, &table).unwrap();
+        let values = |d: &Document| d.values().map(Value::to_string).collect::<Vec<_>>();
+        assert_eq!(values(&reread), values(&document));
+        assert_eq!(values(&reread), ["#", "not", "a", "comment", "(t #x)"]);
+
+        // A comment would read back as values, so it cannot be written there.
+        let document = parse_document("# comment\n(t)").unwrap();
+        assert_eq!(
+            document.to_kicad_string(FormatMode::LibraryTable),
+            Err(BuildError::CommentInLibraryTable(" comment".into()))
+        );
+        assert!(document.to_kicad_string(FormatMode::Normal).is_ok());
+    }
+
+    #[test]
     fn unwritable_hash_symbols() {
         let mut document = parse_document("a #b").unwrap();
         document.items.remove(0);
@@ -551,6 +586,13 @@ mod tests {
     #[test]
     fn numeric_accessors() {
         assert_eq!(Atom::number("1.270").unwrap().as_f64(), Some(1.27));
+        assert_eq!(Atom::number("+1.5").unwrap().as_f64(), None);
+        assert_eq!(
+            Atom::from_f64(1.7976931345e308),
+            Err(BuildError::InvalidNumber("1.797693135e+308".into()))
+        );
+        assert!(Atom::number("1e999").is_err() && Atom::number("1e-999").is_err());
+        assert!(Atom::number("0e999").is_ok());
         assert_eq!(Atom::number("+42").unwrap().as_i64(), Some(42));
         assert_eq!(Atom::number("1.5").unwrap().as_i64(), None);
         assert_eq!(Atom::string("42").as_i64(), None);

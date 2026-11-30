@@ -4,7 +4,7 @@
 
 # Backup files
 **/*.rs.bk
-**/~
+*~
 
 # Coverage reports
 **/*.cov

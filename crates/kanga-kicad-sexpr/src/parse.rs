@@ -46,6 +46,9 @@ pub enum StringSyntax {
     /// Library-table strings (`fp-lib-table`, `sym-lib-table`, `design-block-lib-table`): only
     /// `\n`, `\r`, `\\`, and `\"` are escapes; a backslash before any other character is kept,
     /// so Windows paths such as `C:\libs\foo` read as written. Strings may span lines.
+    ///
+    /// The rest of the text is also read as KiCad's library-table grammar reads it: `#` never
+    /// starts a comment, and NUL is not whitespace.
     LibraryTable,
 }
 
@@ -87,8 +90,11 @@ pub fn parse_document_with(source: &str, options: &ParseOptions) -> Result<Docum
     let bytes = source.as_bytes();
     let mut pos = 0;
 
-    // A '#' is only a comment if it is the first non-blank character on its line.
+    // A '#' is only a comment if it is the first non-blank character on its line (and library
+    // tables have no comments).
     let mut at_line_start = true;
+    let comments = options.strings == StringSyntax::Standard;
+    let space = space_for(options.strings);
 
     let mut items = Vec::new();
 
@@ -96,7 +102,7 @@ pub fn parse_document_with(source: &str, options: &ParseOptions) -> Result<Docum
     let mut stack: Vec<(usize, Vec<Value>)> = Vec::new();
 
     loop {
-        while pos < bytes.len() && is_space(bytes[pos]) {
+        while pos < bytes.len() && space(bytes[pos]) {
             if bytes[pos] == b'\n' {
                 at_line_start = true;
             }
@@ -110,7 +116,7 @@ pub fn parse_document_with(source: &str, options: &ParseOptions) -> Result<Docum
 
         let start = pos;
 
-        if at_line_start && bytes[pos] == b'#' {
+        if comments && at_line_start && bytes[pos] == b'#' {
             let line_end = memchr(b'\n', &bytes[pos..]).map_or(bytes.len(), |i| pos + i);
             let mut text_end = line_end;
 
@@ -160,7 +166,8 @@ pub fn parse_document_with(source: &str, options: &ParseOptions) -> Result<Docum
             }
 
             _ => {
-                while pos < bytes.len() && !is_sep(bytes[pos]) {
+                while pos < bytes.len() && !space(bytes[pos]) && !matches!(bytes[pos], b'(' | b')')
+                {
                     pos += 1;
                 }
 
@@ -328,6 +335,19 @@ pub(crate) fn is_sep(b: u8) -> bool {
     is_space(b) || b == b'(' || b == b')'
 }
 
+/// Whitespace in library tables: what KiCad's PEGTL grammar ends tokens at, besides parentheses.
+pub(crate) fn is_table_space(b: u8) -> bool {
+    matches!(b, b' ' | b'\n' | b'\r' | b'\t')
+}
+
+/// The whitespace of text in a given syntax.
+pub(crate) fn space_for(syntax: StringSyntax) -> fn(u8) -> bool {
+    match syntax {
+        StringSyntax::Standard => is_space,
+        StringSyntax::LibraryTable => is_table_space,
+    }
+}
+
 /// `DSNLEXER::isNumber`: `[-+]?[0-9]*\.?[0-9]*([eE][-+]?[0-9]+)?`, requiring at least one digit
 /// in the mantissa, and matching the whole token.
 pub(crate) fn is_number(s: &[u8]) -> bool {
@@ -420,6 +440,16 @@ mod tests {
     fn whitespace_includes_nul() {
         let value = parse("(a\0b)").unwrap();
         assert_eq!(value.as_list().unwrap().items.len(), 2);
+    }
+
+    #[test]
+    fn library_tables_have_no_comments() {
+        // As KiCad's library-table grammar reads them: `#` is a token and NUL is not whitespace.
+        let table = ParseOptions::new().with_strings(StringSyntax::LibraryTable);
+        let document =
+            parse_document_with("# not a comment\n(t\n  #(lib x)\n a\0b)", &table).unwrap();
+        let values: Vec<String> = document.values().map(Value::to_string).collect();
+        assert_eq!(values, ["#", "not", "a", "comment", "(t # (lib x) a\0b)"]);
     }
 
     #[test]

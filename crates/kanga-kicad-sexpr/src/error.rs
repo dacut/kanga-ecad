@@ -101,6 +101,10 @@ pub enum BuildError {
     /// A top-level symbol starting with `#` has no value before it on its line, so it would be
     /// written at the start of a line, where it reads back as a comment.
     CommentLikeSymbol(String),
+
+    /// A comment cannot be written in a library table, whose grammar has none: it would read
+    /// back as values.
+    CommentInLibraryTable(String),
 }
 
 impl fmt::Display for BuildError {
@@ -111,6 +115,9 @@ impl fmt::Display for BuildError {
             Self::InvalidComment(s) => write!(f, "invalid comment: {s:?}"),
             Self::CommentLikeSymbol(s) => {
                 write!(f, "top-level symbol {s:?} would be written as a comment")
+            }
+            Self::CommentInLibraryTable(s) => {
+                write!(f, "library tables cannot hold comments, such as {s:?}")
             }
         }
     }
