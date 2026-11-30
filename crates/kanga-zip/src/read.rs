@@ -8,6 +8,9 @@ const END: u32 = 0x0605_4b50;
 const ZIP64_END: u32 = 0x0606_4b50;
 const ZIP64_LOCATOR: u32 = 0x0706_4b50;
 
+/// The optional digital signature record, which may follow the central directory's headers.
+const SIGNATURE: u32 = 0x0505_4b50;
+
 /// The ZIP64 extended information extra field.
 const ZIP64_EXTRA: u16 = 0x0001;
 
@@ -86,10 +89,22 @@ pub(crate) fn read(data: &[u8]) -> Result<Vec<ZipEntry>, ZipError> {
     );
     let mut at = start;
 
+    // Entries' data does not overlap, so all of it fits in the input. Holding to that keeps
+    // headers that share data from multiplying the memory used.
+    let mut budget = data.len() as u64;
+
     for _ in 0..directory.count {
-        let (entry, next) = read_entry(bytes, at, shift)?;
+        let (entry, next) = read_entry(bytes, at, shift, &mut budget)?;
         entries.push(entry);
         at = next;
+    }
+
+    // The entries fill the directory, but for an optional signature record at its end.
+    let signed = bytes.u32(at) == Some(SIGNATURE)
+        && bytes.u16(at + 4).is_some_and(|size| at + 6 + u64::from(size) == directory.end);
+
+    if at != directory.end && !signed {
+        return Err(malformed("the entry count does not match the central directory's size"));
     }
 
     Ok(entries)
@@ -101,15 +116,19 @@ fn find_directory(bytes: Bytes) -> Result<Directory, ZipError> {
     let last = len.checked_sub(END_SIZE).ok_or(ZipError::NotZip)?;
     let first = last.saturating_sub(usize::from(MAX16));
 
+    // The record's comment runs to the end of the input. (A signature inside a comment does not.)
+    // Failing that, data after the archive is tolerated.
+    let candidate = |at: usize, fits: fn(usize, usize) -> bool| {
+        bytes.u32(at as u64) == Some(END)
+            && bytes
+                .u16(at as u64 + 20)
+                .is_some_and(|comment| fits(at + END_SIZE + usize::from(comment), len))
+    };
+
     let end = (first..=last)
         .rev()
-        .find(|&at| {
-            let at = at as u64;
-            bytes.u32(at) == Some(END)
-                && bytes
-                    .u16(at + 20)
-                    .is_some_and(|comment| at as usize + END_SIZE + usize::from(comment) <= len)
-        })
+        .find(|&at| candidate(at, |end, len| end == len))
+        .or_else(|| (first..=last).rev().find(|&at| candidate(at, |end, len| end <= len)))
         .ok_or(ZipError::NotZip)? as u64;
 
     let field16 = |offset| bytes.u16(end + offset).ok_or_else(|| malformed("end record"));
@@ -132,12 +151,19 @@ fn find_directory(bytes: Bytes) -> Result<Directory, ZipError> {
     {
         let recorded = bytes.u64(locator + 8).ok_or_else(|| malformed("ZIP64 locator"))?;
 
-        // The record is where the locator says, or (with data before the archive) just
-        // before the locator.
-        let zip64 = [Some(recorded), locator.checked_sub(ZIP64_END_SIZE as u64)]
-            .into_iter()
-            .flatten()
-            .find(|&at| bytes.u32(at) == Some(ZIP64_END))
+        // The record ends at the locator: its size field counts what follows that field,
+        // including any extensible data. It is where the locator says or, with data before the
+        // archive, found by searching back from the locator.
+        let ends_at_locator = |at: u64| {
+            bytes.u32(at) == Some(ZIP64_END)
+                && bytes.u64(at + 4).is_some_and(|size| {
+                    at.checked_add(12).and_then(|e| e.checked_add(size)) == Some(locator)
+                })
+        };
+
+        let zip64 = std::iter::once(recorded)
+            .chain((0..=locator.saturating_sub(ZIP64_END_SIZE as u64)).rev())
+            .find(|&at| ends_at_locator(at))
             .ok_or_else(|| malformed("ZIP64 end record"))?;
 
         let field = |offset| bytes.u64(zip64 + offset).ok_or_else(|| malformed("ZIP64 end record"));
@@ -150,7 +176,12 @@ fn find_directory(bytes: Bytes) -> Result<Directory, ZipError> {
 
 /// Reads the central directory header at `at`, and the entry's data through its local header.
 /// Returns the entry and where the next header starts.
-fn read_entry(bytes: Bytes, at: u64, shift: u64) -> Result<(ZipEntry, u64), ZipError> {
+fn read_entry(
+    bytes: Bytes,
+    at: u64,
+    shift: u64,
+    budget: &mut u64,
+) -> Result<(ZipEntry, u64), ZipError> {
     let header =
         |offset| bytes.u16(at + offset).ok_or_else(|| malformed("central directory header"));
     let header32 =
@@ -205,6 +236,10 @@ fn read_entry(bytes: Bytes, at: u64, shift: u64) -> Result<(ZipEntry, u64), ZipE
 
     let data_at =
         local + LOCAL_SIZE as u64 + u64::from(local_field(26)?) + u64::from(local_field(28)?);
+    *budget = budget
+        .checked_sub(stored_size)
+        .ok_or_else(|| malformed(&format!("{name}: data overlaps another entry's")))?;
+
     let stored = bytes
         .slice(data_at, stored_size)
         .ok_or_else(|| malformed(&format!("{name}: data")))?

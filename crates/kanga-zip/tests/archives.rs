@@ -173,6 +173,109 @@ fn unreadable_entries_are_copied() {
 }
 
 #[test]
+fn encrypted_entries_are_not_written() {
+    let archive: ZipArchive = [ZipEntry::new("doc.txt", b"text")].into_iter().collect();
+    let mut bytes = archive.to_bytes().unwrap();
+    let central = bytes.len() - 22 - (46 + 7);
+    bytes[central + 8] |= 1;
+
+    let read = ZipArchive::read(&bytes).unwrap();
+    assert!(matches!(read.to_bytes(), Err(ZipError::Unsupported(_))));
+}
+
+/// The end record of `bytes`, which has no comment.
+fn end_record(bytes: &[u8]) -> usize {
+    bytes.len() - 22
+}
+
+#[test]
+fn entry_count_must_match_the_directory() {
+    let archive: ZipArchive = ["a", "b", "c"].into_iter().map(|n| ZipEntry::new(n, b"x")).collect();
+    let bytes = archive.to_bytes().unwrap();
+    let end = end_record(&bytes);
+
+    for count in [0u16, 2, 4] {
+        let mut damaged = bytes.clone();
+        damaged[end + 8..end + 10].copy_from_slice(&count.to_le_bytes());
+        damaged[end + 10..end + 12].copy_from_slice(&count.to_le_bytes());
+        assert!(matches!(ZipArchive::read(&damaged), Err(ZipError::Malformed(_))), "{count}");
+    }
+}
+
+#[test]
+fn end_records_inside_comments_are_ignored() {
+    let archive: ZipArchive = ["a", "b"].into_iter().map(|n| ZipEntry::new(n, b"x")).collect();
+    let mut bytes = archive.to_bytes().unwrap();
+
+    // A comment holding what looks like an empty archive's end record, then more text.
+    let mut comment = 0x0605_4b50u32.to_le_bytes().to_vec();
+    comment.extend([0; 18]);
+    comment.extend(b"and some more comment");
+    let end = end_record(&bytes);
+    bytes[end + 20..end + 22].copy_from_slice(&(comment.len() as u16).to_le_bytes());
+    bytes.extend(&comment);
+
+    assert_eq!(ZipArchive::read(&bytes).unwrap().entries().len(), 2);
+}
+
+#[test]
+fn shared_data_is_refused() {
+    let archive: ZipArchive = [ZipEntry::stored("big", &vec![7; 100_000])].into_iter().collect();
+    let bytes = archive.to_bytes().unwrap();
+    let end = end_record(&bytes);
+    let (header_at, header) = (end - (46 + 3), bytes[end - (46 + 3)..end].to_vec());
+
+    // Five central headers all pointing at the one entry's data.
+    let mut damaged = bytes[..header_at].to_vec();
+    (0..5).for_each(|_| damaged.extend(&header));
+    let mut record = bytes[end..].to_vec();
+    record[8..10].copy_from_slice(&5u16.to_le_bytes());
+    record[10..12].copy_from_slice(&5u16.to_le_bytes());
+    record[12..16].copy_from_slice(&(5 * header.len() as u32).to_le_bytes());
+    damaged.extend(record);
+
+    assert!(matches!(ZipArchive::read(&damaged), Err(ZipError::Malformed(_))));
+}
+
+#[test]
+fn zip64_end_records_with_extensible_data() {
+    let archive: ZipArchive = [ZipEntry::new("inside.txt", b"found it")].into_iter().collect();
+    let bytes = archive.to_bytes().unwrap();
+    let end = end_record(&bytes);
+    let directory_size = u32::from_le_bytes(bytes[end + 12..end + 16].try_into().unwrap());
+    let directory_offset = u32::from_le_bytes(bytes[end + 16..end + 20].try_into().unwrap());
+
+    // The ZIP64 end record, with ten bytes of extensible data, and its locator.
+    let mut zip64 = Vec::new();
+    zip64.extend(0x0606_4b50u32.to_le_bytes());
+    zip64.extend((44u64 + 10).to_le_bytes());
+    zip64.extend([0x3f, 0x03, 45, 0]);
+    zip64.extend([0; 8]);
+    zip64.extend(1u64.to_le_bytes());
+    zip64.extend(1u64.to_le_bytes());
+    zip64.extend(u64::from(directory_size).to_le_bytes());
+    zip64.extend(u64::from(directory_offset).to_le_bytes());
+    zip64.extend([0xee; 10]);
+    zip64.extend(0x0706_4b50u32.to_le_bytes());
+    zip64.extend(0u32.to_le_bytes());
+    zip64.extend((end as u64).to_le_bytes());
+    zip64.extend(1u32.to_le_bytes());
+
+    let mut with_zip64 = bytes[..end].to_vec();
+    with_zip64.extend(&zip64);
+    with_zip64.extend(&bytes[end..]);
+    assert_eq!(ZipArchive::read(&with_zip64).unwrap().entries().len(), 1);
+
+    // With data before the archive, the record is no longer where the locator says.
+    let mut prefixed = vec![0u8; 100];
+    prefixed.extend(&with_zip64);
+    assert_eq!(
+        ZipArchive::read(&prefixed).unwrap().get("inside.txt").unwrap().data().unwrap(),
+        b"found it"
+    );
+}
+
+#[test]
 fn checksums_are_checked() {
     let archive: ZipArchive = [ZipEntry::stored("a.txt", b"original")].into_iter().collect();
     let mut bytes = archive.to_bytes().unwrap();

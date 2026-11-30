@@ -6,13 +6,12 @@ pub(crate) const META_INF: &str = "META-INF/";
 pub(crate) const MANIFEST: &str = "META-INF/manifest.json";
 
 /// A safe relative path for an entry name: `\` read as `/`, `.` and empty steps removed. `None`
-/// for a name that is absolute, has a drive or `..` step, or is empty, since extracting it
-/// could write outside the destination.
+/// for a name that is absolute, has a `..` step, has a `:` in any step (a Windows drive, as in
+/// `C:`, or stream), or is empty, since extracting it could write outside the destination.
 pub(crate) fn normalize(name: &str) -> Option<String> {
     let name = name.replace('\\', "/");
-    let bytes = name.as_bytes();
 
-    if name.starts_with('/') || name.contains('\0') || (bytes.len() >= 2 && bytes[1] == b':') {
+    if name.starts_with('/') || name.contains('\0') || name.contains(':') {
         return None;
     }
 
@@ -43,9 +42,19 @@ mod tests {
         assert_eq!(normalize("a/./b//c.kicad_sch").as_deref(), Some("a/b/c.kicad_sch"));
         assert_eq!(normalize("sub\\x.kicad_sch").as_deref(), Some("sub/x.kicad_sch"));
 
-        for unsafe_name in
-            ["../x", "a/../../x", "a/..", "/etc/passwd", "C:/x", "c:x", "", "./", "a\0b"]
-        {
+        for unsafe_name in [
+            "../x",
+            "a/../../x",
+            "a/..",
+            "/etc/passwd",
+            "C:/x",
+            "c:x",
+            "./C:/outside.kicad_sch",
+            "a/b:stream",
+            "",
+            "./",
+            "a\0b",
+        ] {
             assert_eq!(normalize(unsafe_name), None, "{unsafe_name:?}");
         }
 

@@ -114,6 +114,53 @@ fn pack_and_extract() {
 }
 
 #[test]
+fn reserved_files_are_not_packed() {
+    // As left by extracting a package with a tool that writes its own files too.
+    let dir = scratch("reserved_files_are_not_packed");
+    write(&dir.join("demo.kicad_pro"), b"{}");
+    write(&dir.join("META-INF/manifest.json"), br#"{"format": 1, "files": []}"#);
+
+    let package = Package::from_directory(&dir, &PackOptions::default()).unwrap();
+    assert_eq!(package.paths().collect::<Vec<_>>(), ["demo.kicad_pro"]);
+    assert_eq!(package.problems(), [PackageProblem::ReservedPath("META-INF/manifest.json".into())]);
+}
+
+#[cfg(unix)]
+#[test]
+fn extraction_does_not_follow_links() {
+    use std::os::unix::fs::symlink;
+
+    let root = scratch("extraction_does_not_follow_links");
+    let outside = root.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+
+    let mut package = Package::new();
+    package.write("sub/demo.kicad_pro", b"{}").unwrap();
+    package.write("top.kicad_sch", b"new").unwrap();
+
+    // A linked directory on the way to a file.
+    let linked_dir = root.join("linked_dir");
+    fs::create_dir_all(&linked_dir).unwrap();
+    symlink(&outside, linked_dir.join("sub")).unwrap();
+    assert!(package.extract_to(&linked_dir).is_err());
+    assert!(!outside.join("demo.kicad_pro").exists());
+
+    // A link where a file goes.
+    let linked_file = root.join("linked_file");
+    fs::create_dir_all(&linked_file).unwrap();
+    fs::write(outside.join("victim"), b"old").unwrap();
+    symlink(outside.join("victim"), linked_file.join("top.kicad_sch")).unwrap();
+    assert!(package.extract_to(&linked_file).is_err());
+    assert_eq!(fs::read(outside.join("victim")).unwrap(), b"old");
+
+    // An existing ordinary file is replaced.
+    let plain = root.join("plain");
+    write(&plain.join("top.kicad_sch"), b"old");
+    package.extract_to(&plain).unwrap();
+    assert_eq!(fs::read(plain.join("top.kicad_sch")).unwrap(), b"new");
+}
+
+#[test]
 fn choosing_a_project() {
     let dir = scratch("choosing_a_project");
     write(&dir.join("a.kicad_pro"), b"{}");

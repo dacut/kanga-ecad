@@ -72,9 +72,17 @@ pub(crate) fn write(entries: &[ZipEntry]) -> Result<Vec<u8>, ZipError> {
             10
         };
 
-        // UTF-8 names (bit 11), and the encryption flag of a copied encrypted entry.
-        let flags =
-            if name.is_ascii() { 0 } else { 0x0800 } | if entry.encrypted { 0x0001 } else { 0 };
+        // What decrypting an entry needs (its flags, extra fields, and data descriptor) is not
+        // kept, so an encrypted entry cannot be written so that it can still be decrypted.
+        if entry.encrypted {
+            return Err(ZipError::Unsupported(format!(
+                "{}: writing encrypted entries",
+                entry.name
+            )));
+        }
+
+        // UTF-8 names (bit 11).
+        let flags = if name.is_ascii() { 0 } else { 0x0800 };
         let (time, date) = entry.modified.to_dos();
 
         let mut local_extra = Vec::new();

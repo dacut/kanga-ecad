@@ -9,16 +9,12 @@ const CP437_HIGH: &str = "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ
 /// The Info-ZIP Unicode Path extra field, holding a UTF-8 name for a name in another encoding.
 const UNICODE_PATH: u16 = 0x7075;
 
-/// Decodes a name: as UTF-8 if flagged so (or if it is valid UTF-8 anyway, as many tools write
-/// UTF-8 without saying), from a Unicode Path extra field that matches it, or else as code page
-/// 437.
+/// Decodes a name: as UTF-8 if flagged so, from a Unicode Path extra field that matches it, as
+/// UTF-8 if it is valid UTF-8 anyway (many tools write UTF-8 without saying), or else as code
+/// page 437.
 pub(crate) fn decode(raw: &[u8], utf8: bool, extra: &[(u16, &[u8])]) -> String {
     if utf8 {
         return String::from_utf8_lossy(raw).into_owned();
-    }
-
-    if let Ok(name) = std::str::from_utf8(raw) {
-        return name.to_owned();
     }
 
     let unicode = extra.iter().find(|(id, _)| *id == UNICODE_PATH).and_then(|(_, data)| {
@@ -28,7 +24,12 @@ pub(crate) fn decode(raw: &[u8], utf8: bool, extra: &[(u16, &[u8])]) -> String {
         (version == 1 && crc == crc32(raw)).then(|| std::str::from_utf8(name).ok())?
     });
 
+    // A Unicode Path field is explicit, so it comes before guessing that the name is UTF-8.
     if let Some(name) = unicode {
+        return name.to_owned();
+    }
+
+    if let Ok(name) = std::str::from_utf8(raw) {
         return name.to_owned();
     }
 
@@ -60,6 +61,12 @@ mod tests {
         field.extend_from_slice(&crc32(raw).to_le_bytes());
         field.extend_from_slice("Über.txt".as_bytes());
         assert_eq!(decode(raw, false, &[(UNICODE_PATH, &field)]), "Über.txt");
+
+        // An ASCII fallback name with a Unicode Path field takes the field's name.
+        let mut field = vec![1];
+        field.extend_from_slice(&crc32(b"Uber.txt").to_le_bytes());
+        field.extend_from_slice("Über.txt".as_bytes());
+        assert_eq!(decode(b"Uber.txt", false, &[(UNICODE_PATH, &field)]), "Über.txt");
 
         // A stale Unicode Path field (for another name) is ignored.
         assert_eq!(decode(b"\x81x", false, &[(UNICODE_PATH, &field)]), "üx");

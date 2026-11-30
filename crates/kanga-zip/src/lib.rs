@@ -16,8 +16,9 @@
 //! it works the same in WebAssembly: entries are stored or deflated; ZIP64 archives (over 4 GiB
 //! or 65,535 entries) are read and written; archives with data before them (such as
 //! self-extracting ones) are read; and names are decoded as UTF-8, from Info-ZIP Unicode Path
-//! fields, or as code page 437. Encrypted entries and other compression methods are kept and
-//! written back unchanged, but cannot be read. Malformed input gives an error, never a panic.
+//! fields, or as code page 437. Entries compressed with other methods are kept and written back
+//! unchanged, but cannot be read; encrypted entries can be listed, but neither read nor written.
+//! Malformed input gives an error, never a panic.
 //!
 //! An entry keeps its data as stored, so copying an archive does not recompress anything, and
 //! [`ZipEntry::data`] checks the CRC-32 of what it decompresses.
@@ -175,7 +176,7 @@ impl ZipEntry {
         self.name.ends_with('/')
     }
 
-    /// Whether the data is encrypted (which this crate cannot read).
+    /// Whether the data is encrypted (which this crate can neither read nor write).
     pub fn is_encrypted(&self) -> bool {
         self.encrypted
     }

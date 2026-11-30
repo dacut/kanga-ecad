@@ -206,6 +206,54 @@ fn unsafe_and_odd_entries() {
 }
 
 #[test]
+fn reserved_names_are_checked_like_others() {
+    let (_, bytes) = demo_package();
+    let mut archive = ZipArchive::read(&bytes).unwrap();
+
+    // An alias of the manifest, after the real one; an escape through META-INF; a drive after
+    // a `.` step.
+    archive.push(ZipEntry::new("./META-INF/manifest.json", br#"{"format": 1, "files": []}"#));
+    archive.push(ZipEntry::new("META-INF/../../escape.kicad_sch", b"x"));
+    archive.push(ZipEntry::new("./C:/outside.kicad_sch", b"x"));
+
+    let package = Package::from_bytes(&archive.to_bytes().unwrap()).unwrap();
+    assert_eq!(
+        package.problems(),
+        [
+            PackageProblem::DuplicateFile("META-INF/manifest.json".into()),
+            PackageProblem::UnsafePath("META-INF/../../escape.kicad_sch".into()),
+            PackageProblem::UnsafePath("./C:/outside.kicad_sch".into()),
+        ]
+    );
+
+    // Nothing reserved became a project file, and one manifest is written.
+    assert!(package.paths().all(|p| !p.starts_with("META-INF") && !p.contains(':')));
+    let manifests =
+        names(&package.to_bytes().unwrap()).iter().filter(|n| n.contains("manifest")).count();
+    assert_eq!(manifests, 1);
+}
+
+#[test]
+fn reopening_keeps_the_write_time() {
+    let mut package = Package::new();
+    package.set_write_time(ZipTime::new(2026, 11, 29, 12, 0, 0).unwrap());
+    package.write("a.kicad_sch", b"(kicad_sch)").unwrap();
+    let bytes = package.to_bytes().unwrap();
+
+    let reopened = Package::from_bytes(&bytes).unwrap();
+    assert_eq!(reopened.write_time(), package.write_time());
+    assert_eq!(reopened.to_bytes().unwrap(), bytes);
+}
+
+#[test]
+fn directory_entries_are_ignored() {
+    let mut package = Package::new();
+    package.insert_entry(ZipEntry::directory("sub")).unwrap();
+    package.insert_entry(ZipEntry::new("sub/child.kicad_sch", b"x")).unwrap();
+    assert_eq!(package.paths().collect::<Vec<_>>(), ["sub/child.kicad_sch"]);
+}
+
+#[test]
 fn file_access() {
     let mut package = Package::new();
     package.set_write_time(ZipTime::new(2026, 11, 29, 12, 0, 0).unwrap());

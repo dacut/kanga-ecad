@@ -5,9 +5,10 @@ use {
     kanga_kicad_project::{DirectoryFiles, LoadOptions, Problem, Project},
     kanga_zip::{ZipEntry, ZipTime},
     std::{
-        fs, io,
-        path::Path,
-        time::{SystemTime, UNIX_EPOCH},
+        fs,
+        io::{self, Write as _},
+        path::{Path, PathBuf},
+        time::UNIX_EPOCH,
     },
 };
 
@@ -130,8 +131,19 @@ impl Package {
         let mut found = Vec::new();
         collect(dir, "", options.include_extra_files, &mut found)?;
 
+        // Through `insert_entry`, so paths are checked as for any other file; the package's own
+        // (as left by extracting a package with another tool) are skipped.
         for (path, entry) in found {
-            package.files.insert(path, entry);
+            match package.insert_entry(entry) {
+                Ok(()) => {}
+                Err(PackageError::Reserved(_)) => {
+                    package.problems.push(PackageProblem::ReservedPath(path))
+                }
+                Err(PackageError::InvalidPath(_)) => {
+                    package.problems.push(PackageProblem::UnsafePath(path))
+                }
+                Err(e) => return Err(e),
+            }
         }
 
         package.project = match &options.project {
@@ -166,52 +178,94 @@ impl Package {
     /// Writes the project's files into directory `dir` (creating it and subdirectories as
     /// needed), with their modification times and Unix permissions. The package's own
     /// `mimetype` and manifest are not written, so the result is an ordinary KiCad project.
+    ///
+    /// Symbolic links in `dir` are never followed: a link where a subdirectory or a file would
+    /// go is an error, and an existing file is replaced rather than written through. (This is
+    /// checked as each file is written; another process changing `dir` at the same time could
+    /// still get around it.)
     pub fn extract_to(&self, dir: impl AsRef<Path>) -> Result<(), PackageError> {
         let dir = dir.as_ref();
+        fs::create_dir_all(dir).map_err(io_error(dir))?;
 
         for (path, entry) in &self.files {
-            let target = dir.join(path);
             let data = entry
                 .data()
                 .map_err(|error| PackageError::Corrupt { path: path.clone(), error })?;
 
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent).map_err(io_error(parent))?;
+            let (parents, name) = path.rsplit_once('/').unwrap_or(("", path));
+            let mut target = dir.to_path_buf();
+
+            for step in parents.split('/').filter(|s| !s.is_empty()) {
+                target.push(step);
+                make_directory(&target)?;
             }
 
-            fs::write(&target, &data).map_err(io_error(&target))?;
+            target.push(name);
+            remove_existing_file(&target)?;
 
-            let modified = UNIX_EPOCH
-                + std::time::Duration::from_secs(
-                    u64::try_from(entry.modified().to_unix_seconds()).unwrap_or(0),
-                );
-            set_times(&target, modified)?;
-            set_mode(&target, entry.unix_mode())?;
+            // `create_new` fails rather than follow a link, should one appear here meanwhile.
+            let mut file = fs::File::options()
+                .write(true)
+                .create_new(true)
+                .open(&target)
+                .map_err(io_error(&target))?;
+            file.write_all(&data).map_err(io_error(&target))?;
+
+            let seconds = u64::try_from(entry.modified().to_unix_seconds()).unwrap_or(0);
+            let modified = UNIX_EPOCH + std::time::Duration::from_secs(seconds);
+            file.set_modified(modified).map_err(io_error(&target))?;
+            set_mode(&file, &target, entry.unix_mode())?;
         }
 
         Ok(())
     }
 }
 
-fn set_times(path: &Path, modified: SystemTime) -> Result<(), PackageError> {
-    let file = fs::File::options().write(true).open(path).map_err(io_error(path))?;
-    file.set_modified(modified).map_err(io_error(path))
+fn not_followed(path: &Path) -> PackageError {
+    PackageError::Io(format!("{}: a symbolic link, which is not followed", path.display()))
+}
+
+/// Makes the directory at `path` unless there is one, refusing a link.
+fn make_directory(path: &PathBuf) -> Result<(), PackageError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => Err(not_followed(path)),
+        Ok(metadata) if metadata.is_dir() => Ok(()),
+        Ok(_) => Err(PackageError::Io(format!("{}: not a directory", path.display()))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            fs::create_dir(path).map_err(io_error(path))
+        }
+        Err(e) => Err(io_error(path)(e)),
+    }
+}
+
+/// Removes a file at `path` so that it can be created anew, refusing a link or a directory.
+fn remove_existing_file(path: &PathBuf) -> Result<(), PackageError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => Err(not_followed(path)),
+        Ok(metadata) if metadata.is_dir() => {
+            Err(PackageError::Io(format!("{}: a directory, not a file", path.display())))
+        }
+        Ok(_) => fs::remove_file(path).map_err(io_error(path)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(io_error(path)(e)),
+    }
 }
 
 #[cfg(unix)]
-fn set_mode(path: &Path, mode: Option<u32>) -> Result<(), PackageError> {
+fn set_mode(file: &fs::File, path: &Path, mode: Option<u32>) -> Result<(), PackageError> {
     use std::os::unix::fs::PermissionsExt as _;
 
     match mode {
         // Only permission bits, and never more than the owner could already do.
-        Some(mode) => fs::set_permissions(path, fs::Permissions::from_mode(mode & 0o755))
-            .map_err(io_error(path)),
+        Some(mode) => {
+            file.set_permissions(fs::Permissions::from_mode(mode & 0o755)).map_err(io_error(path))
+        }
         None => Ok(()),
     }
 }
 
 #[cfg(not(unix))]
-fn set_mode(_: &Path, _: Option<u32>) -> Result<(), PackageError> {
+fn set_mode(_: &fs::File, _: &Path, _: Option<u32>) -> Result<(), PackageError> {
     Ok(())
 }
 

@@ -64,8 +64,12 @@ use {
     },
     kanga_zip::{ZipArchive, ZipEntry, ZipError, ZipTime},
     manifest::Manifest,
-    paths::{MANIFEST, META_INF, MIMETYPE},
-    std::{collections::BTreeMap, error::Error, fmt},
+    paths::{MANIFEST, MIMETYPE},
+    std::{
+        collections::{BTreeMap, BTreeSet},
+        error::Error,
+        fmt,
+    },
 };
 
 #[cfg(feature = "fs")]
@@ -107,18 +111,42 @@ impl Package {
         let mut package = Self::new();
         let mut manifest = None;
 
-        for entry in archive.into_entries() {
-            let name = entry.name().to_owned();
+        let (mut seen_mimetype, mut seen_manifest) = (false, false);
 
-            if name == MIMETYPE {
-                let data =
-                    entry.data().map_err(|error| PackageError::Corrupt { path: name, error })?;
+        for entry in archive.into_entries() {
+            if entry.is_dir() {
+                continue;
+            }
+
+            // Every name is made safe first, the package's own included, so that an alias such
+            // as `./META-INF/manifest.json` is recognized and `META-INF/../../x` is refused.
+            let name = entry.name().to_owned();
+            let Some(path) = paths::normalize(&name) else {
+                package.problems.push(PackageProblem::UnsafePath(name));
+                continue;
+            };
+
+            if path == MIMETYPE {
+                if std::mem::replace(&mut seen_mimetype, true) {
+                    package.problems.push(PackageProblem::DuplicateFile(path));
+                    continue;
+                }
+
+                let data = entry.data().map_err(|error| PackageError::Corrupt { path, error })?;
                 let media_type = String::from_utf8_lossy(&data).trim().to_owned();
 
                 if media_type != MEDIA_TYPE {
                     return Err(PackageError::WrongMediaType(media_type));
                 }
-            } else if name == MANIFEST {
+
+                // Writing the package again dates its own entries as they were.
+                package.write_time = entry.modified();
+            } else if path == MANIFEST {
+                if std::mem::replace(&mut seen_manifest, true) {
+                    package.problems.push(PackageProblem::DuplicateFile(path));
+                    continue;
+                }
+
                 let parsed = entry
                     .data()
                     .map_err(|e| e.to_string())
@@ -132,22 +160,18 @@ impl Package {
                     Ok(parsed) => manifest = Some(parsed),
                     Err(e) => package.problems.push(PackageProblem::InvalidManifest(e)),
                 }
-            } else if name.starts_with(META_INF) {
-                package.reserved.push(entry);
-            } else if !entry.is_dir() {
-                match paths::normalize(&name) {
-                    None => package.problems.push(PackageProblem::UnsafePath(name)),
-                    Some(path) if package.files.contains_key(&path) => {
-                        package.problems.push(PackageProblem::DuplicateFile(path));
-                    }
-                    Some(path) => {
-                        package.files.insert(path.clone(), entry.with_name(path));
-                    }
-                }
+            } else if paths::is_reserved(&path) {
+                package.reserved.push(entry.with_name(path));
+            } else if package.files.contains_key(&path) {
+                package.problems.push(PackageProblem::DuplicateFile(path));
+            } else {
+                package.files.insert(path.clone(), entry.with_name(path));
             }
         }
 
         if let Some(manifest) = &manifest {
+            let listed: BTreeSet<&String> = manifest.files.iter().collect();
+
             for file in &manifest.files {
                 if !package.files.contains_key(file) {
                     package.problems.push(PackageProblem::MissingFile(file.clone()));
@@ -155,7 +179,7 @@ impl Package {
             }
 
             for file in package.files.keys() {
-                if !manifest.files.contains(file) {
+                if !listed.contains(file) {
                     package.problems.push(PackageProblem::UnlistedFile(file.clone()));
                 }
             }
@@ -277,8 +301,13 @@ impl Package {
     }
 
     /// Adds an entry as it is (keeping its time, permissions, and compressed data), under its
-    /// name made safe.
+    /// name made safe. A directory entry is ignored.
     pub fn insert_entry(&mut self, entry: ZipEntry) -> Result<(), PackageError> {
+        // A package holds files; directories follow from their paths.
+        if entry.is_dir() {
+            return Ok(());
+        }
+
         let path = Self::file_path(entry.name())?;
         self.files.insert(path.clone(), entry.with_name(path));
         Ok(())
@@ -368,6 +397,11 @@ pub enum PackageProblem {
     /// When packing a directory: the project uses a file outside it, which a package cannot
     /// hold.
     OutsideProject(String),
+
+    /// When packing a directory: a file's path is one the package reserves for itself
+    /// (`mimetype`, or under `META-INF/`, as left by extracting a package with another tool), so
+    /// it was skipped.
+    ReservedPath(String),
 }
 
 impl fmt::Display for PackageProblem {
@@ -382,6 +416,9 @@ impl fmt::Display for PackageProblem {
             Self::InvalidManifest(e) => write!(f, "the manifest cannot be read ({e}); ignored"),
             Self::AmbiguousProject(paths) => {
                 write!(f, "several project files: {}", paths.join(", "))
+            }
+            Self::ReservedPath(path) => {
+                write!(f, "{path} is reserved for the package itself; skipped")
             }
             Self::OutsideProject(path) => {
                 write!(f, "{path} is outside the project directory, so it is not packed")
