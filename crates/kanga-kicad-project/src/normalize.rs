@@ -87,25 +87,26 @@ impl Project {
         self.file.set_filename(&format!("{}.kicad_pro", self.name));
 
         // As `SCHEMATIC::TopLevelSheetInfos`: the loaded top-level sheets, with their files
-        // relative to the project directory.
-        let directory = files::parent(&self.file_path);
-        let sheets: Vec<TopLevelSheet> = self
-            .top_level_sheets()
-            .into_iter()
-            .map(|mut sheet| {
-                if let Some(relative) = sheet
-                    .filename
-                    .strip_prefix(&format!("{directory}/"))
-                    .filter(|_| !directory.is_empty())
-                {
-                    sheet.filename = relative.to_owned();
-                }
-                sheet
+        // relative to the project directory (or as recorded, if that cannot be expressed).
+        let directory = files::parent(&self.file_path).to_owned();
+        let recorded = self.file.top_level_sheets();
+        let loaded = self.top_level_sheets();
+        let sheets: Vec<TopLevelSheet> = loaded
+            .iter()
+            .map(|sheet| {
+                let index = self.top_level.iter().position(|file| *file == sheet.filename);
+                let filename = files::relative_to(&directory, &sheet.filename)
+                    .or_else(|| index.and_then(|i| recorded.get(i)).map(|r| r.filename.clone()))
+                    .unwrap_or_else(|| sheet.filename.clone());
+                TopLevelSheet { filename, ..sheet.clone() }
             })
             .collect();
 
         if !sheets.is_empty() {
             self.file.set_top_level_sheets(&sheets);
+
+            // Keep the files in step with the entries, which now leave out those that did not load.
+            self.top_level = loaded.into_iter().map(|sheet| sheet.filename).collect();
         }
     }
 
@@ -272,7 +273,7 @@ fn normalize_symbol(symbol: &mut PlacedSymbol, ordinal: Option<&InstancePath>, c
         let mut all = symbol.instances.iter().flat_map(|project| &project.paths);
 
         match ordinal {
-            Some(path) => all.find(|instance| instance.path == *path),
+            Some(path) => all.find(|instance| strip_virtual_root(&instance.path) == *path),
             None => all.next(),
         }
     };
@@ -302,7 +303,7 @@ fn normalize_sheet(sheet: &mut Sheet, ctx: &Context) {
             let Some(&key) = instance.path.0.first() else { continue };
             let in_project = ctx.in_project(&instance.path);
 
-            if in_project && !ctx.parents.contains(&instance.path) {
+            if in_project && !ctx.parents.contains(&strip_virtual_root(&instance.path)) {
                 continue;
             }
 

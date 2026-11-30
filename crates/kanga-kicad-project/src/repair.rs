@@ -1,7 +1,7 @@
 //! KiCad's repairs when it opens a project.
 
 use {
-    crate::{Project, SheetPath},
+    crate::{Project, SheetPath, hierarchy::strip_virtual_root},
     kanga_kicad_schematic::{
         InstancePath, Item, PageInstance, ProjectInstances, SheetInstance, SymbolInstance,
     },
@@ -138,7 +138,8 @@ impl Project {
                         .flat_map(|project| project.paths.iter().map(move |i| (project, i)))
                 };
 
-                if all().any(|(_, instance)| instance.path == sheet_path.path) {
+                if all().any(|(_, instance)| strip_virtual_root(&instance.path) == sheet_path.path)
+                {
                     continue;
                 }
 
@@ -171,7 +172,7 @@ impl Project {
         for (file, schematic) in &mut self.schematics {
             let valid = uses.get(file.as_str());
             let keep = |name: &str, path: &InstancePath| {
-                name != self.name || valid.is_some_and(|v| v.contains(path))
+                name != self.name || valid.is_some_and(|v| v.contains(&strip_virtual_root(path)))
             };
 
             for item in &mut schematic.items {
@@ -251,7 +252,9 @@ impl Project {
             return;
         };
 
-        match sheet.instances.iter_mut().flat_map(|p| &mut p.paths).find(|i| i.path == parent) {
+        let mut instances = sheet.instances.iter_mut().flat_map(|p| &mut p.paths);
+
+        match instances.find(|i| strip_virtual_root(&i.path) == parent) {
             Some(instance) => instance.page = page,
             None => sheet.instances.push(ProjectInstances {
                 name: self.name.clone(),

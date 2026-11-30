@@ -46,20 +46,17 @@ pub(crate) fn compare_sheet_paths(a: &SheetPath, b: &SheetPath) -> Ordering {
 
 /// Compares page numbers as KiCad's `SCH_SHEET::ComparePageNum` does: integers numerically and
 /// before anything else, then other text in natural order.
+///
+/// Different text for the same number (`1` and `01`) compares as equal, so that their position in
+/// the hierarchy decides. KiCad's version calls each greater than the other, which is not an
+/// ordering (and would make sorting fail).
 pub fn compare_page_numbers(a: &str, b: &str) -> Ordering {
     if a == b {
         return Ordering::Equal;
     }
 
     match (a.parse::<i64>(), b.parse::<i64>()) {
-        // Different text with the same number ("1" and "01") compares as greater, as in KiCad.
-        (Ok(x), Ok(y)) => {
-            if x < y {
-                Ordering::Less
-            } else {
-                Ordering::Greater
-            }
-        }
+        (Ok(x), Ok(y)) => x.cmp(&y),
         (Ok(_), Err(_)) => Ordering::Less,
         (Err(_), Ok(_)) => Ordering::Greater,
         (Err(_), Err(_)) => natural_compare(a, b),
@@ -135,7 +132,12 @@ mod tests {
         assert_eq!(compare_page_numbers("A2", "A10"), Ordering::Less);
         assert_eq!(compare_page_numbers("A", "A1"), Ordering::Less);
         assert_eq!(compare_page_numbers("x", "x"), Ordering::Equal);
-        assert_eq!(compare_page_numbers("01", "1"), Ordering::Greater);
-        assert_eq!(compare_page_numbers("1", "01"), Ordering::Greater);
+        assert_eq!(compare_page_numbers("01", "1"), Ordering::Equal);
+        assert_eq!(compare_page_numbers("1", "01"), Ordering::Equal);
+
+        // A total order, so sorting with it works.
+        let mut pages = ["01", "1", "A", "001", "2", "B1", "1", "02"];
+        pages.sort_by(|a, b| compare_page_numbers(a, b));
+        assert_eq!(pages, ["01", "1", "001", "1", "2", "02", "A", "B1"]);
     }
 }

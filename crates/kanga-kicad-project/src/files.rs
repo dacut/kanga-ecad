@@ -106,9 +106,14 @@ impl fmt::Display for FileError {
 
 impl std::error::Error for FileError {}
 
-/// The directory part of `path` (empty for a file at the root).
+/// The directory part of `path`: empty for a file at the root of the file source, and `/` for one
+/// at the root of the file system.
 pub(crate) fn parent(path: &str) -> &str {
-    path.rfind('/').map_or("", |i| &path[..i])
+    match path.rfind('/') {
+        Some(0) => "/",
+        Some(i) => &path[..i],
+        None => "",
+    }
 }
 
 /// Whether `path` is absolute (Unix, UNC, or a Windows drive).
@@ -124,12 +129,44 @@ fn is_absolute(path: &str) -> bool {
 pub(crate) fn resolve(dir: &str, path: &str) -> String {
     let path = path.replace('\\', "/");
 
-    let joined = if is_absolute(&path) || dir.is_empty() { path } else { format!("{dir}/{path}") };
+    let joined = if is_absolute(&path) || dir.is_empty() {
+        path
+    } else if dir.ends_with('/') {
+        format!("{dir}{path}")
+    } else {
+        format!("{dir}/{path}")
+    };
+
     normalize(&joined)
 }
 
-/// Removes `.` steps, empty steps, and `..` steps that follow a named step.
+/// `path` (relative to the file source, like `dir`) relative to directory `dir`, with `..` steps
+/// where it is outside `dir`; an absolute `path` is returned as it is. `None` if it cannot be
+/// expressed, because `dir` climbs out of the file source further than `path` does.
+pub(crate) fn relative_to(dir: &str, path: &str) -> Option<String> {
+    if is_absolute(path) {
+        return Some(path.to_owned());
+    }
+
+    let dir = normalize(dir);
+    let steps =
+        |s: &str| s.split('/').filter(|s| !s.is_empty()).map(str::to_owned).collect::<Vec<_>>();
+    let (dir, path) = (steps(&dir), steps(&normalize(path)));
+    let common = dir.iter().zip(&path).take_while(|(a, b)| a == b).count();
+
+    // Climbing out of a directory named `..` would need the name of the one it is in.
+    if dir[common..].iter().any(|step| step == "..") {
+        return None;
+    }
+
+    let up = std::iter::repeat_n("..".to_owned(), dir.len() - common);
+    Some(up.chain(path[common..].iter().cloned()).collect::<Vec<_>>().join("/"))
+}
+
+/// Removes `.` steps, empty steps, and `..` steps that follow a named step. A leading `//` (a
+/// Windows network share) is kept.
 pub(crate) fn normalize(path: &str) -> String {
+    let unc = path.starts_with("//");
     let absolute = path.starts_with('/');
     let mut steps: Vec<&str> = Vec::new();
 
@@ -144,7 +181,14 @@ pub(crate) fn normalize(path: &str) -> String {
     }
 
     let joined = steps.join("/");
-    if absolute { format!("/{joined}") } else { joined }
+
+    if unc {
+        format!("//{joined}")
+    } else if absolute {
+        format!("/{joined}")
+    } else {
+        joined
+    }
 }
 
 /// Replaces `${NAME}` with the project's text variable `NAME`, leaving unknown names as they are.
@@ -191,6 +235,30 @@ mod tests {
         assert_eq!(resolve("", "../up.kicad_sch"), "../up.kicad_sch");
         assert_eq!(parent("a/b/c.kicad_sch"), "a/b");
         assert_eq!(parent("c.kicad_sch"), "");
+
+        // The root of the file system, and network shares.
+        assert_eq!(parent("/demo.kicad_pro"), "/");
+        assert_eq!(resolve("/", "demo.kicad_sch"), "/demo.kicad_sch");
+        assert_eq!(
+            resolve("sub", "\\\\server\\share\\root.kicad_sch"),
+            "//server/share/root.kicad_sch"
+        );
+        assert_eq!(resolve("//server/share", "a/../b.kicad_sch"), "//server/share/b.kicad_sch");
+    }
+
+    #[test]
+    fn relative_paths() {
+        assert_eq!(relative_to("proj", "proj/a.kicad_sch").as_deref(), Some("a.kicad_sch"));
+        assert_eq!(
+            relative_to("proj", "shared/root.kicad_sch").as_deref(),
+            Some("../shared/root.kicad_sch")
+        );
+        assert_eq!(relative_to("a/b", "a/c/d.kicad_sch").as_deref(), Some("../c/d.kicad_sch"));
+        assert_eq!(relative_to("", "a.kicad_sch").as_deref(), Some("a.kicad_sch"));
+        assert_eq!(relative_to("proj", "../up.kicad_sch").as_deref(), Some("../../up.kicad_sch"));
+        assert_eq!(relative_to("proj", "/abs/x.kicad_sch").as_deref(), Some("/abs/x.kicad_sch"));
+        assert_eq!(relative_to("../proj", "x.kicad_sch"), None);
+        assert_eq!(relative_to("../proj", "../proj/x.kicad_sch").as_deref(), Some("x.kicad_sch"));
     }
 
     #[test]

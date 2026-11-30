@@ -277,6 +277,94 @@ fn multiple_top_level_sheets() {
 }
 
 #[test]
+fn missing_roots_keep_the_rest_aligned() {
+    let project_file = format!(
+        r#"{{"schematic": {{"top_level_sheets": [
+            {{"filename": "missing.kicad_sch", "name": "Gone", "uuid": "{}"}},
+            {{"filename": "b.kicad_sch", "name": "Second", "uuid": "{}"}}
+        ]}}}}"#,
+        u(0x40),
+        u(0x50)
+    );
+
+    let mut files = MemoryFiles::new();
+    files.insert("demo.kicad_pro", project_file);
+    files.insert("b.kicad_sch", schematic(0x20, &root_pages("1")));
+
+    let mut project = load(&files);
+    let second =
+        TopLevelSheet { uuid: uuid(0x50), name: "Second".into(), filename: "b.kicad_sch".into() };
+    assert_eq!(project.top_level_sheets(), std::slice::from_ref(&second));
+
+    // Saving drops the root that did not load, as KiCad does, and keeps the other's identity.
+    project.normalize();
+    assert_eq!(project.file.top_level_sheets(), std::slice::from_ref(&second));
+    assert_eq!(project.top_level_sheets(), std::slice::from_ref(&second));
+    project.normalize();
+    assert_eq!(project.top_level_sheets(), [second]);
+}
+
+#[test]
+fn roots_outside_the_project_directory() {
+    let mut files = MemoryFiles::new();
+    files.insert(
+        "proj/demo.kicad_pro",
+        r#"{"schematic": {"top_level_sheets": [{"filename": "../shared/root.kicad_sch", "name": "demo", "uuid": "00000000-0000-0000-0000-000000000000"}]}}"#,
+    );
+    files.insert("shared/root.kicad_sch", schematic(1, &root_pages("1")));
+
+    let mut project =
+        Project::load(&files, "proj/demo.kicad_pro", &LoadOptions::default()).unwrap();
+    assert_eq!(project.problems, []);
+    assert_eq!(project.top_level, ["shared/root.kicad_sch"]);
+
+    project.normalize();
+    assert_eq!(project.file.top_level_sheets()[0].filename, "../shared/root.kicad_sch");
+
+    let written: MemoryFiles =
+        project.to_kicad_files().unwrap().iter().map(|(p, t)| (p.as_str(), t.as_str())).collect();
+    let reloaded = Project::load(&written, "proj/demo.kicad_pro", &LoadOptions::default()).unwrap();
+    assert_eq!(reloaded.problems, []);
+    assert_eq!(reloaded.top_level, ["shared/root.kicad_sch"]);
+}
+
+#[test]
+fn virtual_root_prefixes_are_ignored() {
+    // A sheet instance whose path starts with the virtual root's nil UUID.
+    let prefixed = format!("/{}/{}", u(0), u(1));
+    let root = format!(
+        "{}{}",
+        sheet(0xa, 10, "A", "a.kicad_sch", &[("demo", &prefixed, "7")]),
+        root_pages("1")
+    );
+
+    let mut files = MemoryFiles::new();
+    files.insert("demo.kicad_pro", "{}");
+    files.insert("demo.kicad_sch", schematic(1, &root));
+    files.insert(
+        "a.kicad_sch",
+        schematic(
+            2,
+            &resistor(0x100, "R1", &[("demo", &format!("/{}/{}/{}", u(0), u(1), u(0xa)), "R5", 2)]),
+        ),
+    );
+
+    let mut project = load(&files);
+    let pages: Vec<&str> = project.hierarchy.iter().map(|p| p.page.as_str()).collect();
+    assert_eq!(pages, ["1", "7"]);
+
+    // Repair and normalizing keep the instances (and their pages and references).
+    project.normalize();
+    let sheet = project.schematics["demo.kicad_sch"].sheets().next().unwrap().clone();
+    let kept: Vec<(&InstancePath, &str)> =
+        sheet.instances.iter().flat_map(|p| &p.paths).map(|i| (&i.path, i.page.as_str())).collect();
+    assert_eq!(kept, [(&path(&[0, 1]), "7")]);
+
+    let [symbol] = &symbols(&project, "a.kicad_sch")[..] else { panic!("one symbol") };
+    assert_eq!((symbol.reference(), symbol.unit), (Some("R5"), 2));
+}
+
+#[test]
 fn normalize_refreshes_references_and_prunes_instances() {
     let root = format!("/{}", u(1));
     let (a, b, orphan) =
