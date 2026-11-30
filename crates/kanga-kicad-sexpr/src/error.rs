@@ -97,6 +97,10 @@ pub enum BuildError {
 
     /// The text cannot appear in a comment (it contains a line break).
     InvalidComment(String),
+
+    /// A top-level symbol starting with `#` has no value before it on its line, so it would be
+    /// written at the start of a line, where it reads back as a comment.
+    CommentLikeSymbol(String),
 }
 
 impl fmt::Display for BuildError {
@@ -105,6 +109,9 @@ impl fmt::Display for BuildError {
             Self::InvalidSymbol(s) => write!(f, "invalid symbol: {s:?}"),
             Self::InvalidNumber(s) => write!(f, "invalid number: {s:?}"),
             Self::InvalidComment(s) => write!(f, "invalid comment: {s:?}"),
+            Self::CommentLikeSymbol(s) => {
+                write!(f, "top-level symbol {s:?} would be written as a comment")
+            }
         }
     }
 }

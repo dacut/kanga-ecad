@@ -36,21 +36,45 @@ impl Document {
     ///
     /// Each top-level value is formatted with [`prettify`] and ends with a newline. Each comment
     /// is written on its own line.
-    pub fn to_kicad_string(&self, mode: FormatMode) -> String {
+    ///
+    /// A top-level symbol starting with `#` (which can be parsed, as in `a #b`, but not built
+    /// with [`Atom::symbol`]) would read back as a comment at the start of a line, so it is
+    /// written on the line of the value before it. With no value before it on its line (it is
+    /// first, or follows a comment), it cannot be written, and this returns
+    /// [`BuildError::CommentLikeSymbol`].
+    pub fn to_kicad_string(&self, mode: FormatMode) -> Result<String, BuildError> {
         let mut out = String::new();
+        let mut after_value = false;
 
         for item in &self.items {
             match item {
-                Item::Value(v) => out.push_str(&v.to_kicad_string(mode)),
+                Item::Value(Value::Atom(atom))
+                    if atom.kind() == AtomKind::Symbol && atom.text().starts_with('#') =>
+                {
+                    if !after_value {
+                        return Err(BuildError::CommentLikeSymbol(atom.text().to_owned()));
+                    }
+
+                    // Replace the previous value's line break.
+                    out.pop();
+                    out.push(' ');
+                    out.push_str(atom.text());
+                    out.push('\n');
+                }
+                Item::Value(v) => {
+                    out.push_str(&v.to_kicad_string(mode));
+                    after_value = true;
+                }
                 Item::Comment(c) => {
                     out.push('#');
                     out.push_str(c.text());
                     out.push('\n');
+                    after_value = false;
                 }
             }
         }
 
-        out
+        Ok(out)
     }
 }
 
@@ -180,6 +204,9 @@ impl Value {
     }
 
     /// Formats the value the way KiCad writes files: [`prettify`]d, ending with a newline.
+    ///
+    /// What is written reads back as the same value, except for a bare symbol starting with `#`
+    /// on its own, which reads back as a comment (see [`Document::to_kicad_string`]).
     pub fn to_kicad_string(&self, mode: FormatMode) -> String {
         prettify(&self.to_string(), mode)
     }
@@ -435,7 +462,66 @@ impl_from_int!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize);
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use {super::*, crate::parse_document};
+
+    /// Parses `source`, writes it, and checks that it reads back as the same values (compared
+    /// without their spans).
+    fn round_trip(source: &str) -> String {
+        let document = parse_document(source).unwrap();
+        let written = document.to_kicad_string(FormatMode::Normal).unwrap();
+        let reread = parse_document(&written).unwrap();
+
+        let values = |d: &Document| d.values().map(Value::to_string).collect::<Vec<_>>();
+        assert_eq!(values(&reread), values(&document), "{source:?} was written as {written:?}");
+        written
+    }
+
+    #[test]
+    fn writing_preserves_values() {
+        // A long line does not wrap just before a token that would then read as a comment.
+        let long = "s".repeat(72);
+        round_trip(&format!("(a {long} #notcomment)"));
+        round_trip(&format!("(a (b {long} {long} #x #y))"));
+
+        // A `"` inside a bare token does not start a string.
+        assert_eq!(round_trip("(a\"b \"x  y\")"), "(a\"b \"x  y\")\n");
+        round_trip("(a b\"c  d\"e \"f  g\")");
+
+        // Top-level symbols starting with `#` stay on the line of the value before them.
+        assert_eq!(round_trip("a #b"), "a #b\n");
+        assert_eq!(
+            round_trip("(rule x) #b #c\n# comment\n(rule y)"),
+            "(rule x) #b #c\n# comment\n(rule y)\n"
+        );
+
+        // Other awkward input.
+        round_trip("(a\0b) (c\"\" \"\\\\\" \"\\\"\")");
+    }
+
+    #[test]
+    fn built_values_preserve_strings() {
+        let mut list = List::named("x").unwrap();
+        list.push(Atom::symbol("a\"b").unwrap());
+        list.push(Atom::string("p  q"));
+        let written = Value::List(list).to_kicad_string(FormatMode::Normal);
+
+        let reread = crate::parse(&written).unwrap();
+        assert_eq!(reread.as_list().unwrap().items[2].as_string(), Some("p  q"));
+    }
+
+    #[test]
+    fn unwritable_hash_symbols() {
+        let mut document = parse_document("a #b").unwrap();
+        document.items.remove(0);
+        assert_eq!(
+            document.to_kicad_string(FormatMode::Normal),
+            Err(BuildError::CommentLikeSymbol("#b".into()))
+        );
+
+        let mut document = parse_document("# comment\na #b").unwrap();
+        document.items.remove(1);
+        assert!(document.to_kicad_string(FormatMode::Normal).is_err());
+    }
 
     #[test]
     fn symbol_validation() {

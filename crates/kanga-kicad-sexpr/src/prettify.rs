@@ -5,14 +5,20 @@
 //! saved by KiCad clean. It works on text rather than on a [`Value`](crate::Value) tree because
 //! KiCad's layout depends on things a tree does not record, such as the column a line has reached.
 //!
-//! It deliberately differs from KiCad in two cases where KiCad's own output would garble the
-//! content, neither of which occurs in files KiCad writes:
+//! It deliberately differs from KiCad where KiCad's layout would change what the text means when
+//! it is read back (none of these occur in files KiCad writes), so that laying out text never
+//! changes what [`parse`](crate::parse) reads from it:
 //!
-//! - KiCad counts backslashes (to recognize `\"`) across token boundaries, so after a bare token
-//!   ending in `\`, a following quoted string is not recognized and its whitespace is collapsed.
-//!   Here the count starts afresh at each token.
+//! - Bare tokens end where the parser ends them. KiCad treats a `"` inside a bare token (as in
+//!   `a"b`) as the start of a quoted string, so it would keep the whitespace after it and
+//!   collapse whitespace inside the real string that follows; the parser reads the `"` as part of
+//!   the token. KiCad also counts backslashes (to recognize `\"`) across token boundaries.
+//! - A line never wraps just before a bare token starting with `#`, which would then read back as
+//!   a comment.
 //! - KiCad treats a `#` after a raw newline inside a top-level quoted string as the start of a
 //!   comment line. Here quoted strings are always copied whole.
+
+use crate::parse::{is_sep, is_space};
 
 /// Layout variants, matching KiCad's `KICAD_FORMAT::FORMAT_MODE`.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
@@ -47,7 +53,7 @@ const XY_RUN_COLUMN: usize = 99;
 ///   child lists ends up on a single line.
 /// - The `)` of a list that spans lines goes on its own line, at the list's indentation.
 /// - Consecutive `(xy ...)` lists share a line until column 99.
-/// - Long runs of tokens wrap after column 72.
+/// - Long runs of tokens wrap after column 72 (but not before a token starting with `#`).
 /// - A `#` comment line before the first list is copied through unchanged.
 /// - The output ends with a newline.
 pub fn prettify(source: &str, mode: FormatMode) -> String {
@@ -110,7 +116,7 @@ impl<'a> Layout<'a> {
             }
 
             match byte {
-                b' ' | b'\t' | b'\n' | b'\r' => self.whitespace(),
+                _ if is_space(byte) => self.whitespace(),
                 b'(' => self.open(),
                 b')' => self.close(),
                 b'"' => self.quoted(),
@@ -154,7 +160,7 @@ impl<'a> Layout<'a> {
     /// A run of whitespace between tokens: dropped, or replaced by one space or a line break.
     fn whitespace(&mut self) {
         let rest = &self.src[self.pos..];
-        let run = rest.find(|c| !matches!(c, ' ' | '\t' | '\n' | '\r')).unwrap_or(rest.len());
+        let run = rest.bytes().position(|b| !is_space(b)).unwrap_or(rest.len());
         self.pos += run;
 
         // Never needed at the top level, after `(`, or before a parenthesis (`(` starts its own
@@ -165,7 +171,8 @@ impl<'a> Layout<'a> {
             return;
         }
 
-        if self.after_xy || self.column < WRAP_COLUMN {
+        // A token starting with `#` at the start of a line would read back as a comment.
+        if self.after_xy || self.column < WRAP_COLUMN || next == Some(b'#') {
             self.out.push(' ');
             self.column += 1;
         } else if self.compact_at.is_some() || self.lib_row_at.is_some() {
@@ -248,25 +255,14 @@ impl<'a> Layout<'a> {
         self.copy_to(end);
     }
 
-    /// A bare token, copied up to the next whitespace or parenthesis. A `"` inside it starts a
-    /// quoted string, unless escaped by an odd number of backslashes.
+    /// A bare token, copied up to the next whitespace or parenthesis, as the parser reads it (so a
+    /// `"` inside it is part of it).
     fn token(&mut self) {
-        let bytes = self.src.as_bytes();
-        let mut end = self.pos;
-        let mut backslashes = 0;
+        let rest = &self.src.as_bytes()[self.pos..];
+        let len = rest.iter().position(|&b| is_sep(b)).unwrap_or(rest.len());
 
-        while let Some(&b) = bytes.get(end) {
-            match b {
-                b' ' | b'\t' | b'\n' | b'\r' | b'(' | b')' => break,
-                b'"' if backslashes % 2 == 0 => break,
-                b'\\' => backslashes += 1,
-                _ => backslashes = 0,
-            }
-
-            end += 1;
-        }
-
-        self.copy_to(end);
+        // `run` only calls this on a byte that is not a separator, so the token is never empty.
+        self.copy_to(self.pos + len.max(1));
     }
 }
 
@@ -317,7 +313,9 @@ mod tests {
     fn quoted_whitespace_preserved() {
         assert_eq!(normal("(a \"x  (y)\\\"  z\"  b)"), "(a \"x  (y)\\\"  z\" b)\n");
         assert_eq!(normal("(a \"x\\\\\"  (b))"), "(a \"x\\\\\"\n\t(b)\n)\n");
-        assert_eq!(normal("(a b\"c  d\"e)"), "(a b\"c  d\"e)\n");
+        // A `"` inside a bare token is part of it, as the parser reads it.
+        assert_eq!(normal("(a b\"c  d\"e)"), "(a b\"c d\"e)\n");
+        assert_eq!(normal("(a\"b \"x  y\")"), "(a\"b \"x  y\")\n");
         assert_eq!(normal("(a b\\\"c  d)"), "(a b\\\"c d)\n");
         assert_eq!(normal("(a \"unterminated  (x"), "(a \"unterminated  (x\n");
         assert_eq!(normal("(a \"é  ü\")"), "(a \"é  ü\")\n");
@@ -340,6 +338,18 @@ mod tests {
         let out = normal(&format!("(group{tokens})"));
         assert!(out.lines().count() > 2, "{out}");
         assert!(out.ends_with("\n)\n"), "{out}");
+    }
+
+    #[test]
+    fn no_wrap_before_hash_tokens() {
+        let long = "s".repeat(72);
+        let out = normal(&format!("(a {long} #notcomment b)"));
+        assert_eq!(out, format!("(a {long} #notcomment\n\tb\n)\n"));
+    }
+
+    #[test]
+    fn nul_is_whitespace() {
+        assert_eq!(normal("(a\0b)"), "(a b)\n");
     }
 
     #[test]

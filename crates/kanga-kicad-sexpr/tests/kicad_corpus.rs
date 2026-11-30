@@ -69,7 +69,10 @@ fn prettifier_goldens() {
         assert!(prettify(&input, FormatMode::Normal) == golden, "{base}: prettify mismatch");
 
         let doc = parse_document(&golden).unwrap();
-        assert!(doc.to_kicad_string(FormatMode::Normal) == golden, "{base}: round-trip mismatch");
+        assert!(
+            doc.to_kicad_string(FormatMode::Normal).unwrap() == golden,
+            "{base}: round-trip mismatch"
+        );
     }
 }
 
@@ -110,7 +113,8 @@ fn corpus_round_trip() {
             // `)#comment`, the latter turning a comment into a symbol). We format each top-level
             // item separately instead.
             if doc.items.len() == 1
-                && doc.to_kicad_string(FormatMode::Normal) != prettify(&source, FormatMode::Normal)
+                && doc.to_kicad_string(FormatMode::Normal).ok()
+                    != Some(prettify(&source, FormatMode::Normal))
             {
                 reformat_mismatches.push(path.display().to_string());
             }
@@ -120,7 +124,7 @@ fn corpus_round_trip() {
 
         canonical += 1;
 
-        if doc.to_kicad_string(mode) != source {
+        if doc.to_kicad_string(mode).ok().as_ref() != Some(&source) {
             mismatches.push(path.display().to_string());
         }
     }
