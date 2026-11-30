@@ -4,11 +4,29 @@ use {
     crate::shape::point_list,
     kanga_kicad_common::{CustomProperties, Point, SchCoord, TextEffects},
     kanga_kicad_sexpr::{
-        Atom, Context, DecodeError, EncodeError, Entry, FromSexpr, List, ListDecoder, ToSexpr,
-        Value, pair,
+        Atom, AtomKind, Context, DecodeError, EncodeError, Entry, FromSexpr, List, ListDecoder,
+        ToSexpr, Value, pair,
     },
     std::collections::BTreeMap,
 };
+
+/// The leading integer of a number's text, as C's `strtol` (which KiCad's `parseInt` uses) reads
+/// it: an optional sign and the digits after it, ignoring anything that follows (so `90.5` and
+/// `90e1` are 90, and `9e1` is 9). Text with no leading digits is 0; overflow saturates.
+fn leading_integer(text: &str) -> i64 {
+    let (negative, rest) = match text.as_bytes().first() {
+        Some(b'-') => (true, &text[1..]),
+        Some(b'+') => (false, &text[1..]),
+        _ => (false, text),
+    };
+
+    let digits = rest
+        .bytes()
+        .take_while(u8::is_ascii_digit)
+        .fold(0i64, |n, d| n.saturating_mul(10).saturating_add(i64::from(d - b'0')));
+
+    if negative { -digits } else { digits }
+}
 
 /// Before this version, a pin name or number of `~` meant empty.
 const TILDE_NOT_EMPTY_VERSION: u32 = 20250318;
@@ -314,10 +332,13 @@ impl FromSexpr for Pin {
                 "at" => {
                     pin.position = Point::decode_from(&mut child, ctx)?;
                     let angle_value = child.peek().unwrap_or(child.value());
+                    let angle = child
+                        .next_value()
+                        .and_then(Value::as_atom)
+                        .filter(|atom| atom.kind() == AtomKind::Number)
+                        .ok_or_else(|| DecodeError::expected("a pin orientation", angle_value))?;
 
-                    // KiCad reads the angle with `atoi`, so fractions are truncated.
-                    // (`as` saturates, so huge or non-finite angles fall through to the error.)
-                    pin.orientation = match child.next::<f64>(ctx)?.trunc() as i64 {
+                    pin.orientation = match leading_integer(angle.text()) {
                         0 => PinOrientation::Right,
                         90 => PinOrientation::Up,
                         180 => PinOrientation::Left,
@@ -404,6 +425,25 @@ mod tests {
 
     fn decode(src: &str, ctx: &Context) -> Result<Pin, DecodeError> {
         Pin::from_sexpr(&parse(src).unwrap(), ctx)
+    }
+
+    #[test]
+    fn orientation_read_as_strtol_reads_it() {
+        let orientation = |angle: &str| {
+            let src = format!("(pin input line (at 0 0 {angle}) (length 2.54))");
+            decode(&src, &CTX).map(|pin| pin.orientation)
+        };
+
+        assert_eq!(orientation("90"), Ok(PinOrientation::Up));
+        assert_eq!(orientation("90.7"), Ok(PinOrientation::Up));
+        assert_eq!(orientation("90e1"), Ok(PinOrientation::Up));
+        assert_eq!(orientation("+180"), Ok(PinOrientation::Left));
+        assert_eq!(orientation(".5"), Ok(PinOrientation::Right));
+        assert!(orientation("9e1").is_err());
+        assert!(orientation("-90").is_err());
+        assert!(orientation("99999999999999999999999").is_err());
+        assert!(orientation("\"90\"").is_err());
+        assert_eq!(leading_integer("-12x"), -12);
     }
 
     #[test]

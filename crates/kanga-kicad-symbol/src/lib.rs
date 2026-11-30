@@ -312,9 +312,29 @@ impl SymbolLib {
     }
 }
 
+/// The last version whose symbols read differently in the current format: before it, a `~` pin
+/// name meant empty (20250318), body styles were implied (20250827), and bold text was wider
+/// (20260826), and arcs up to 20230121 were corrected on reading. The readable symbols of an older
+/// library are migrated when they are read, but symbols kept as written by
+/// [`SymbolLib::parse_lenient`] are not.
+pub const SYMBOLS_UNCHANGED_SINCE: u32 = 20260826;
+
 /// Writes `(kicad_symbol_lib ...)` in the current format version.
+///
+/// Fails for a library older than [`SYMBOLS_UNCHANGED_SINCE`] that still has symbols that could
+/// not be read: written unchanged into a current-format file, they could read back differently.
+/// Remove or repair them (from [`SymbolLib::invalid`]) to save such a library.
 impl ToSexpr for SymbolLib {
     fn to_sexpr(&self, ctx: &Context) -> Result<Value, EncodeError> {
+        if !self.invalid.is_empty() && self.version != 0 && self.version < SYMBOLS_UNCHANGED_SINCE {
+            return Err(EncodeError::Invalid(format!(
+                "{} unreadable symbols of a version {} library are kept as written, and could \
+                 read differently in the current format; remove or repair them to save",
+                self.invalid.len(),
+                self.version
+            )));
+        }
+
         let ctx = &ctx.with_format(FileFormat::SymbolLibrary);
         let mut list = List::named("kicad_symbol_lib")?
             .with(pair("version", &SCHEMATIC_VERSION, ctx)?)
@@ -671,6 +691,29 @@ mod tests {
         assert_eq!(order, ["A", "B", "C", "D"]);
         assert!(text.contains("(symbol \"D\" CORRUPT_DATA_HERE"));
         assert_eq!(reread.invalid.len(), 2);
+    }
+
+    #[test]
+    fn older_libraries_with_invalid_symbols_are_not_saved() {
+        let mut lib = SymbolLib::parse_lenient(&DAMAGED.replace("20261123", "20250101")).unwrap();
+        let error = lib.to_kicad_string().unwrap_err().to_string();
+        assert!(error.contains("version 20250101"), "{error}");
+
+        // Once the unreadable symbols are dealt with, the rest is migrated and written.
+        lib.invalid.clear();
+        assert!(lib.to_kicad_string().unwrap().contains("(version 20261123)"));
+    }
+
+    #[test]
+    fn out_of_range_numbers_make_a_symbol_unreadable() {
+        let src = r#"(kicad_symbol_lib (version 20261123) (generator x)
+            (symbol "A" (embedded_fonts no))
+            (symbol "B" (symbol "B_0_1" (text "x" (at 0 0 1e999) (effects (font (size 1 1)))))))"#;
+        assert!(SymbolLib::parse(src).is_err());
+
+        let lib = SymbolLib::parse_lenient(src).unwrap();
+        assert_eq!(lib.invalid.len(), 1);
+        assert!(lib.to_kicad_string().unwrap().contains("1e999"));
     }
 
     #[test]

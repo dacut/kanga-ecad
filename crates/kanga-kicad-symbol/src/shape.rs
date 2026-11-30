@@ -11,6 +11,9 @@ use {
     },
 };
 
+/// Up to this version (before KiCad 7), KiCad corrects arcs in symbols when it reads them.
+const ARC_CORRECTION_VERSION: u32 = 20230121;
+
 /// A shape's stroke when its file has a `(stroke ...)` list: KiCad fills in missing properties
 /// from a 6 mil default line. (With no `stroke` list at all, the width is zero.)
 pub(crate) const STROKE_BASE: Stroke =
@@ -316,8 +319,71 @@ impl FromSexpr for Arc {
         }
 
         let mid = mid.ok_or_else(|| d.missing("a `(mid ...)` point"))?;
+
+        // Applied when reading, since the current format, which is what is written, is read
+        // without it.
+        let (start, mid, end) = if ctx.is_before(ARC_CORRECTION_VERSION + 1) {
+            correct_legacy_arc(start, mid, end)
+        } else {
+            (start, mid, end)
+        };
+
         Ok(Self { start, mid, end, start_ending, end_ending, style })
     }
+}
+
+/// KiCad's correction of arcs in symbols from before KiCad 7 (in `parseSymbolArc`), which some
+/// converters wrote wrongly: an arc spanning more than 180° becomes its complement (the rest of
+/// its circle, from its end back to its start), and one spanning exactly 180° is narrowed to
+/// 179.5°, keeping its ends.
+///
+/// Whether an arc spans more than 180° is decided exactly here, by whether the angle at its mid
+/// point is acute; KiCad decides in floating point after rounding the arc's center, so an arc
+/// within rounding of 180° may be treated differently.
+fn correct_legacy_arc(start: Point, mid: Point, end: Point) -> (Point, Point, Point) {
+    let int = |p: Point| (i128::from(p.x.0), i128::from(p.y.0));
+    let ((sx, sy), (mx, my), (ex, ey)) = (int(start), int(mid), int(end));
+    let cross = (sx - mx) * (ey - my) - (sy - my) * (ex - mx);
+    let dot = (sx - mx) * (ex - mx) + (sy - my) * (ey - my);
+
+    // Less than 180°, or not an arc at all.
+    if cross == 0 || dot < 0 {
+        return (start, mid, end);
+    }
+
+    let float = |p: Point| (f64::from(p.x.0), f64::from(p.y.0));
+    let ((sx, sy), (mx, my), (ex, ey)) = (float(start), float(mid), float(end));
+    let chord_mid = ((sx + ex) / 2.0, (sy + ey) / 2.0);
+    let point = |x: f64, y: f64| Point::new(SchCoord(x.round() as i32), SchCoord(y.round() as i32));
+
+    if dot == 0 {
+        // Exactly 180°: the mid point moves toward the chord, keeping to its side, as far as an
+        // arc of 179.5° bulges.
+        let half_chord = (ex - sx).hypot(ey - sy) / 2.0;
+        let (mut nx, mut ny) = ((sy - ey) / (2.0 * half_chord), (ex - sx) / (2.0 * half_chord));
+
+        if nx * (mx - chord_mid.0) + ny * (my - chord_mid.1) < 0.0 {
+            (nx, ny) = (-nx, -ny);
+        }
+
+        let bulge = half_chord * (179.5f64 / 4.0).to_radians().tan();
+        return (start, point(chord_mid.0 + nx * bulge, chord_mid.1 + ny * bulge), end);
+    }
+
+    // More than 180°: the complement's mid point is on the circle toward the chord.
+    let (bx, by, cx, cy) = (mx - sx, my - sy, ex - sx, ey - sy);
+    let d = 2.0 * (bx * cy - by * cx);
+    let (b2, c2) = (bx * bx + by * by, cx * cx + cy * cy);
+    let center = (sx + (cy * b2 - by * c2) / d, sy + (bx * c2 - cx * b2) / d);
+    let radius = (sx - center.0).hypot(sy - center.1);
+    let (dx, dy) = (chord_mid.0 - center.0, chord_mid.1 - center.1);
+    let distance = dx.hypot(dy);
+
+    if !(distance > 0.0 && radius.is_finite()) {
+        return (start, mid, end);
+    }
+
+    (end, point(center.0 + dx / distance * radius, center.1 + dy / distance * radius), start)
 }
 
 impl ToSexpr for Arc {
@@ -648,6 +714,36 @@ mod tests {
         let decoded = T::from_sexpr(&value, &CTX).unwrap();
         assert_eq!(decoded.to_sexpr(&CTX).unwrap(), value, "{src}");
         decoded
+    }
+
+    #[test]
+    fn legacy_arcs_are_corrected() {
+        let arc = |start: (i32, i32), mid: (i32, i32), end: (i32, i32), version: u32| {
+            let mm = |(x, y): (i32, i32)| format!("{} {}", f64::from(x) / 1e4, f64::from(y) / 1e4);
+            let src = format!(
+                "(arc (start {}) (mid {}) (end {}) (stroke (width 0) (type default)) (fill (type none)))",
+                mm(start),
+                mm(mid),
+                mm(end)
+            );
+            let arc = Arc::from_sexpr(&parse(&src).unwrap(), &Context::new(version)).unwrap();
+            let p = |p: Point| (p.x.0, p.y.0);
+            (p(arc.start), p(arc.mid), p(arc.end))
+        };
+        let (s, e) = ((100_000, 0), (0, 100_000));
+
+        // 270°, through the far side of a circle of radius 10 mm about the origin: the complement
+        // runs back from the end, through the near side.
+        assert_eq!(arc(s, (-70_711, -70_711), e, 20230121), (e, (70_711, 70_711), s));
+        assert_eq!(arc(s, (-70_711, -70_711), e, 20230122), (s, (-70_711, -70_711), e));
+
+        // Less than 180°: unchanged.
+        assert_eq!(arc(s, (70_711, 70_711), e, 20230121), (s, (70_711, 70_711), e));
+
+        // Exactly 180°: narrowed to 179.5°.
+        let (s, e) = ((100_000, 0), (-100_000, 0));
+        assert_eq!(arc(s, (0, 100_000), e, 20230121), (s, (0, 99_565), e));
+        assert_eq!(arc(s, (0, -100_000), e, 20230121), (s, (0, -99_565), e));
     }
 
     #[test]
