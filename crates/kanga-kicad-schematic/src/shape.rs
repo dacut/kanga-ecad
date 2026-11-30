@@ -244,6 +244,8 @@ impl FromSexpr for RuleArea {
             custom_properties: CustomProperties::default(),
         };
 
+        let mut instances = Vec::new();
+
         for child in d.children() {
             let child = child?;
 
@@ -267,35 +269,39 @@ impl FromSexpr for RuleArea {
                 "locked" => area.locked = child.single(ctx)?,
                 "custom_property" => area.custom_properties.decode_entry(child, ctx)?,
 
-                "instances" => {
-                    let base = area.variant_base();
-                    let projects = decode_projects(child, ctx, |mut path| {
-                        let mut instance =
-                            RuleAreaInstance { path: path.next(ctx)?, variants: BTreeMap::new() };
-
-                        for part in path.children() {
-                            let part = part?;
-
-                            if part.head() != "variant" {
-                                return Err(part.unexpected());
-                            }
-
-                            let (name, variant) =
-                                Variant::decode(part, base, VariantOwner::RuleArea, ctx)?;
-
-                            // KiCad drops unnamed variants of rule areas.
-                            if !name.is_empty() {
-                                instance.variants.insert(name, variant);
-                            }
-                        }
-
-                        Ok(Some(instance))
-                    })?;
-                    area.instances.extend(projects);
-                }
+                // Read after the rest, below.
+                "instances" => instances.push(child),
 
                 _ => return Err(child.unexpected()),
             }
+        }
+
+        // Instances are read last, so that their variants are compared with the item's final
+        // attributes wherever the list is.
+        for child in instances {
+            let base = area.variant_base();
+            let projects = decode_projects(child, ctx, |mut path| {
+                let mut instance =
+                    RuleAreaInstance { path: path.next(ctx)?, variants: BTreeMap::new() };
+
+                for part in path.children() {
+                    let part = part?;
+
+                    if part.head() != "variant" {
+                        return Err(part.unexpected());
+                    }
+
+                    let (name, variant) = Variant::decode(part, base, VariantOwner::RuleArea, ctx)?;
+
+                    // KiCad drops unnamed variants of rule areas.
+                    if !name.is_empty() {
+                        instance.variants.insert(name, variant);
+                    }
+                }
+
+                Ok(Some(instance))
+            })?;
+            area.instances.extend(projects);
         }
 
         Ok(area)

@@ -276,6 +276,8 @@ impl FromSexpr for Sheet {
             custom_properties: CustomProperties::default(),
         };
 
+        let mut instances = Vec::new();
+
         for child in d.children() {
             let mut child = child?;
 
@@ -332,34 +334,39 @@ impl FromSexpr for Sheet {
 
                 "pin" => sheet.pins.push(child.decode(ctx)?),
 
-                "instances" => {
-                    let base = sheet.variant_base();
-                    let projects = decode_projects(child, ctx, |mut path| {
-                        let mut instance =
-                            SheetInstance { path: path.next(ctx)?, ..SheetInstance::default() };
-
-                        for part in path.children() {
-                            let part = part?;
-
-                            match part.head() {
-                                "page" => instance.page = normalize_page(part.single(ctx)?),
-                                "variant" => {
-                                    let (name, variant) =
-                                        Variant::decode(part, base, VariantOwner::Sheet, ctx)?;
-                                    instance.variants.insert(name, variant);
-                                }
-                                _ => return Err(part.unexpected()),
-                            }
-                        }
-
-                        Ok(Some(instance))
-                    })?;
-                    sheet.instances.extend(projects);
-                }
+                // Read after the rest, below.
+                "instances" => instances.push(child),
 
                 "custom_property" => sheet.custom_properties.decode_entry(child, ctx)?,
                 _ => return Err(child.unexpected()),
             }
+        }
+
+        // Instances are read last, so that their variants are compared with the item's final
+        // attributes wherever the list is.
+        for child in instances {
+            let base = sheet.variant_base();
+            let projects = decode_projects(child, ctx, |mut path| {
+                let mut instance =
+                    SheetInstance { path: path.next(ctx)?, ..SheetInstance::default() };
+
+                for part in path.children() {
+                    let part = part?;
+
+                    match part.head() {
+                        "page" => instance.page = normalize_page(part.single(ctx)?),
+                        "variant" => {
+                            let (name, variant) =
+                                Variant::decode(part, base, VariantOwner::Sheet, ctx)?;
+                            instance.variants.insert(name, variant);
+                        }
+                        _ => return Err(part.unexpected()),
+                    }
+                }
+
+                Ok(Some(instance))
+            })?;
+            sheet.instances.extend(projects);
         }
 
         if sheet.name().is_none() {

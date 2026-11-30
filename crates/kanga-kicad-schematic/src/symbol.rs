@@ -265,6 +265,8 @@ impl FromSexpr for PlacedSymbol {
         let mut symbol = Self::new("");
         let mut mandatory_read = [false; 5];
 
+        let mut instances = Vec::new();
+
         for child in d.children() {
             let mut child = child?;
 
@@ -347,48 +349,8 @@ impl FromSexpr for PlacedSymbol {
                     }
                 }
 
-                "instances" => {
-                    let base = symbol.variant_base();
-                    let mut legacy_text = Vec::new();
-
-                    let projects = decode_projects(child, ctx, |mut path| {
-                        let mut instance = SymbolInstance {
-                            path: path.next(ctx)?,
-                            unit: 1,
-                            ..SymbolInstance::default()
-                        };
-
-                        for part in path.children() {
-                            let part = part?;
-
-                            match part.head() {
-                                "reference" => instance.reference = part.single(ctx)?,
-                                "unit" => instance.unit = part.single(ctx)?,
-
-                                // Older files repeated the value and footprint per instance;
-                                // KiCad applies them to the symbol's fields.
-                                "value" => legacy_text.push((1, part.single(ctx)?)),
-                                "footprint" => legacy_text.push((2, part.single(ctx)?)),
-
-                                "variant" => {
-                                    let (name, variant) =
-                                        Variant::decode(part, base, VariantOwner::Symbol, ctx)?;
-                                    instance.variants.insert(name, variant);
-                                }
-
-                                _ => return Err(part.unexpected()),
-                            }
-                        }
-
-                        Ok(Some(instance))
-                    })?;
-
-                    for (index, text) in legacy_text {
-                        symbol.set_field_text(index, text, ctx);
-                    }
-
-                    symbol.instances.extend(projects);
-                }
+                // Read after the rest, below.
+                "instances" => instances.push(child),
 
                 "property" => {
                     let property: Property = child.decode(ctx)?;
@@ -423,6 +385,48 @@ impl FromSexpr for PlacedSymbol {
                 "custom_property" => symbol.custom_properties.decode_entry(child, ctx)?,
                 _ => return Err(child.unexpected()),
             }
+        }
+
+        // Instances are read last, so that their variants are compared with the item's final
+        // attributes wherever the list is.
+        for child in instances {
+            let base = symbol.variant_base();
+            let mut legacy_text = Vec::new();
+
+            let projects = decode_projects(child, ctx, |mut path| {
+                let mut instance =
+                    SymbolInstance { path: path.next(ctx)?, unit: 1, ..SymbolInstance::default() };
+
+                for part in path.children() {
+                    let part = part?;
+
+                    match part.head() {
+                        "reference" => instance.reference = part.single(ctx)?,
+                        "unit" => instance.unit = part.single(ctx)?,
+
+                        // Older files repeated the value and footprint per instance;
+                        // KiCad applies them to the symbol's fields.
+                        "value" => legacy_text.push((1, part.single(ctx)?)),
+                        "footprint" => legacy_text.push((2, part.single(ctx)?)),
+
+                        "variant" => {
+                            let (name, variant) =
+                                Variant::decode(part, base, VariantOwner::Symbol, ctx)?;
+                            instance.variants.insert(name, variant);
+                        }
+
+                        _ => return Err(part.unexpected()),
+                    }
+                }
+
+                Ok(Some(instance))
+            })?;
+
+            for (index, text) in legacy_text {
+                symbol.set_field_text(index, text, ctx);
+            }
+
+            symbol.instances.extend(projects);
         }
 
         // KiCad keeps the library name only when it differs from the library identifier.
@@ -550,6 +554,23 @@ mod tests {
         assert_eq!(symbol.pins[1].alternate.as_deref(), Some("ALT"));
         assert!(symbol.instances[0].paths[0].variants["Lite"].dnp);
         assert_eq!(symbol.to_sexpr(&CTX).unwrap(), value);
+    }
+
+    #[test]
+    fn variants_compare_with_final_attributes() {
+        // Instances before `(dnp yes)`: the variant, which sets only a field, inherits it.
+        let src = r#"(symbol (lib_id "Device:R") (at 0 0 0) (unit 1)
+            (instances (project "demo" (path "/5c0f6ac6-5e0c-4c8c-9a6b-2f8d3b3f6a7e" (reference "R1")
+                (unit 1) (variant (name "Lite") (field (name "Value") (value "1k"))))))
+            (dnp yes) (uuid "5c0f6ac6-5e0c-4c8c-9a6b-2f8d3b3f6a7f")
+            (property "Reference" "R1" (at 0 0 0) (effects (font (size 1.27 1.27))))
+            (property "Value" "10k" (at 0 0 0) (effects (font (size 1.27 1.27)))))"#;
+        let symbol = PlacedSymbol::from_sexpr(&parse(src).unwrap(), &CTX).unwrap();
+        assert!(symbol.instances[0].paths[0].variants["Lite"].dnp);
+
+        let written = symbol.to_sexpr(&CTX).unwrap().to_string();
+        let variant = &written[written.find("(variant").unwrap()..];
+        assert!(!variant.contains("(dnp"), "{variant}");
     }
 
     #[test]

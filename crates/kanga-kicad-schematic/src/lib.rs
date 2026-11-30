@@ -238,35 +238,42 @@ impl Schematic {
         // Without a version, KiCad assumes the current one.
         let mut ctx = Context::for_format(FileFormat::Schematic, SCHEMATIC_VERSION);
 
+        // The version decides how everything else is read, so it is read first, wherever it is.
+        if let Some(version) = value.as_list().and_then(|list| {
+            list.items.iter().find(|item| item.as_list().is_some_and(|l| l.is("version")))
+        }) {
+            let child = ListDecoder::new(version, "version")?;
+            let version_value = child.value();
+            schematic.version = child.single(&ctx)?;
+
+            if schematic.version < MIN_SCHEMATIC_VERSION {
+                return Err(DecodeError::invalid(
+                    format!(
+                        "schematic version {} is older than the oldest supported version \
+                         {MIN_SCHEMATIC_VERSION} (KiCad 7)",
+                        schematic.version
+                    ),
+                    version_value,
+                ));
+            }
+
+            if schematic.version > SCHEMATIC_VERSION {
+                return Err(DecodeError::unsupported_version(
+                    schematic.version,
+                    SCHEMATIC_VERSION,
+                    version_value,
+                ));
+            }
+
+            ctx = ctx.with_version(schematic.version);
+        }
+
         for child in d.children() {
             let child = child?;
 
             match child.head() {
-                "version" => {
-                    let version_value = child.value();
-                    schematic.version = child.single(&ctx)?;
-
-                    if schematic.version < MIN_SCHEMATIC_VERSION {
-                        return Err(DecodeError::invalid(
-                            format!(
-                                "schematic version {} is older than the oldest supported version \
-                                 {MIN_SCHEMATIC_VERSION} (KiCad 7)",
-                                schematic.version
-                            ),
-                            version_value,
-                        ));
-                    }
-
-                    if schematic.version > SCHEMATIC_VERSION {
-                        return Err(DecodeError::unsupported_version(
-                            schematic.version,
-                            SCHEMATIC_VERSION,
-                            version_value,
-                        ));
-                    }
-
-                    ctx = ctx.with_version(schematic.version);
-                }
+                // Read first, above.
+                "version" => {}
 
                 "generator" => schematic.generator = child.single(&ctx)?,
                 "generator_version" => schematic.generator_version = Some(child.single(&ctx)?),
@@ -440,6 +447,21 @@ mod tests {
         format!(
             "(kicad_sch (version 20261123) (generator \"eeschema\") (uuid {UUID}) (paper \"A4\") (lib_symbols) {body})"
         )
+    }
+
+    #[test]
+    fn version_applies_wherever_it_is() {
+        // A `~` field meant empty before 20250318, even with the version after the symbol.
+        let src = format!(
+            "(kicad_sch (generator \"eeschema\") (uuid {UUID}) (paper \"A4\") (lib_symbols)
+                (symbol (lib_id \"Device:R\") (at 0 0 0) (unit 1) (uuid \"00000000-0000-0000-0000-000000000009\")
+                    (property \"Reference\" \"R1\" (at 0 0 0) (effects (font (size 1.27 1.27))))
+                    (property \"Value\" \"~\" (at 0 0 0) (effects (font (size 1.27 1.27)))))
+                (version 20230121))"
+        );
+        let schematic = Schematic::parse(&src).unwrap();
+        assert_eq!(schematic.version, 20230121);
+        assert_eq!(schematic.symbols().next().unwrap().value(), Some(""));
     }
 
     #[test]

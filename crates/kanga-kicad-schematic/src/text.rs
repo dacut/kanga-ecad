@@ -747,11 +747,27 @@ impl FromSexpr for Table {
     }
 }
 
-/// Writes the table as KiCad's `saveTable` does.
+/// Writes the table as KiCad's `saveTable` does. Fails for a table that could not be read back:
+/// one with no cells, no columns, or an incomplete last row.
 impl ToSexpr for Table {
     fn to_sexpr(&self, ctx: &Context) -> Result<Value, EncodeError> {
+        let invalid = |what: &str| Err(EncodeError::Invalid(format!("invalid table: {what}")));
         let columns = usize::try_from(self.column_count).unwrap_or(0);
-        let rows = self.cells.len().checked_div(columns).unwrap_or(0);
+
+        if self.cells.is_empty() {
+            return invalid("no cells");
+        }
+
+        if columns == 0 {
+            return invalid("column count must be positive");
+        }
+
+        // Also keeps the column count no larger than the number of cells.
+        if !self.cells.len().is_multiple_of(columns) {
+            return invalid("incomplete row");
+        }
+
+        let rows = self.cells.len() / columns;
 
         let mut border = List::named("border")?
             .with(pair("external", &self.external_border, ctx)?)
@@ -887,5 +903,17 @@ mod tests {
 
         let incomplete = format!("(table (column_count 2) (cells {}))", cell("a"));
         assert!(Table::from_sexpr(&parse(&incomplete).unwrap(), &CTX).is_err());
+
+        // What cannot be read is not written: no cells, no columns, an incomplete row, or (which
+        // would otherwise write billions of widths) far more columns than cells.
+        for (columns, cells) in [(2, 0), (0, 2), (-1, 2), (2, 3), (i32::MAX, 2)] {
+            let mut bad = table.clone();
+            bad.column_count = columns;
+            bad.cells.resize(cells, table.cells[0].clone());
+            assert!(
+                matches!(bad.to_sexpr(&CTX), Err(EncodeError::Invalid(_))),
+                "{columns}, {cells}"
+            );
+        }
     }
 }
