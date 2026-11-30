@@ -5,7 +5,9 @@
 //! workspace). These tests are skipped, with a message, when it cannot be found.
 
 use {
-    kanga_kicad_sexpr::{FormatMode, parse_document, prettify},
+    kanga_kicad_sexpr::{
+        FormatMode, ParseOptions, StringSyntax, parse_document, parse_document_with, prettify,
+    },
     std::{
         env, fs,
         path::{Path, PathBuf},
@@ -33,6 +35,23 @@ fn kicad_dir() -> Option<PathBuf> {
     }
 }
 
+/// Whether `path` is a library table (`sym-lib-table`, `fp-lib-table`, ...), which KiCad reads
+/// with its own string syntax.
+fn is_library_table(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| name.to_string_lossy().ends_with("-lib-table"))
+}
+
+/// The options KiCad's lexer uses for the file at `path`.
+fn parse_options(path: &Path) -> ParseOptions {
+    let mut options = ParseOptions::new();
+
+    if is_library_table(path) {
+        options.strings = StringSyntax::LibraryTable;
+    }
+
+    options
+}
+
 fn collect(dir: &Path, out: &mut Vec<PathBuf>) {
     let mut entries: Vec<_> = fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).collect();
     entries.sort();
@@ -41,10 +60,9 @@ fn collect(dir: &Path, out: &mut Vec<PathBuf>) {
         if path.is_dir() {
             collect(&path, out);
         } else {
-            let name = path.file_name().unwrap().to_string_lossy();
             let ext = path.extension().map(|e| e.to_string_lossy());
 
-            if name.ends_with("-lib-table") || ext.is_some_and(|e| EXTENSIONS.contains(&&*e)) {
+            if is_library_table(&path) || ext.is_some_and(|e| EXTENSIONS.contains(&&*e)) {
                 out.push(path);
             }
         }
@@ -90,6 +108,7 @@ fn corpus_round_trip() {
     let mut reformat_mismatches = Vec::new();
     let mut non_utf8 = 0;
     let mut canonical = 0;
+    let mut library_tables = 0;
 
     for path in &files {
         let Ok(source) = fs::read_to_string(path) else {
@@ -97,8 +116,11 @@ fn corpus_round_trip() {
             continue;
         };
 
-        let doc = match parse_document(&source) {
-            Ok(doc) => doc,
+        let doc = match parse_document_with(&source, &parse_options(path)) {
+            Ok(doc) => {
+                library_tables += usize::from(is_library_table(path));
+                doc
+            }
             Err(e) => {
                 parse_failures.push(format!("{}: {e}", path.display()));
                 continue;
@@ -130,8 +152,8 @@ fn corpus_round_trip() {
     }
 
     eprintln!(
-        "{} files: {} parse failures, {} not UTF-8, {} canonical, {} round-trip mismatches, {} \
-         reformat mismatches",
+        "{} files ({library_tables} library tables): {} parse failures, {} not UTF-8, {} canonical, \
+         {} round-trip mismatches, {} reformat mismatches",
         files.len(),
         parse_failures.len(),
         non_utf8,
@@ -148,4 +170,5 @@ fn corpus_round_trip() {
         reformat_mismatches.join("\n")
     );
     assert!(canonical > 0, "no canonically formatted files found");
+    assert!(library_tables > 0, "no library tables found");
 }
