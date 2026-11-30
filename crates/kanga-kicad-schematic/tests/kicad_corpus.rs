@@ -6,8 +6,9 @@
 
 use {
     kanga_kicad_common::{MIN_SCHEMATIC_VERSION, SCHEMATIC_VERSION},
-    kanga_kicad_schematic::Schematic,
+    kanga_kicad_schematic::{Item, Schematic},
     kanga_kicad_sexpr::{FormatMode, Value, parse_document, prettify},
+    kanga_kicad_symbol::SYMBOLS_UNCHANGED_SINCE,
     std::{
         env, fs,
         path::{Path, PathBuf},
@@ -96,8 +97,18 @@ fn schematics() {
         // Compared as paths, so that `/` matches Windows' `\`.
         if DAMAGED.iter().any(|damaged| relative == Path::new(damaged)) {
             assert!(Schematic::parse(&source).is_err(), "{name}: damaged file was read strictly");
-            let lenient = Schematic::parse_lenient(&source).unwrap();
+            let mut lenient = Schematic::parse_lenient(&source).unwrap();
             assert!(lenient.invalid_items().count() > 0, "{name}: nothing was set aside");
+
+            // An older schematic cannot be written with its unreadable parts kept as written.
+            if lenient.version < SYMBOLS_UNCHANGED_SINCE {
+                assert!(
+                    lenient.to_kicad_string().is_err(),
+                    "{name}: written with unreadable parts"
+                );
+                lenient.items.retain(|item| !matches!(item, Item::Invalid(_)));
+                lenient.invalid_lib_symbols.clear();
+            }
 
             let written = lenient.to_kicad_string().unwrap();
             let rewritten = Schematic::parse_lenient(&written).unwrap().to_kicad_string().unwrap();

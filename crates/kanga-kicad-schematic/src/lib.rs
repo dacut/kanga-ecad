@@ -50,7 +50,7 @@ use {
         Context, DecodeError, EncodeError, FileFormat, FormatMode, FromSexpr, List, ListDecoder,
         ParseOptions, ReadError, ToSexpr, Value, from_str, pair, parse_with,
     },
-    kanga_kicad_symbol::{InvalidSymbol, Symbol, encode_symbols},
+    kanga_kicad_symbol::{InvalidSymbol, SYMBOLS_UNCHANGED_SINCE, Symbol, encode_symbols},
 };
 
 pub use {
@@ -188,6 +188,27 @@ impl Schematic {
     pub fn to_kicad_string(&self) -> Result<String, EncodeError> {
         let ctx = Context::for_format(FileFormat::Schematic, SCHEMATIC_VERSION);
         Ok(self.to_sexpr(&ctx)?.to_kicad_string(FormatMode::Normal))
+    }
+
+    /// Whether the schematic can be written: it cannot if it is older than
+    /// [`SYMBOLS_UNCHANGED_SINCE`](kanga_kicad_symbol::SYMBOLS_UNCHANGED_SINCE) and still has
+    /// items or symbol definitions that could not be read (by [`parse_lenient`](Self::parse_lenient)).
+    /// Those are kept as written, without the migrations the rest gets, so in a current-format file
+    /// they could read differently (a `~` field or pin name, a variant's `in_bom`, or bold text).
+    /// Remove or repair them to save.
+    pub fn check_writable(&self) -> Result<(), EncodeError> {
+        let unreadable = self.invalid_items().count() + self.invalid_lib_symbols.len();
+
+        if unreadable > 0 && self.version != 0 && self.version < SYMBOLS_UNCHANGED_SINCE {
+            return Err(EncodeError::Invalid(format!(
+                "{unreadable} unreadable items or symbols of a version {} schematic are kept as \
+                 written, and could read differently in the current format; remove or repair them \
+                 to save",
+                self.version
+            )));
+        }
+
+        Ok(())
     }
 
     /// The items that could not be read, from [`parse_lenient`](Self::parse_lenient).
@@ -361,9 +382,12 @@ impl FromSexpr for Schematic {
     }
 }
 
-/// Writes `(kicad_sch ...)` in the current format version, as KiCad's `Format` does.
+/// Writes `(kicad_sch ...)` in the current format version, as KiCad's `Format` does. Fails if
+/// [`Schematic::check_writable`] does.
 impl ToSexpr for Schematic {
     fn to_sexpr(&self, ctx: &Context) -> Result<Value, EncodeError> {
+        self.check_writable()?;
+
         let ctx = &ctx.with_format(FileFormat::Schematic);
         let mut list = List::named("kicad_sch")?
             .with(pair("version", &SCHEMATIC_VERSION, ctx)?)
@@ -447,6 +471,22 @@ mod tests {
         format!(
             "(kicad_sch (version 20261123) (generator \"eeschema\") (uuid {UUID}) (paper \"A4\") (lib_symbols) {body})"
         )
+    }
+
+    #[test]
+    fn older_schematics_with_unreadable_parts_are_not_saved() {
+        let damaged = wrap("(wire (pts (xy 0 0) (xy 1 1)) (bogus))");
+        let current = Schematic::parse_lenient(&damaged).unwrap();
+        assert_eq!(current.invalid_items().count(), 1);
+        assert!(current.to_kicad_string().is_ok());
+
+        let mut older = Schematic::parse_lenient(&damaged.replace("20261123", "20250101")).unwrap();
+        let error = older.to_kicad_string().unwrap_err().to_string();
+        assert!(error.contains("version 20250101"), "{error}");
+
+        // Once the unreadable item is dealt with, the rest is written in the current format.
+        older.items.retain(|item| !matches!(item, Item::Invalid(_)));
+        assert!(older.to_kicad_string().unwrap().contains("(version 20261123)"));
     }
 
     #[test]
