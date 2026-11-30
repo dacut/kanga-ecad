@@ -271,6 +271,46 @@ fn end_records_inside_entries_are_ignored() {
 }
 
 #[test]
+fn too_many_possible_end_records_are_refused() {
+    // Eight empty end records in a stored file, each with a comment reaching the end of the input,
+    // so that with the real one there are more than are tried.
+    let signature = 0x0605_4b50u32.to_le_bytes();
+    let build = |comment_lens: &[u16]| {
+        let mut data = Vec::new();
+
+        for &len in comment_lens {
+            data.extend(b"..");
+            data.extend(signature);
+            data.extend([0; 16]);
+            data.extend(len.to_le_bytes());
+        }
+
+        let archive: ZipArchive = [ZipEntry::stored("data.bin", &data)].into_iter().collect();
+        archive.to_bytes().unwrap()
+    };
+    let fakes = |bytes: &[u8]| -> Vec<usize> {
+        let found = bytes.windows(4).enumerate().filter(|(_, w)| *w == signature);
+        found.map(|(at, _)| at).filter(|&at| at < end_record(bytes)).collect()
+    };
+
+    for count in [7, 8] {
+        let bytes = build(&vec![0; count]);
+        let lens: Vec<u16> =
+            fakes(&bytes).iter().map(|at| (bytes.len() - at - 22) as u16).collect();
+        let bytes = build(&lens);
+        assert_eq!(fakes(&bytes).len(), count);
+
+        let read = ZipArchive::read(&bytes);
+
+        if count < 8 {
+            assert_eq!(read.unwrap().entries().len(), 1);
+        } else {
+            assert!(matches!(read, Err(ZipError::Malformed(_))));
+        }
+    }
+}
+
+#[test]
 fn shared_data_is_refused() {
     let archive: ZipArchive = [ZipEntry::stored("big", &vec![7; 100_000])].into_iter().collect();
     let bytes = archive.to_bytes().unwrap();

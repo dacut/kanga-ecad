@@ -308,6 +308,20 @@ fn manifests_too_large_to_reopen_are_not_written() {
 }
 
 #[test]
+fn rewriting_a_file_keeps_only_its_permissions() {
+    let mut package = Package::new();
+    package
+        .insert_entry(ZipEntry::new("run.sh", b"#!/bin/sh\n").with_unix_mode(0o104_755))
+        .unwrap();
+    package.insert_entry(ZipEntry::new("link", b"target").with_unix_mode(0o120_777)).unwrap();
+
+    package.write("run.sh", b"#!/bin/sh\nexit 0\n").unwrap();
+    package.write("link", b"contents").unwrap();
+    assert_eq!(package.entry("run.sh").unwrap().unix_mode(), Some(0o100_755));
+    assert_eq!(package.entry("link").unwrap().unix_mode(), Some(0o100_777));
+}
+
+#[test]
 fn reopening_keeps_the_write_time() {
     let mut package = Package::new();
     package.set_write_time(ZipTime::new(2026, 11, 29, 12, 0, 0).unwrap());

@@ -94,8 +94,16 @@ pub(crate) fn read(data: &[u8]) -> Result<Vec<ZipEntry>, ZipError> {
     let mut first_error = None;
 
     // A comment, or an entry's data, may hold what looks like an end record, so every candidate
-    // is read.
-    for end in end_records(bytes) {
+    // is read. With more than are tried, the real one may be among those left out.
+    let candidates = end_records(bytes);
+
+    if candidates.len() > MAX_CANDIDATES {
+        return Err(malformed(&format!(
+            "more than {MAX_CANDIDATES} possible end records, so which ends the archive is unclear"
+        )));
+    }
+
+    for end in candidates {
         match find_directory(bytes, end).and_then(|directory| read_directory(bytes, &directory)) {
             Ok(reading) => readings.push(reading),
             Err(error) => {
@@ -192,11 +200,12 @@ fn end_records(bytes: Bytes) -> Vec<u64> {
             .flatten()
     };
 
-    // Real archives have one, rarely two; the limit keeps hostile input from forcing many reads
-    // of large directories.
+    // Real archives have one, rarely two (with a stored archive near the end); the limit keeps
+    // hostile input from forcing many reads of large directories.
     let exact = (first..=last).filter(|&at| comment_end(at) == Some(len));
     let fitting = (first..=last).rev().filter(|&at| comment_end(at).is_some_and(|end| end < len));
-    exact.chain(fitting).take(MAX_CANDIDATES).map(|at| at as u64).collect()
+    // One more than are tried is collected, to tell when there are too many.
+    exact.chain(fitting).take(MAX_CANDIDATES + 1).map(|at| at as u64).collect()
 }
 
 /// Reads the end record at `end`, and the ZIP64 end record it refers to, if any.

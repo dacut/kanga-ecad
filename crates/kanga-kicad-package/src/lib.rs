@@ -81,6 +81,9 @@ pub const MEDIA_TYPE: &str = "application/vnd.kanga.kicad-project+zip";
 /// The file name extension for packages (KiCad/Kanga Project ZIP), without the dot.
 pub const EXTENSION: &str = "kpz";
 
+/// The Unix file type of a regular file, in a mode.
+const REGULAR_FILE: u32 = 0o100_000;
+
 /// The largest `mimetype` entry read when opening a package. Larger ones are not a package's.
 const MAX_MIMETYPE_SIZE: u64 = 1024;
 
@@ -330,11 +333,12 @@ impl Package {
     pub fn write(&mut self, path: &str, data: &[u8]) -> Result<(), PackageError> {
         let path = Self::file_path(path)?;
 
-        // Keep the file's permissions if it is being replaced.
+        // Keep the file's permissions if it is being replaced, but not its type (a symbolic
+        // link's data is its target) or set-ID and sticky bits: the new entry is a regular file.
         let mut entry = ZipEntry::new(path.clone(), data).with_modified(self.write_time);
 
         if let Some(mode) = self.files.get(&path).and_then(ZipEntry::unix_mode) {
-            entry = entry.with_unix_mode(mode);
+            entry = entry.with_unix_mode(REGULAR_FILE | (mode & 0o777));
         }
 
         self.files.insert(path, entry);
