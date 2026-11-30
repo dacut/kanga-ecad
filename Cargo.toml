@@ -17,3 +17,8 @@ kanga-kicad-common = { path = "crates/kanga-kicad-common", version = "0.1.0" }
 kanga-kicad-symbol = { path = "crates/kanga-kicad-symbol", version = "0.1.0" }
 kanga-kicad-json = { path = "crates/kanga-kicad-json", version = "0.1.0" }
 kanga-kicad-schematic = { path = "crates/kanga-kicad-schematic", version = "0.1.0" }
+kanga-kicad-project = { path = "crates/kanga-kicad-project", version = "0.1.0" }
+kanga-zip = { path = "crates/kanga-zip", version = "0.1.0" }
+
+# Third-party crates.
+miniz_oxide = { version = "0.9.1", default-features = false, features = ["with-alloc"] }

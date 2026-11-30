@@ -1,0 +1,23 @@
+[package]
+name = "kanga-kicad-package"
+description = "KiCad projects in a single ZIP container, like an Office document"
+keywords = ["kicad", "eda", "zip", "package"]
+categories = ["parser-implementations"]
+authors.workspace = true
+edition.workspace = true
+homepage.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[features]
+default = ["fs"]
+
+# Packing project directories into packages and extracting packages into directories.
+fs = []
+
+[dependencies]
+kanga-kicad-json.workspace = true
+kanga-kicad-project.workspace = true
+kanga-zip.workspace = true

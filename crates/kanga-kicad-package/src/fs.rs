@@ -1,0 +1,289 @@
+//! Packing project directories, and extracting packages into them.
+
+use {
+    crate::{Package, PackageError, PackageProblem, paths},
+    kanga_kicad_project::{DirectoryFiles, LoadOptions, Problem, Project},
+    kanga_zip::{ZipEntry, ZipTime},
+    std::{
+        fs, io,
+        path::Path,
+        time::{SystemTime, UNIX_EPOCH},
+    },
+};
+
+/// The extensions of the files KiCad's *Archive Project* includes
+/// (`PROJECT_ARCHIVER::Archive`).
+const PROJECT_EXTENSIONS: &[&str] = &[
+    "kicad_pro",
+    "kicad_prl",
+    "kicad_sch",
+    "kicad_sym",
+    "kicad_pcb",
+    "kicad_mod",
+    "kicad_dru",
+    "kicad_wks",
+    "kicad_jobset",
+    "json",
+    "wbk",
+];
+
+/// Files without extensions it includes.
+const PROJECT_FILES: &[&str] = &["fp-lib-table", "sym-lib-table", "design-block-lib-table"];
+
+/// The extensions it includes when asked for extra files: legacy formats, 3D models, simulation
+/// models, and fabrication outputs.
+const EXTRA_EXTENSIONS: &[&str] = &[
+    "pro", "sch", "lib", "dcm", "cmp", "brd", "mod", "stp", "step", "wrl", "gbrjob", "pos", "drl",
+    "nc", "xnc", "d356", "rpt", "net", "py", "pdf", "txt", "cir", "sub", "model", "ibs", "pkg",
+    "cad", "hyp",
+];
+
+/// How to pack a directory.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct PackOptions {
+    /// Also pack legacy files, 3D models, simulation models, and fabrication outputs (KiCad's
+    /// "include extra files"). Otherwise only the project's KiCad files are packed.
+    pub include_extra_files: bool,
+
+    /// The project file, relative to the directory, if the directory has more than one.
+    pub project: Option<String>,
+}
+
+impl PackOptions {
+    /// Returns these options with extra files included or not.
+    pub fn include_extra_files(mut self, include: bool) -> Self {
+        self.include_extra_files = include;
+        self
+    }
+
+    /// Returns these options with the project file named.
+    pub fn project(mut self, project: impl Into<String>) -> Self {
+        self.project = Some(project.into());
+        self
+    }
+}
+
+fn io_error(path: &Path) -> impl Fn(io::Error) -> PackageError + '_ {
+    move |e| PackageError::Io(format!("{}: {e}", path.display()))
+}
+
+/// Whether KiCad's *Archive Project* would include a file (extensions compared ignoring case;
+/// Gerber files only with the extras).
+fn is_project_file(name: &str, extras: bool) -> bool {
+    let Some((_, extension)) = name.rsplit_once('.').filter(|(stem, _)| !stem.is_empty()) else {
+        return PROJECT_FILES.contains(&name.to_lowercase().as_str());
+    };
+
+    let extension = extension.to_lowercase();
+
+    PROJECT_EXTENSIONS.contains(&extension.as_str())
+        || (extras && (EXTRA_EXTENSIONS.contains(&extension.as_str()) || is_gerber(&extension)))
+}
+
+/// KiCad's Gerber extensions: `gbr`, `gko`, `pho`, `g[tb][alops]`, `g[m]<digits>`, and
+/// `gp[tb]`.
+fn is_gerber(extension: &str) -> bool {
+    let rest = |prefix: &str| extension.strip_prefix(prefix).unwrap_or("");
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+
+    matches!(extension, "gbr" | "gko" | "pho" | "gpt" | "gpb")
+        || (extension.len() == 3
+            && extension.starts_with('g')
+            && matches!(extension.as_bytes()[1], b't' | b'b')
+            && matches!(extension.as_bytes()[2], b'a' | b'l' | b'o' | b'p' | b's'))
+        || digits(rest("gm"))
+        || digits(rest("g"))
+}
+
+fn modified_time(metadata: &fs::Metadata) -> ZipTime {
+    let seconds = metadata.modified().ok().and_then(|time| time.duration_since(UNIX_EPOCH).ok());
+    seconds.map_or(ZipTime::MIN, |d| {
+        ZipTime::from_unix_seconds(i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+    })
+}
+
+#[cfg(unix)]
+fn unix_mode(metadata: &fs::Metadata) -> Option<u32> {
+    use std::os::unix::fs::PermissionsExt as _;
+    Some(metadata.permissions().mode())
+}
+
+#[cfg(not(unix))]
+fn unix_mode(_: &fs::Metadata) -> Option<u32> {
+    None
+}
+
+impl Package {
+    /// Packs the project in directory `dir`: its project file and the files KiCad's *Archive
+    /// Project* would include, from it and its subdirectories, skipping hidden files and
+    /// directories. Files keep their modification times (as UTC) and Unix permissions.
+    ///
+    /// The project is loaded to find the files it uses outside the directory (which a package
+    /// cannot hold); they are listed in [`problems`](Self::problems).
+    pub fn from_directory(
+        dir: impl AsRef<Path>,
+        options: &PackOptions,
+    ) -> Result<Self, PackageError> {
+        let dir = dir.as_ref();
+        let mut package = Self::new();
+        let mut found = Vec::new();
+        collect(dir, "", options.include_extra_files, &mut found)?;
+
+        for (path, entry) in found {
+            package.files.insert(path, entry);
+        }
+
+        package.project = match &options.project {
+            Some(project) => Some(Self::file_path(project)?),
+            None => package.find_project(),
+        };
+
+        if let Some(project) = &package.project {
+            let loaded = Project::load(
+                &DirectoryFiles::new(dir),
+                project,
+                &LoadOptions::default().lenient(true),
+            )
+            .map_err(PackageError::Load)?;
+
+            // Schematics it read, and ones it found but could not read.
+            let unread = loaded.problems.iter().filter_map(|problem| match problem {
+                Problem::Invalid { file, .. } | Problem::Unreadable { file, .. } => Some(file),
+                _ => None,
+            });
+
+            for file in loaded.schematics.keys().chain(unread) {
+                if paths::normalize(file).is_none() {
+                    package.problems.push(PackageProblem::OutsideProject(file.clone()));
+                }
+            }
+        }
+
+        Ok(package)
+    }
+
+    /// Writes the project's files into directory `dir` (creating it and subdirectories as
+    /// needed), with their modification times and Unix permissions. The package's own
+    /// `mimetype` and manifest are not written, so the result is an ordinary KiCad project.
+    pub fn extract_to(&self, dir: impl AsRef<Path>) -> Result<(), PackageError> {
+        let dir = dir.as_ref();
+
+        for (path, entry) in &self.files {
+            let target = dir.join(path);
+            let data = entry
+                .data()
+                .map_err(|error| PackageError::Corrupt { path: path.clone(), error })?;
+
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent).map_err(io_error(parent))?;
+            }
+
+            fs::write(&target, &data).map_err(io_error(&target))?;
+
+            let modified = UNIX_EPOCH
+                + std::time::Duration::from_secs(
+                    u64::try_from(entry.modified().to_unix_seconds()).unwrap_or(0),
+                );
+            set_times(&target, modified)?;
+            set_mode(&target, entry.unix_mode())?;
+        }
+
+        Ok(())
+    }
+}
+
+fn set_times(path: &Path, modified: SystemTime) -> Result<(), PackageError> {
+    let file = fs::File::options().write(true).open(path).map_err(io_error(path))?;
+    file.set_modified(modified).map_err(io_error(path))
+}
+
+#[cfg(unix)]
+fn set_mode(path: &Path, mode: Option<u32>) -> Result<(), PackageError> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    match mode {
+        // Only permission bits, and never more than the owner could already do.
+        Some(mode) => fs::set_permissions(path, fs::Permissions::from_mode(mode & 0o755))
+            .map_err(io_error(path)),
+        None => Ok(()),
+    }
+}
+
+#[cfg(not(unix))]
+fn set_mode(_: &Path, _: Option<u32>) -> Result<(), PackageError> {
+    Ok(())
+}
+
+/// Adds the project files in `dir` (at `prefix` in the package) and its subdirectories to
+/// `out`, in path order. Symbolic links to directories are not followed.
+fn collect(
+    dir: &Path,
+    prefix: &str,
+    extras: bool,
+    out: &mut Vec<(String, ZipEntry)>,
+) -> Result<(), PackageError> {
+    let mut entries: Vec<_> = fs::read_dir(dir)
+        .map_err(io_error(dir))?
+        .map(|entry| entry.map(|e| e.path()))
+        .collect::<Result<_, _>>()
+        .map_err(io_error(dir))?;
+    entries.sort();
+
+    for path in entries {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+
+        if name.starts_with('.') {
+            continue;
+        }
+
+        let package_path =
+            if prefix.is_empty() { name.to_owned() } else { format!("{prefix}/{name}") };
+        let link = fs::symlink_metadata(&path).map_err(io_error(&path))?;
+
+        if link.is_dir() {
+            collect(&path, &package_path, extras, out)?;
+        } else if is_project_file(name, extras) {
+            let metadata = fs::metadata(&path).map_err(io_error(&path))?;
+
+            if !metadata.is_file() {
+                continue;
+            }
+
+            let data = fs::read(&path).map_err(io_error(&path))?;
+            let mut entry =
+                ZipEntry::new(package_path.clone(), &data).with_modified(modified_time(&metadata));
+
+            if let Some(mode) = unix_mode(&metadata) {
+                entry = entry.with_unix_mode(mode);
+            }
+
+            out.push((package_path, entry));
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_selection() {
+        for name in
+            ["demo.kicad_pro", "a.KICAD_SCH", "fp-lib-table", "Sym-Lib-Table", "blocks.json"]
+        {
+            assert!(is_project_file(name, false), "{name}");
+        }
+
+        for name in ["board.gbr", "board.gtl", "board.g2", "board.gm12", "board.step", "notes.txt"]
+        {
+            assert!(!is_project_file(name, false) && is_project_file(name, true), "{name}");
+        }
+
+        for name in ["photo.png", "README", "archive.zip", "board.gx", ".kicad_pro"] {
+            assert!(!is_project_file(name, true), "{name}");
+        }
+    }
+}

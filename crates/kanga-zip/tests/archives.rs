@@ -1,0 +1,253 @@
+//! Reading archives other tools wrote, writing archives, and surviving damaged ones.
+//!
+//! `tests/data` holds archives written by Python's `zipfile` (streamed, so with data
+//! descriptors; and with ZIP64 fields) and by Info-ZIP's `zip`.
+
+use kanga_zip::{Method, ZipArchive, ZipEntry, ZipError, ZipTime, crc32};
+
+fn fixture(name: &str) -> ZipArchive {
+    let path = format!("{}/tests/data/{name}", env!("CARGO_MANIFEST_DIR"));
+    ZipArchive::read(&std::fs::read(path).unwrap()).unwrap()
+}
+
+fn summary(archive: &ZipArchive) -> Vec<(&str, Method, usize)> {
+    archive.entries().iter().map(|e| (e.name(), e.method(), e.data().unwrap().len())).collect()
+}
+
+#[test]
+fn python_streamed() {
+    let archive = fixture("python_streamed.zip");
+    assert_eq!(
+        summary(&archive),
+        [
+            ("dir/", Method::Stored, 0),
+            ("stored.txt", Method::Stored, 12),
+            ("dir/deflated.txt", Method::Deflated, 2200),
+            ("Größe.txt", Method::Deflated, 12),
+        ]
+    );
+
+    assert!(archive.entries()[0].is_dir());
+    assert_eq!(archive.get("stored.txt").unwrap().data().unwrap(), b"stored data\n");
+    assert_eq!(
+        archive.get("dir/deflated.txt").unwrap().data().unwrap(),
+        b"deflate me ".repeat(200)
+    );
+    assert_eq!(archive.get("Größe.txt").unwrap().data().unwrap(), "ünïcödé\n".as_bytes());
+    assert_eq!(
+        archive.get("dir/deflated.txt").unwrap().modified(),
+        ZipTime::new(2024, 2, 29, 23, 59, 58).unwrap()
+    );
+}
+
+#[test]
+fn python_zip64_fields() {
+    let archive = fixture("python_zip64.zip");
+    assert_eq!(archive.entries().len(), 3);
+    assert_eq!(archive.get("file2.txt").unwrap().data().unwrap(), b"entry 2 ".repeat(50));
+}
+
+#[test]
+fn info_zip() {
+    let archive = fixture("infozip.zip");
+    let names: Vec<&str> = archive.entries().iter().map(ZipEntry::name).collect();
+    assert_eq!(names, ["a.txt", "sub/", "sub/b.txt"]);
+
+    let script = archive.get("sub/b.txt").unwrap();
+    assert_eq!(script.unix_mode(), Some(0o100_755));
+    assert_eq!(script.data().unwrap(), b"line of text\n".repeat(500));
+    assert_eq!(script.modified(), ZipTime::new(2022, 3, 4, 15, 16, 18).unwrap());
+    assert_eq!(archive.get("sub/").unwrap().unix_mode(), Some(0o040_755));
+}
+
+#[test]
+fn round_trip() {
+    let time = ZipTime::new(2026, 11, 29, 10, 20, 30).unwrap();
+    let archive: ZipArchive = [
+        ZipEntry::stored("mimetype", b"application/example"),
+        ZipEntry::new("text/long.txt", &b"compressible ".repeat(1000)).with_modified(time),
+        ZipEntry::new("tiny", b"x"),
+        ZipEntry::directory("empty"),
+        ZipEntry::new("bin/run.sh", b"#!/bin/sh\n").with_unix_mode(0o100_755),
+        ZipEntry::new("名前.txt", "内容".as_bytes()),
+    ]
+    .into_iter()
+    .collect();
+
+    // Incompressible data is stored.
+    assert_eq!(archive.get("tiny").unwrap().method(), Method::Stored);
+    assert_eq!(archive.get("text/long.txt").unwrap().method(), Method::Deflated);
+    assert_eq!(archive.get("empty/").unwrap().name(), "empty/");
+
+    let bytes = archive.to_bytes().unwrap();
+    let read = ZipArchive::read(&bytes).unwrap();
+    assert_eq!(read.entries().len(), 6);
+
+    for (written, read) in archive.entries().iter().zip(read.entries()) {
+        assert_eq!(written.name(), read.name());
+        assert_eq!(written.data().unwrap(), read.data().unwrap());
+        assert_eq!(written.modified(), read.modified());
+        assert_eq!(written.crc32(), read.crc32());
+    }
+
+    assert_eq!(read.get("bin/run.sh").unwrap().unix_mode(), Some(0o100_755));
+    assert_eq!(read.get("tiny").unwrap().unix_mode(), Some(0o100_644));
+
+    // The first entry starts the file, uncompressed and without an extra field, so its name
+    // and data can be found at fixed offsets (as OpenDocument does with `mimetype`).
+    assert_eq!(&bytes[30..38], b"mimetype");
+    assert_eq!(&bytes[38..57], b"application/example");
+
+    // Writing what was read gives the same bytes.
+    assert_eq!(read.to_bytes().unwrap(), bytes);
+}
+
+#[test]
+fn editing() {
+    let mut archive = ZipArchive::new();
+    archive.insert(ZipEntry::new("a", b"one"));
+    archive.insert(ZipEntry::new("b", b"two"));
+    archive.insert(ZipEntry::new("a", b"three"));
+    assert_eq!(archive.entries().len(), 2);
+    assert_eq!(archive.entries()[0].data().unwrap(), b"three");
+
+    archive.push(ZipEntry::new("a", b"duplicate"));
+    assert_eq!(archive.entries().len(), 3);
+    assert_eq!(archive.remove("a").unwrap().data().unwrap(), b"three");
+    assert_eq!(archive.get("a").unwrap().data().unwrap(), b"duplicate");
+    assert!(archive.remove("missing").is_none());
+}
+
+#[test]
+fn data_before_the_archive() {
+    let archive: ZipArchive = [ZipEntry::new("inside.txt", b"found it")].into_iter().collect();
+    let mut bytes = b"#!/bin/sh\necho self-extracting stub\nexit 0\n".to_vec();
+    bytes.extend(archive.to_bytes().unwrap());
+
+    let read = ZipArchive::read(&bytes).unwrap();
+    assert_eq!(read.get("inside.txt").unwrap().data().unwrap(), b"found it");
+}
+
+#[test]
+fn many_entries_use_zip64() {
+    let archive: ZipArchive = (0..70_000).map(|i| ZipEntry::stored(format!("{i}"), b"")).collect();
+    let bytes = archive.to_bytes().unwrap();
+
+    // The ZIP64 end record and its locator come before the end record.
+    let end = bytes.len() - 22;
+    assert_eq!(&bytes[end - 20..end - 16], &0x0706_4b50u32.to_le_bytes());
+
+    let read = ZipArchive::read(&bytes).unwrap();
+    assert_eq!(read.entries().len(), 70_000);
+    assert_eq!(read.entries()[69_999].name(), "69999");
+
+    // With a prefix too.
+    let mut prefixed = vec![0u8; 1000];
+    prefixed.extend(&bytes);
+    assert_eq!(ZipArchive::read(&prefixed).unwrap().entries().len(), 70_000);
+}
+
+#[test]
+fn unreadable_entries_are_copied() {
+    let archive: ZipArchive =
+        [ZipEntry::new("doc.txt", &b"text ".repeat(100))].into_iter().collect();
+    let mut bytes = archive.to_bytes().unwrap();
+
+    // Mark the entry as using method 14 (LZMA) in both headers, and as encrypted.
+    let central = bytes.len() - 22 - (46 + 7);
+    for header in [0, central] {
+        let method = header + if header == 0 { 8 } else { 10 };
+        bytes[method..method + 2].copy_from_slice(&14u16.to_le_bytes());
+    }
+
+    let read = ZipArchive::read(&bytes).unwrap();
+    let entry = &read.entries()[0];
+    assert_eq!(entry.method(), Method::Other(14));
+    assert!(matches!(entry.data(), Err(ZipError::Unsupported(_))));
+    assert_eq!(ZipArchive::read(&read.to_bytes().unwrap()).unwrap(), read);
+
+    bytes[central + 8] |= 1;
+    let read = ZipArchive::read(&bytes).unwrap();
+    assert!(read.entries()[0].is_encrypted());
+    assert!(matches!(read.entries()[0].data(), Err(ZipError::Unsupported(_))));
+}
+
+#[test]
+fn checksums_are_checked() {
+    let archive: ZipArchive = [ZipEntry::stored("a.txt", b"original")].into_iter().collect();
+    let mut bytes = archive.to_bytes().unwrap();
+    let data = 30 + "a.txt".len();
+    bytes[data] = b'O';
+
+    let read = ZipArchive::read(&bytes).unwrap();
+    assert!(matches!(read.entries()[0].data(), Err(ZipError::Corrupt(_))));
+    assert_eq!(crc32(b"original"), read.entries()[0].crc32());
+}
+
+#[test]
+fn not_archives() {
+    assert_eq!(ZipArchive::read(b""), Err(ZipError::NotZip));
+    assert_eq!(ZipArchive::read(b"just some text that is not an archive"), Err(ZipError::NotZip));
+    assert_eq!(ZipArchive::read(&ZipArchive::new().to_bytes().unwrap()), Ok(ZipArchive::new()));
+}
+
+/// A small deterministic generator (xorshift), for repeatable damage.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+}
+
+/// Damaged archives give errors, or entries whose reads give errors, but never panic.
+#[test]
+fn damage_never_panics() {
+    let archive: ZipArchive = [
+        ZipEntry::new("a/first.txt", &b"some text to compress ".repeat(40)),
+        ZipEntry::stored("second.bin", &[1, 2, 3, 4, 5, 6, 7, 8]),
+        ZipEntry::directory("dir"),
+    ]
+    .into_iter()
+    .collect();
+    let bytes = archive.to_bytes().unwrap();
+
+    let exercise = |bytes: &[u8]| {
+        if let Ok(read) = ZipArchive::read(bytes) {
+            for entry in read.entries() {
+                let _ = entry.data();
+            }
+
+            let _ = read.to_bytes();
+        }
+    };
+
+    for len in 0..bytes.len() {
+        exercise(&bytes[..len]);
+        exercise(&bytes[len..]);
+    }
+
+    let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+
+    for _ in 0..20_000 {
+        let mut damaged = bytes.clone();
+
+        for _ in 0..1 + rng.below(4) {
+            let at = rng.below(damaged.len());
+            damaged[at] = match rng.below(3) {
+                0 => 0xff,
+                1 => 0,
+                _ => rng.next() as u8,
+            };
+        }
+
+        exercise(&damaged);
+    }
+}

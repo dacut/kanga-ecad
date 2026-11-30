@@ -1,0 +1,15 @@
+[package]
+name = "kanga-zip"
+description = "ZIP archives read and written in memory, without panics, for native and WebAssembly use"
+keywords = ["zip", "archive", "deflate"]
+categories = ["compression", "encoding"]
+authors.workspace = true
+edition.workspace = true
+homepage.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[dependencies]
+miniz_oxide.workspace = true
