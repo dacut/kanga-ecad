@@ -166,6 +166,23 @@ fn unreadable_entries_are_copied() {
     assert!(matches!(entry.data(), Err(ZipError::Unsupported(_))));
     assert_eq!(ZipArchive::read(&read.to_bytes().unwrap()).unwrap(), read);
 
+    // An entry with another method keeps the flags it needs (Implode's are bits 1 and 2), but not
+    // the data descriptor's (bit 3), as sizes are written in the local header.
+    let mut implode = bytes.clone();
+    for header in [0, central] {
+        let (method, flags) = if header == 0 { (8, 6) } else { (10, 8) };
+        implode[header + method..header + method + 2].copy_from_slice(&6u16.to_le_bytes());
+        implode[header + flags..header + flags + 2].copy_from_slice(&0b1110u16.to_le_bytes());
+    }
+
+    let copied = ZipArchive::read(&implode).unwrap().to_bytes().unwrap();
+    let copied_central = copied.len() - 22 - (46 + 7);
+    assert_eq!(u16::from_le_bytes([copied[6], copied[7]]), 0b0110);
+    assert_eq!(
+        u16::from_le_bytes([copied[copied_central + 8], copied[copied_central + 9]]),
+        0b0110
+    );
+
     bytes[central + 8] |= 1;
     let read = ZipArchive::read(&bytes).unwrap();
     assert!(read.entries()[0].is_encrypted());
@@ -215,6 +232,17 @@ fn end_records_inside_comments_are_ignored() {
     bytes[end + 20..end + 22].copy_from_slice(&(comment.len() as u16).to_le_bytes());
     bytes.extend(&comment);
 
+    assert_eq!(ZipArchive::read(&bytes).unwrap().entries().len(), 2);
+
+    // A comment that is itself a complete, empty end record, so that its own comment also ends
+    // at the end of the input: the real record, whose comment holds it, is still found.
+    let archive: ZipArchive = ["a", "b"].into_iter().map(|n| ZipEntry::new(n, b"x")).collect();
+    let mut bytes = archive.to_bytes().unwrap();
+    let mut fake = 0x0605_4b50u32.to_le_bytes().to_vec();
+    fake.extend([0; 18]);
+    let end = end_record(&bytes);
+    bytes[end + 20..end + 22].copy_from_slice(&(fake.len() as u16).to_le_bytes());
+    bytes.extend(&fake);
     assert_eq!(ZipArchive::read(&bytes).unwrap().entries().len(), 2);
 }
 

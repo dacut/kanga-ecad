@@ -166,8 +166,12 @@ impl Package {
             });
 
             for file in loaded.schematics.keys().chain(unread) {
-                if paths::normalize(file).is_none() {
-                    package.problems.push(PackageProblem::OutsideProject(file.clone()));
+                match paths::normalize(file) {
+                    None => package.problems.push(PackageProblem::OutsideProject(file.clone())),
+                    Some(path) if !package.files.contains_key(&path) => {
+                        package.problems.push(PackageProblem::NotPacked(path));
+                    }
+                    Some(_) => {}
                 }
             }
         }
@@ -179,13 +183,20 @@ impl Package {
     /// needed), with their modification times and Unix permissions. The package's own
     /// `mimetype` and manifest are not written, so the result is an ordinary KiCad project.
     ///
-    /// Symbolic links in `dir` are never followed: a link where a subdirectory or a file would
-    /// go is an error, and an existing file is replaced rather than written through. (This is
+    /// Symbolic links are never followed: `dir` being one, or a link where a subdirectory or a
+    /// file would go, is an error, and an existing file is replaced rather than written through. (This is
     /// checked as each file is written; another process changing `dir` at the same time could
     /// still get around it.)
     pub fn extract_to(&self, dir: impl AsRef<Path>) -> Result<(), PackageError> {
-        let dir = dir.as_ref();
-        fs::create_dir_all(dir).map_err(io_error(dir))?;
+        // Without any trailing separator, which would make the check below follow a link.
+        let dir: PathBuf = dir.as_ref().components().collect();
+
+        // Nor is the destination itself followed, if it is a link.
+        if fs::symlink_metadata(&dir).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+            return Err(not_followed(&dir));
+        }
+
+        fs::create_dir_all(&dir).map_err(io_error(&dir))?;
 
         for (path, entry) in &self.files {
             let data = entry
@@ -193,7 +204,7 @@ impl Package {
                 .map_err(|error| PackageError::Corrupt { path: path.clone(), error })?;
 
             let (parents, name) = path.rsplit_once('/').unwrap_or(("", path));
-            let mut target = dir.to_path_buf();
+            let mut target = dir.clone();
 
             for step in parents.split('/').filter(|s| !s.is_empty()) {
                 target.push(step);

@@ -81,8 +81,15 @@ pub(crate) fn write(entries: &[ZipEntry]) -> Result<Vec<u8>, ZipError> {
             )));
         }
 
-        // UTF-8 names (bit 11).
-        let flags = if name.is_ascii() { 0 } else { 0x0800 };
+        // UTF-8 names (bit 11). An entry compressed with another method keeps its other flags,
+        // some of which say how to decompress it (such as Implode's dictionary size and number of
+        // trees, in bits 1 and 2), except the data descriptor's (bit 3), as sizes are written in
+        // the local header.
+        let kept = match entry.method {
+            Method::Other(_) => entry.flags & !(0x0001 | 0x0008 | 0x0040 | 0x0800),
+            Method::Stored | Method::Deflated => 0,
+        };
+        let flags = kept | if name.is_ascii() { 0 } else { 0x0800 };
         let (time, date) = entry.modified.to_dos();
 
         let mut local_extra = Vec::new();

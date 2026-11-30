@@ -234,6 +234,25 @@ fn reserved_names_are_checked_like_others() {
 }
 
 #[test]
+fn manifest_problems() {
+    let (_, bytes) = demo_package();
+
+    // A package without its manifest says so, as lost files can no longer be detected.
+    let mut archive = ZipArchive::read(&bytes).unwrap();
+    archive.remove("META-INF/manifest.json");
+    let package = Package::from_bytes(&archive.to_bytes().unwrap()).unwrap();
+    assert!(matches!(package.problems(), [PackageProblem::InvalidManifest(_)]));
+
+    // A manifest naming a file by an alias still lists it.
+    let mut archive = ZipArchive::read(&bytes).unwrap();
+    let listed = r#"{"format": 1, "project": "demo.kicad_pro", "files": ["./demo.kicad_pro", "demo.kicad_sch",
+        "sub//child.kicad_sch", "sym-lib-table", "demo.kicad_sch"]}"#;
+    archive.insert(ZipEntry::new("META-INF/manifest.json", listed.as_bytes()));
+    let package = Package::from_bytes(&archive.to_bytes().unwrap()).unwrap();
+    assert_eq!(package.problems(), []);
+}
+
+#[test]
 fn reopening_keeps_the_write_time() {
     let mut package = Package::new();
     package.set_write_time(ZipTime::new(2026, 11, 29, 12, 0, 0).unwrap());

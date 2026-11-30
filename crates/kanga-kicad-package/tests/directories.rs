@@ -127,6 +127,49 @@ fn reserved_files_are_not_packed() {
 
 #[cfg(unix)]
 #[test]
+fn files_reached_through_links_are_reported() {
+    use std::os::unix::fs::symlink;
+
+    let root = scratch("files_reached_through_links_are_reported");
+    let project = root.join("demo");
+    let child = r#"(kicad_sch (version 20261123) (generator "eeschema") (uuid "00000000-0000-0000-0000-000000000002") (paper "A4") (lib_symbols))"#;
+    let parent = SCHEMATIC.replace("../shared.kicad_sch", "linked/child.kicad_sch");
+
+    write(&project.join("demo.kicad_pro"), b"{}");
+    write(&project.join("demo.kicad_sch"), parent.as_bytes());
+    write(&root.join("elsewhere/child.kicad_sch"), child.as_bytes());
+    symlink(root.join("elsewhere"), project.join("linked")).unwrap();
+
+    // The project reads the sheet through the link, but packing does not follow links.
+    let package = Package::from_directory(&project, &PackOptions::default()).unwrap();
+    assert!(!package.contains("linked/child.kicad_sch"));
+    assert_eq!(package.problems(), [PackageProblem::NotPacked("linked/child.kicad_sch".into())]);
+}
+
+#[cfg(unix)]
+#[test]
+fn linked_destinations_are_not_followed() {
+    use std::os::unix::fs::symlink;
+
+    let root = scratch("linked_destinations_are_not_followed");
+    let target = root.join("target");
+    fs::create_dir_all(&target).unwrap();
+    symlink(&target, root.join("link")).unwrap();
+
+    let mut package = Package::new();
+    package.write("demo.kicad_pro", b"{}").unwrap();
+
+    for destination in
+        [root.join("link"), PathBuf::from(format!("{}/", root.join("link").display()))]
+    {
+        assert!(package.extract_to(&destination).is_err(), "{}", destination.display());
+    }
+
+    assert!(!target.join("demo.kicad_pro").exists());
+}
+
+#[cfg(unix)]
+#[test]
 fn extraction_does_not_follow_links() {
     use std::os::unix::fs::symlink;
 

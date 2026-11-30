@@ -8,6 +8,9 @@ const END: u32 = 0x0605_4b50;
 const ZIP64_END: u32 = 0x0606_4b50;
 const ZIP64_LOCATOR: u32 = 0x0706_4b50;
 
+/// How many possible end records are tried.
+const MAX_CANDIDATES: usize = 8;
+
 /// The optional digital signature record, which may follow the central directory's headers.
 const SIGNATURE: u32 = 0x0505_4b50;
 
@@ -73,7 +76,26 @@ struct Directory {
 
 pub(crate) fn read(data: &[u8]) -> Result<Vec<ZipEntry>, ZipError> {
     let bytes = Bytes(data);
-    let directory = find_directory(bytes)?;
+    let candidates = end_records(bytes);
+    let mut first_error = None;
+
+    // A comment may hold what looks like an end record, so each candidate is tried in turn and
+    // the first whose directory reads is taken.
+    for end in candidates {
+        match find_directory(bytes, end).and_then(|directory| read_directory(bytes, &directory)) {
+            Ok(entries) => return Ok(entries),
+            Err(error) => {
+                first_error.get_or_insert(error);
+            }
+        }
+    }
+
+    Err(first_error.unwrap_or(ZipError::NotZip))
+}
+
+/// Reads the entries of the central directory described by `directory`.
+fn read_directory(bytes: Bytes, directory: &Directory) -> Result<Vec<ZipEntry>, ZipError> {
+    let data = bytes.0;
 
     // Data before the archive (as in a self-extracting archive) moves everything by the
     // difference between where the directory is and where the end record says it is.
@@ -111,26 +133,30 @@ pub(crate) fn read(data: &[u8]) -> Result<Vec<ZipEntry>, ZipError> {
 }
 
 /// Finds the end of central directory record, searching back over a comment of up to 64 KiB.
-fn find_directory(bytes: Bytes) -> Result<Directory, ZipError> {
+/// The places an end of central directory record may be, within the last 64 KiB (its comment's
+/// limit), in the order to try them. First those whose comment runs exactly to the end of the
+/// input, earliest first: a later one is inside the earlier one's comment. Then, tolerating data
+/// after the archive, those whose comment merely fits, latest first.
+fn end_records(bytes: Bytes) -> Vec<u64> {
     let len = bytes.0.len();
-    let last = len.checked_sub(END_SIZE).ok_or(ZipError::NotZip)?;
+    let Some(last) = len.checked_sub(END_SIZE) else { return Vec::new() };
     let first = last.saturating_sub(usize::from(MAX16));
 
-    // The record's comment runs to the end of the input. (A signature inside a comment does not.)
-    // Failing that, data after the archive is tolerated.
-    let candidate = |at: usize, fits: fn(usize, usize) -> bool| {
-        bytes.u32(at as u64) == Some(END)
-            && bytes
-                .u16(at as u64 + 20)
-                .is_some_and(|comment| fits(at + END_SIZE + usize::from(comment), len))
+    let comment_end = |at: usize| {
+        (bytes.u32(at as u64) == Some(END))
+            .then(|| bytes.u16(at as u64 + 20).map(|comment| at + END_SIZE + usize::from(comment)))
+            .flatten()
     };
 
-    let end = (first..=last)
-        .rev()
-        .find(|&at| candidate(at, |end, len| end == len))
-        .or_else(|| (first..=last).rev().find(|&at| candidate(at, |end, len| end <= len)))
-        .ok_or(ZipError::NotZip)? as u64;
+    // Real archives have one, rarely two; the limit keeps hostile input from forcing many reads
+    // of large directories.
+    let exact = (first..=last).filter(|&at| comment_end(at) == Some(len));
+    let fitting = (first..=last).rev().filter(|&at| comment_end(at).is_some_and(|end| end < len));
+    exact.chain(fitting).take(MAX_CANDIDATES).map(|at| at as u64).collect()
+}
 
+/// Reads the end record at `end`, and the ZIP64 end record it refers to, if any.
+fn find_directory(bytes: Bytes, end: u64) -> Result<Directory, ZipError> {
     let field16 = |offset| bytes.u16(end + offset).ok_or_else(|| malformed("end record"));
     let field32 = |offset| bytes.u32(end + offset).ok_or_else(|| malformed("end record"));
 
@@ -254,6 +280,7 @@ fn read_entry(
         stored,
         // Traditional (bit 0) or strong (bit 6) encryption.
         encrypted: flags & 0x0041 != 0,
+        flags,
         unix_mode: (made_by >> 8 == HOST_UNIX && external >> 16 != 0).then_some(external >> 16),
     };
 

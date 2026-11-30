@@ -170,19 +170,35 @@ impl Package {
         }
 
         if let Some(manifest) = &manifest {
-            let listed: BTreeSet<&String> = manifest.files.iter().collect();
+            // Listed paths are made safe as entry names are, so that an alias such as
+            // `./demo.kicad_pro` matches the entry it names; unsafe ones are kept as written, and
+            // so are reported as missing.
+            let mut listed: Vec<String> = Vec::new();
+            let mut seen = BTreeSet::new();
 
             for file in &manifest.files {
+                let path = paths::normalize(file).unwrap_or_else(|| file.clone());
+
+                if seen.insert(path.clone()) {
+                    listed.push(path);
+                }
+            }
+
+            for file in &listed {
                 if !package.files.contains_key(file) {
                     package.problems.push(PackageProblem::MissingFile(file.clone()));
                 }
             }
 
             for file in package.files.keys() {
-                if !listed.contains(file) {
+                if !seen.contains(file) {
                     package.problems.push(PackageProblem::UnlistedFile(file.clone()));
                 }
             }
+        } else if seen_mimetype && !seen_manifest {
+            // A package (as its `mimetype` says) always has a manifest; without it, lost files
+            // cannot be detected.
+            package.problems.push(PackageProblem::InvalidManifest("there is none".to_owned()));
         }
 
         package.project = match manifest.and_then(|m| m.project).and_then(|p| paths::normalize(&p))
@@ -398,6 +414,11 @@ pub enum PackageProblem {
     /// hold.
     OutsideProject(String),
 
+    /// When packing a directory: the project uses a file in the directory that was not packed,
+    /// because it is reached through a symbolic link (which packing does not follow) or is not one
+    /// of the files packed.
+    NotPacked(String),
+
     /// When packing a directory: a file's path is one the package reserves for itself
     /// (`mimetype`, or under `META-INF/`, as left by extracting a package with another tool), so
     /// it was skipped.
@@ -417,6 +438,7 @@ impl fmt::Display for PackageProblem {
             Self::AmbiguousProject(paths) => {
                 write!(f, "several project files: {}", paths.join(", "))
             }
+            Self::NotPacked(path) => write!(f, "{path} is used by the project but was not packed"),
             Self::ReservedPath(path) => {
                 write!(f, "{path} is reserved for the package itself; skipped")
             }

@@ -79,6 +79,9 @@ pub struct ZipEntry {
     stored: Vec<u8>,
     encrypted: bool,
     unix_mode: Option<u32>,
+
+    /// The general-purpose flags as read; zero for new entries.
+    flags: u16,
 }
 
 impl ZipEntry {
@@ -119,6 +122,7 @@ impl ZipEntry {
             stored,
             encrypted: false,
             unix_mode: None,
+            flags: 0,
         }
     }
 
