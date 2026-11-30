@@ -1,0 +1,467 @@
+//! Loading and normalizing small projects held in memory.
+
+use {
+    super::*,
+    kanga_kicad_schematic::{PlacedSymbol, ProjectInstances, SymbolInstance},
+};
+
+/// A UUID ending in `n`.
+fn u(n: u64) -> String {
+    format!("00000000-0000-0000-0000-{n:012x}")
+}
+
+fn uuid(n: u64) -> Uuid {
+    u(n).parse().unwrap()
+}
+
+fn path(steps: &[u64]) -> InstancePath {
+    InstancePath(steps.iter().map(|&n| uuid(n)).collect())
+}
+
+fn schematic(id: u64, body: &str) -> String {
+    format!(
+        "(kicad_sch (version 20261123) (generator \"eeschema\") (uuid \"{}\") (paper \"A4\") (lib_symbols)\n{body})",
+        u(id)
+    )
+}
+
+/// A sheet at (`x`, 10) using `file`, with instances `(project path page)`.
+fn sheet(id: u64, x: u32, name: &str, file: &str, instances: &[(&str, &str, &str)]) -> String {
+    let instances: String = instances
+        .iter()
+        .map(|(project, path, page)| {
+            format!("(project \"{project}\" (path \"{path}\" (page \"{page}\")))")
+        })
+        .collect();
+
+    format!(
+        "(sheet (at {x} 10) (size 20 20) (uuid \"{}\")
+            (property \"Sheetname\" \"{name}\" (at {x} 9 0) (effects (font (size 1.27 1.27))))
+            (property \"Sheetfile\" \"{file}\" (at {x} 31 0) (effects (font (size 1.27 1.27))))
+            (instances {instances}))\n",
+        u(id)
+    )
+}
+
+/// A resistor whose `Reference` reads `reference`, with instances `(project path reference unit)`.
+fn resistor(id: u64, reference: &str, instances: &[(&str, &str, &str, u32)]) -> String {
+    let instances: String = instances
+        .iter()
+        .map(|(project, path, reference, unit)| {
+            format!("(project \"{project}\" (path \"{path}\" (reference \"{reference}\") (unit {unit})))")
+        })
+        .collect();
+
+    format!(
+        "(symbol (lib_id \"Device:R\") (at 50 50 0) (unit 1) (uuid \"{}\")
+            (property \"Reference\" \"{reference}\" (at 52 50 0) (effects (font (size 1.27 1.27))))
+            (property \"Value\" \"10k\" (at 54 50 0) (effects (font (size 1.27 1.27))))
+            (instances {instances}))\n",
+        u(id)
+    )
+}
+
+fn root_pages(page: &str) -> String {
+    format!("(sheet_instances (path \"/\" (page \"{page}\")))")
+}
+
+fn load(files: &MemoryFiles) -> Project {
+    Project::load(files, "demo.kicad_pro", &LoadOptions::default()).unwrap()
+}
+
+fn symbols(project: &Project, file: &str) -> Vec<PlacedSymbol> {
+    project.schematics[file].symbols().cloned().collect()
+}
+
+/// A root sheet using `sub/child.kicad_sch` twice: as sheet 0xa (page 3, further right) and as
+/// sheet 0xb (page 2).
+fn two_uses(child_body: &str) -> MemoryFiles {
+    let root = format!(
+        "{}{}{}",
+        sheet(0xa, 40, "A", "sub/child.kicad_sch", &[("demo", &format!("/{}", u(1)), "3")]),
+        sheet(0xb, 10, "B", "sub/child.kicad_sch", &[("demo", &format!("/{}", u(1)), "2")]),
+        root_pages("1"),
+    );
+
+    let mut files = MemoryFiles::new();
+    files.insert("demo.kicad_pro", r#"{"meta": {"filename": "demo.kicad_pro", "version": 3}}"#);
+    files.insert("demo.kicad_sch", schematic(1, &root));
+    files.insert("sub/child.kicad_sch", schematic(2, child_body));
+    files
+}
+
+#[test]
+fn hierarchy_in_page_order() {
+    let project = load(&two_uses(""));
+    assert_eq!(project.problems, []);
+    assert_eq!(project.top_level, ["demo.kicad_sch"]);
+    assert_eq!(project.top_level_uuids(), [uuid(1)]);
+
+    let summary: Vec<(&str, &str, InstancePath, usize)> = project
+        .hierarchy
+        .iter()
+        .map(|p| (p.name.as_str(), p.page.as_str(), p.path.clone(), p.virtual_page))
+        .collect();
+
+    // The sheets are visited by X (B, then A), which is also page order here.
+    assert_eq!(
+        summary,
+        [
+            ("demo", "1", path(&[1]), 1),
+            ("B", "2", path(&[1, 0xb]), 2),
+            ("A", "3", path(&[1, 0xa]), 3),
+        ]
+    );
+
+    assert_eq!(project.ordinal_path("sub/child.kicad_sch").unwrap().path, path(&[1, 0xb]));
+    assert!(project.is_path_in_project(&path(&[1, 0xa])));
+    assert!(project.is_path_in_project(&path(&[0, 1, 0xa])));
+    assert!(!project.is_path_in_project(&path(&[7, 0xa])));
+    assert!(project.is_path_in_hierarchy(&path(&[1, 0xa])));
+    assert!(!project.is_path_in_hierarchy(&path(&[1, 0xc])));
+}
+
+#[test]
+fn top_level_sheets_are_migrated() {
+    // A project file without `top_level_sheets` gets KiCad's default entry.
+    let project = load(&two_uses(""));
+    let default =
+        TopLevelSheet { uuid: Uuid::NIL, name: "demo".into(), filename: "demo.kicad_sch".into() };
+    assert_eq!(project.file.top_level_sheets(), [default]);
+
+    // One naming a file that is gone (as after copying a template) is pointed at the project's.
+    let mut files = two_uses("");
+    files.insert(
+        "demo.kicad_pro",
+        r#"{"schematic": {"top_level_sheets": [{"filename": "template.kicad_sch", "name": "template", "uuid": "00000000-0000-0000-0000-000000000000"}]}}"#,
+    );
+    let project = load(&files);
+    assert_eq!(project.problems, []);
+    assert_eq!(project.top_level, ["demo.kicad_sch"]);
+    assert_eq!(project.hierarchy[0].name, "demo");
+}
+
+#[test]
+fn pages_sort_numerically_then_by_visit() {
+    let root = format!(
+        "{}{}{}",
+        sheet(0xa, 10, "A", "a.kicad_sch", &[("demo", &format!("/{}", u(1)), "10")]),
+        sheet(0xb, 20, "B", "b.kicad_sch", &[("demo", &format!("/{}", u(1)), "9")]),
+        root_pages("1"),
+    );
+
+    let files: MemoryFiles = [
+        ("demo.kicad_sch", schematic(1, &root).as_str()),
+        ("a.kicad_sch", schematic(2, "").as_str()),
+        ("b.kicad_sch", schematic(3, "").as_str()),
+    ]
+    .into_iter()
+    .collect();
+
+    let project = load(&files);
+    let pages: Vec<&str> = project.hierarchy.iter().map(|p| p.page.as_str()).collect();
+    assert_eq!(pages, ["1", "9", "10"]);
+
+    // The missing project file is reported, and the default root is used.
+    assert_eq!(
+        project.problems,
+        [Problem::MissingFile { file: "demo.kicad_pro".into(), referenced_by: None }]
+    );
+}
+
+#[test]
+fn missing_files_and_recursion() {
+    let root = format!(
+        "{}{}{}",
+        sheet(0xa, 10, "Gone", "gone.kicad_sch", &[]),
+        sheet(0xb, 20, "Loop", "loop.kicad_sch", &[]),
+        root_pages("1"),
+    );
+    let looping = sheet(0xc, 10, "Back", "demo.kicad_sch", &[]);
+
+    let mut files = MemoryFiles::new();
+    files.insert("demo.kicad_pro", "{}");
+    files.insert("demo.kicad_sch", schematic(1, &root));
+    files.insert("loop.kicad_sch", schematic(2, &looping));
+
+    let project = load(&files);
+    assert_eq!(
+        project.problems,
+        [
+            Problem::MissingFile {
+                file: "gone.kicad_sch".into(),
+                referenced_by: Some("demo.kicad_sch".into())
+            },
+            Problem::Recursion {
+                file: "demo.kicad_sch".into(),
+                referenced_by: "loop.kicad_sch".into()
+            },
+        ]
+    );
+
+    // The sheet with the missing file is still a use of a sheet; the recursive one is not.
+    let paths: Vec<InstancePath> = project.hierarchy.iter().map(|p| p.path.clone()).collect();
+    assert_eq!(paths, [path(&[1]), path(&[1, 0xa]), path(&[1, 0xb])]);
+}
+
+#[test]
+fn unreadable_and_invalid_files() {
+    struct Failing;
+
+    impl FileSource for Failing {
+        fn read(&self, path: &str) -> Result<Option<String>, FileError> {
+            match path {
+                "demo.kicad_pro" => Ok(Some("{}".into())),
+                "demo.kicad_sch" => Ok(Some("(kicad_sch (version 20261123) (bogus))".into())),
+                _ => Err(FileError("denied".into())),
+            }
+        }
+    }
+
+    let project = Project::load(&Failing, "demo.kicad_pro", &LoadOptions::default()).unwrap();
+    assert!(
+        matches!(&project.problems[..], [Problem::Invalid { file, .. }] if file == "demo.kicad_sch")
+    );
+    assert!(project.hierarchy.is_empty());
+
+    let error = Project::load(&Failing, "other.kicad_pro", &LoadOptions::default()).unwrap_err();
+    assert_eq!(error, LoadError::Unreadable(FileError("denied".into())));
+
+    let files: MemoryFiles = [("demo.kicad_pro", "{")].into_iter().collect();
+    let error = Project::load(&files, "demo.kicad_pro", &LoadOptions::default()).unwrap_err();
+    assert!(matches!(error, LoadError::InvalidProjectFile(_)));
+}
+
+#[test]
+fn subsheet_names_use_text_variables_and_relative_paths() {
+    let root =
+        format!("{}{}", sheet(0xa, 10, "Sub", "${DIR}/child.kicad_sch", &[]), root_pages("1"));
+    let child = sheet(0xb, 10, "Leaf", "../leaf.kicad_sch", &[]);
+
+    let mut files = MemoryFiles::new();
+    files.insert("proj/demo.kicad_pro", r#"{"text_variables": {"DIR": "sub"}}"#);
+    files.insert("proj/demo.kicad_sch", schematic(1, &root));
+    files.insert("proj/sub/child.kicad_sch", schematic(2, &child));
+    files.insert("proj/leaf.kicad_sch", schematic(3, ""));
+
+    let project = Project::load(&files, "proj/demo.kicad_pro", &LoadOptions::default()).unwrap();
+    assert_eq!(project.problems, []);
+    let loaded: Vec<&str> = project.schematics.keys().map(String::as_str).collect();
+    assert_eq!(loaded, ["proj/demo.kicad_sch", "proj/leaf.kicad_sch", "proj/sub/child.kicad_sch"]);
+    assert_eq!(project.hierarchy.len(), 3);
+}
+
+#[test]
+fn multiple_top_level_sheets() {
+    let project_file = format!(
+        r#"{{"schematic": {{"top_level_sheets": [
+            {{"filename": "b.kicad_sch", "name": "Second", "uuid": "{}"}},
+            {{"filename": "a.kicad_sch", "name": "First", "uuid": "00000000-0000-0000-0000-000000000000"}}
+        ]}}}}"#,
+        u(0x50)
+    );
+
+    let mut files = MemoryFiles::new();
+    files.insert("demo.kicad_pro", project_file);
+    files.insert("a.kicad_sch", schematic(0x10, &root_pages("1")));
+    files.insert("b.kicad_sch", schematic(0x20, &root_pages("2")));
+
+    let project = load(&files);
+    assert_eq!(project.problems, []);
+
+    // The recorded UUID replaces the file's; a nil one does not.
+    assert_eq!(project.top_level_uuids(), [uuid(0x50), uuid(0x10)]);
+
+    let names: Vec<&str> = project.hierarchy.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, ["First", "Second"]);
+}
+
+#[test]
+fn normalize_refreshes_references_and_prunes_instances() {
+    let root = format!("/{}", u(1));
+    let (a, b, orphan) =
+        (format!("{root}/{}", u(0xa)), format!("{root}/{}", u(0xb)), format!("{root}/{}", u(0xc)));
+    let foreign = format!("/{}/{}", u(0x99), u(1));
+
+    let child = resistor(
+        0x100,
+        "R?",
+        &[
+            ("foreign", &foreign, "R7", 1),
+            ("old", &orphan, "R9", 1),
+            ("old", &a, "R5", 2),
+            ("old", &b, "R3", 1),
+        ],
+    );
+
+    let mut project = load(&two_uses(&child));
+    project.normalize();
+
+    let [symbol] = &symbols(&project, "sub/child.kicad_sch")[..] else { panic!("one symbol") };
+
+    // B is the first use in page order.
+    assert_eq!(symbol.reference(), Some("R3"));
+    assert_eq!(symbol.unit, 1);
+
+    let grouped: Vec<(&str, Vec<&str>)> = symbol
+        .instances
+        .iter()
+        .map(|p| {
+            (
+                p.name.as_str(),
+                p.paths.iter().map(|i: &SymbolInstance| i.reference.as_str()).collect(),
+            )
+        })
+        .collect();
+    assert_eq!(grouped, [("demo", vec!["R5", "R3"]), ("foreign", vec!["R7"])]);
+
+    // Normalizing again changes nothing, and the files read back the same.
+    let written = project.to_kicad_files().unwrap();
+    let mut again = project.clone();
+    again.normalize();
+    assert_eq!(again.to_kicad_files().unwrap(), written);
+
+    let reread: MemoryFiles = written.iter().map(|(p, t)| (p.as_str(), t.as_str())).collect();
+    assert_eq!(load(&reread).schematics, project.schematics);
+}
+
+#[test]
+fn missing_instances_are_added_on_load() {
+    // An instance only for a sheet that no longer uses this file, in another project's name.
+    let stale = format!("/{}/{}", u(1), u(0xc));
+    let child = resistor(0x100, "R12", &[("old", &stale, "R9", 3)]);
+    let mut project = load(&two_uses(&child));
+
+    // Loading copies it to each use of the sheet, under this project.
+    let [symbol] = &symbols(&project, "sub/child.kicad_sch")[..] else { panic!("one symbol") };
+    let added: Vec<(&str, usize)> =
+        symbol.instances.iter().map(|p| (p.name.as_str(), p.paths.len())).collect();
+    assert_eq!(added, [("old", 1), ("demo", 2)]);
+
+    // Saving keeps those and drops the stale one, which is in this project's hierarchy.
+    project.normalize();
+    let [symbol] = &symbols(&project, "sub/child.kicad_sch")[..] else { panic!("one symbol") };
+    assert_eq!(symbol.reference(), Some("R9"));
+    assert_eq!(symbol.unit, 3);
+    let paths: Vec<&InstancePath> =
+        symbol.instances.iter().flat_map(|p| &p.paths).map(|i| &i.path).collect();
+    assert_eq!(paths, [&path(&[1, 0xa]), &path(&[1, 0xb])]);
+
+    // A symbol without instances gets them from its fields.
+    let project = load(&two_uses(&resistor(0x100, "R12", &[])));
+    let [symbol] = &symbols(&project, "sub/child.kicad_sch")[..] else { panic!("one symbol") };
+    assert!(
+        symbol.instances.iter().flat_map(|p| &p.paths).all(|i| i.reference == "R12" && i.unit == 1)
+    );
+}
+
+#[test]
+fn normalize_without_ordinal_instance() {
+    // Instances, but none for the first use of the sheet (say, after editing the hierarchy
+    // without repairing): the reference prefix and unit 1.
+    let mut project = load(&two_uses(&resistor(0x100, "R12", &[])));
+    let stale = SymbolInstance {
+        path: path(&[0x99, 0xc]),
+        reference: "R9".into(),
+        unit: 3,
+        ..Default::default()
+    };
+
+    if let Some(Item::Symbol(symbol)) =
+        project.schematics.get_mut("sub/child.kicad_sch").and_then(|s| s.items.first_mut())
+    {
+        symbol.instances = vec![ProjectInstances { name: "other".into(), paths: vec![stale] }];
+    }
+
+    project.normalize();
+    let [symbol] = &symbols(&project, "sub/child.kicad_sch")[..] else { panic!("one symbol") };
+    assert_eq!(symbol.reference(), Some("R"));
+    assert_eq!(symbol.unit, 1);
+    assert_eq!(symbol.instances.len(), 1);
+}
+
+#[test]
+fn normalize_sheet_instances() {
+    let root_path = format!("/{}", u(1));
+    let stale = format!("/{}/{}", u(1), u(0xc));
+    let foreign = format!("/{}", u(0x99));
+
+    let root = format!(
+        "{}{}",
+        sheet(
+            0xa,
+            10,
+            "A",
+            "a.kicad_sch",
+            &[
+                ("x", &foreign, "4"),
+                ("old", &stale, "5"),
+                ("old", &root_path, "2"),
+                ("x", &foreign, "6")
+            ]
+        ),
+        root_pages("1"),
+    );
+
+    let mut files = MemoryFiles::new();
+    files.insert("demo.kicad_pro", "{}");
+    files.insert("demo.kicad_sch", schematic(1, &root));
+    files.insert("a.kicad_sch", schematic(2, ""));
+
+    let mut project = load(&files);
+    project.normalize();
+
+    let sheet = project.schematics["demo.kicad_sch"].sheets().next().unwrap().clone();
+    let grouped: Vec<(&str, Vec<&str>)> = sheet
+        .instances
+        .iter()
+        .map(|p| (p.name.as_str(), p.paths.iter().map(|i| i.page.as_str()).collect()))
+        .collect();
+
+    // Order is kept, the stale path is dropped, and runs are grouped by their first step.
+    assert_eq!(grouped, [("x", vec!["4"]), ("demo", vec!["2"]), ("x", vec!["6"])]);
+}
+
+#[test]
+fn normalize_project_file() {
+    let aliases = "(bus_alias \"DATA\" (members \"D0\" \"D1\"))";
+    let child = "(bus_alias \"DATA\" (members \"X\")) (bus_alias \"ADDR\" (members \"A0\"))";
+    let mut files = two_uses(child);
+    files.insert(
+        "demo.kicad_sch",
+        files.0["demo.kicad_sch"].replace("(lib_symbols)", &format!("(lib_symbols) {aliases}")),
+    );
+
+    let mut project = load(&files);
+    project.file.json.remove(&["meta", "filename"]);
+    project.normalize();
+
+    assert!(project.schematics.values().all(|s| s.bus_aliases.is_empty()));
+    let moved = project.file.bus_aliases().unwrap();
+    assert_eq!(moved["DATA"], ["D0", "D1"]);
+    assert_eq!(moved["ADDR"], ["A0"]);
+
+    assert_eq!(project.file.filename(), Some("demo.kicad_pro"));
+    assert_eq!(
+        project.file.top_level_sheets(),
+        [TopLevelSheet { uuid: uuid(1), name: "demo".into(), filename: "demo.kicad_sch".into() }]
+    );
+
+    // Aliases already in the project file take precedence; the schematics' are dropped.
+    let mut project = load(&files);
+    project.file.set_bus_aliases(&BTreeMap::new());
+    project.normalize();
+    assert_eq!(project.file.bus_aliases(), Some(BTreeMap::new()));
+    assert!(project.schematics.values().all(|s| s.bus_aliases.is_empty()));
+}
+
+#[test]
+fn reference_prefixes() {
+    use crate::normalize::reference_prefix;
+
+    assert_eq!(reference_prefix("R12"), "R");
+    assert_eq!(reference_prefix("U?"), "U");
+    assert_eq!(reference_prefix("#PWR*"), "#PWR");
+    assert_eq!(reference_prefix("~TP 3"), "TP");
+    assert_eq!(reference_prefix("42"), "U");
+}
