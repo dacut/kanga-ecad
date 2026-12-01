@@ -104,8 +104,11 @@ impl EmbeddedFiles {
 
     /// Adds `other`'s files, keeping this collection's file wherever both have a name.
     pub fn merge(&mut self, other: &Self) {
+        // Only files that are added are copied; their data can be large.
         for (name, file) in &other.files {
-            self.add(name.clone(), file.clone());
+            if !self.files.contains_key(name) {
+                self.files.insert(name.clone(), file.clone());
+            }
         }
     }
 }
