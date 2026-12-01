@@ -1,0 +1,18 @@
+[package]
+name = "kanga-kicad-pad"
+description = "KiCad footprint pads: shapes, drills, padstacks, and custom-shape primitives"
+keywords = ["kicad", "eda", "pcb", "footprint", "pad"]
+categories = ["parser-implementations"]
+authors.workspace = true
+edition.workspace = true
+homepage.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[dependencies]
+kanga-kicad-board-item.workspace = true
+kanga-kicad-common.workspace = true
+kanga-kicad-layer.workspace = true
+kanga-kicad-sexpr.workspace = true

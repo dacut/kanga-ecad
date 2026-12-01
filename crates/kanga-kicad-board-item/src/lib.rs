@@ -71,6 +71,7 @@ pub use {
     table::{Table, TableCell},
     text::{FootprintTextKind, RenderCache, Text},
     text_box::{TextBox, TextBoxShape},
+    util::{decode_point, decode_uuid, maybe_absent_bool, point_list, push_flag, push_uuid},
     zone::{
         CornerSmoothing, FilledPolygon, HatchFill, HatchStyle, IslandRemoval, PadConnection,
         PlacementSource, RepeatLayout, RuleArea, TeardropType, Thieving, ThievingPattern, Zone,
