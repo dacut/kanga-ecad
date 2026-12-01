@@ -21,6 +21,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "kanga-kicad-schematic"
+version = "0.1.0"
+dependencies = [
+ "kanga-kicad-common",
+ "kanga-kicad-sexpr",
+ "kanga-kicad-symbol",
+]
+
+[[package]]
 name = "kanga-kicad-sexpr"
 version = "0.1.0"
 

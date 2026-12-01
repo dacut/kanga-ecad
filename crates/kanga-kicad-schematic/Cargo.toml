@@ -1,0 +1,17 @@
+[package]
+name = "kanga-kicad-schematic"
+description = "Reading and writing KiCad schematics (.kicad_sch)"
+keywords = ["kicad", "eda", "schematic"]
+categories = ["parser-implementations"]
+authors.workspace = true
+edition.workspace = true
+homepage.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[dependencies]
+kanga-kicad-common.workspace = true
+kanga-kicad-sexpr.workspace = true
+kanga-kicad-symbol.workspace = true
