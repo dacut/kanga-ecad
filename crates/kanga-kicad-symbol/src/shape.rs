@@ -4,7 +4,7 @@
 
 use {
     kanga_kicad_common::{
-        Angle, CustomProperties, Fill, FillType, LineStyle, Point, SchCoord, Stroke,
+        Angle, CustomProperties, Fill, FillType, LineEnding, LineStyle, Point, SchCoord, Stroke,
     },
     kanga_kicad_sexpr::{
         Atom, Context, DecodeError, EncodeError, FileFormat, FromSexpr, List, ListDecoder, ToSexpr,
@@ -71,125 +71,6 @@ fn points_list(points: &[Point], ctx: &Context) -> Result<List, EncodeError> {
     }
 
     Ok(list)
-}
-
-/// The decorations a line can end with.
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
-pub enum LineEndingStyle {
-    /// A plain end (not written).
-    #[default]
-    None,
-
-    /// A filled arrowhead. `arrow`.
-    Arrow,
-
-    /// A circle. `circle`.
-    Circle,
-
-    /// A square. `square`.
-    Square,
-
-    /// An open arrowhead. `arrow_open`.
-    ArrowOpen,
-}
-
-impl LineEndingStyle {
-    /// All styles.
-    pub const ALL: [Self; 5] =
-        [Self::None, Self::Arrow, Self::Circle, Self::Square, Self::ArrowOpen];
-
-    /// The style's keyword.
-    pub const fn keyword(self) -> &'static str {
-        match self {
-            Self::None => "none",
-            Self::Arrow => "arrow",
-            Self::Circle => "circle",
-            Self::Square => "square",
-            Self::ArrowOpen => "arrow_open",
-        }
-    }
-}
-
-/// A decoration at one end of an arc, bezier, or polyline:
-/// `(start_shape arrow (length 1.27) (width 0.635))`.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct LineEnding {
-    /// The decoration.
-    pub style: LineEndingStyle,
-
-    /// Its length; zero for the default.
-    pub length: SchCoord,
-
-    /// Its width; zero for the default.
-    pub width: SchCoord,
-
-    /// Its outline. Only the width and style are written, and only when the width is set.
-    pub stroke: Stroke,
-}
-
-impl LineEnding {
-    /// Reads `(start_shape ...)` or `(end_shape ...)`.
-    pub fn decode(mut d: ListDecoder<'_>, ctx: &Context) -> Result<Self, DecodeError> {
-        let style_value = d.peek().unwrap_or(d.value());
-        let style = style_value
-            .as_symbol()
-            .and_then(|s| LineEndingStyle::ALL.into_iter().find(|style| style.keyword() == s))
-            .ok_or_else(|| {
-                DecodeError::expected("arrow, circle, square, arrow_open, or none", style_value)
-            })?;
-        d.next_value();
-
-        let mut ending = Self { style, ..Self::default() };
-
-        for child in d.children() {
-            let child = child?;
-
-            match child.head() {
-                "length" => ending.length = child.single(ctx)?,
-                "width" => ending.width = child.single(ctx)?,
-                "stroke" => ending.stroke = child.decode(ctx)?,
-                _ => return Err(child.unexpected()),
-            }
-        }
-
-        Ok(ending)
-    }
-
-    /// Appends `(name ...)` (`start_shape` or `end_shape`) to `list` unless the style is
-    /// [`LineEndingStyle::None`].
-    pub fn encode_into(
-        &self,
-        name: &str,
-        list: &mut List,
-        ctx: &Context,
-    ) -> Result<(), EncodeError> {
-        if self.style == LineEndingStyle::None {
-            return Ok(());
-        }
-
-        let mut ending = List::named(name)?.with(Atom::symbol(self.style.keyword())?);
-
-        if self.length > SchCoord::ZERO {
-            ending.push(pair("length", &self.length, ctx)?);
-        }
-
-        if self.width > SchCoord::ZERO {
-            ending.push(pair("width", &self.width, ctx)?);
-        }
-
-        if self.stroke.width > SchCoord::ZERO {
-            ending.push(
-                List::named("stroke")?.with(pair("width", &self.stroke.width, ctx)?).with(pair(
-                    "type",
-                    &self.stroke.style,
-                    ctx,
-                )?),
-            );
-        }
-
-        list.push(ending);
-        Ok(())
-    }
 }
 
 /// Properties every shape has.

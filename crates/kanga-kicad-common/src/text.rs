@@ -2,7 +2,7 @@
 
 use {
     crate::{
-        Color, SchCoord,
+        Color, Coord, SchCoord,
         util::{bool_pair, is_before, maybe_absent_bool, pair, symbol},
     },
     kanga_kicad_sexpr::{
@@ -18,8 +18,8 @@ const BOLD_BASE_WIDTH_VERSION: u32 = 20260826;
 const BOLD_STROKE_MULTIPLIER: f64 = 1.6;
 
 /// Text sizes are clamped to 1 µm–250 mm when read (`TEXT_MIN_SIZE_MM`, `TEXT_MAX_SIZE_MM`).
-const MIN_TEXT_SIZE: SchCoord = SchCoord(10);
-const MAX_TEXT_SIZE: SchCoord = SchCoord(2_500_000);
+const MIN_TEXT_SIZE_MM: f64 = 0.001;
+const MAX_TEXT_SIZE_MM: f64 = 250.0;
 
 /// Font names KiCad treats as its built-in stroke font.
 const STROKE_FONT_NAMES: [&str; 2] = ["KiCad Font", "Default Font"];
@@ -73,41 +73,91 @@ impl Justify {
 }
 
 /// A text size. Files write the height first: `(size 1.27 1.27)` is height, then width.
+///
+/// Sizes are in schematic units ([`SchCoord`]) unless another length type is given.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub struct TextSize {
+pub struct TextSize<C = SchCoord> {
     /// Character width.
-    pub width: SchCoord,
+    pub width: C,
 
     /// Character height.
-    pub height: SchCoord,
+    pub height: C,
 }
 
-impl TextSize {
-    /// KiCad's default text size, 50 mils (1.27 mm) square.
-    pub const DEFAULT: Self =
-        Self { width: SchCoord::from_mils(50), height: SchCoord::from_mils(50) };
+impl<C: Coord> TextSize<C> {
+    /// The size KiCad assumes when a file leaves it out: 50 mils (1.27 mm) square in schematics,
+    /// 60 mils (1.524 mm) on boards ([`Coord::DEFAULT_TEXT_SIZE`]).
+    pub const DEFAULT: Self = Self { width: C::DEFAULT_TEXT_SIZE, height: C::DEFAULT_TEXT_SIZE };
 }
 
-impl Default for TextSize {
+impl<C: Coord> Default for TextSize<C> {
     fn default() -> Self {
         Self::DEFAULT
     }
 }
 
+/// The space between a text box's border and its text: `(margins left top right bottom)`.
+///
+/// Lengths are in schematic units ([`SchCoord`]) unless another length type is given.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub struct Margins<C = SchCoord> {
+    /// Left margin.
+    pub left: C,
+
+    /// Top margin.
+    pub top: C,
+
+    /// Right margin.
+    pub right: C,
+
+    /// Bottom margin.
+    pub bottom: C,
+}
+
+impl<C: Coord> Margins<C> {
+    /// The same margin on every side.
+    pub const fn uniform(margin: C) -> Self {
+        Self { left: margin, top: margin, right: margin, bottom: margin }
+    }
+
+    /// Reads the four positional values of `(margins ...)`.
+    pub fn decode(mut d: ListDecoder<'_>, ctx: &Context) -> Result<Self, DecodeError> {
+        let margins = Self {
+            left: d.next(ctx)?,
+            top: d.next(ctx)?,
+            right: d.next(ctx)?,
+            bottom: d.next(ctx)?,
+        };
+        d.finish()?;
+        Ok(margins)
+    }
+
+    /// Builds `(margins left top right bottom)`.
+    pub fn encode(&self, ctx: &Context) -> Result<List, EncodeError> {
+        Ok(List::named("margins")?
+            .with(self.left.to_sexpr(ctx)?)
+            .with(self.top.to_sexpr(ctx)?)
+            .with(self.right.to_sexpr(ctx)?)
+            .with(self.bottom.to_sexpr(ctx)?))
+    }
+}
+
 /// Font settings: `(font (face "Arial") (size 1.27 1.27) (thickness 0.254) (bold yes))`.
+///
+/// Lengths are in schematic units ([`SchCoord`]) unless another length type is given.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Font {
+pub struct Font<C = SchCoord> {
     /// The font name; `None` (or empty) for KiCad's built-in stroke font.
     pub face: Option<String>,
 
     /// The character size.
-    pub size: TextSize,
+    pub size: TextSize<C>,
 
     /// The stroke width; zero means automatic.
     ///
     /// For bold text this is the base width, which KiCad multiplies when drawing. (Files before
     /// version `20260826` stored the multiplied width; it is converted when read.)
-    pub thickness: SchCoord,
+    pub thickness: C,
 
     /// Bold.
     pub bold: bool,
@@ -115,19 +165,19 @@ pub struct Font {
     /// Italic.
     pub italic: bool,
 
-    /// The text color, or `None` for the default.
+    /// The text color, or `None` for the default. Board text has no color of its own.
     pub color: Option<Color>,
 
     /// Line spacing, as a multiple of the normal spacing.
     pub line_spacing: f64,
 }
 
-impl Default for Font {
+impl<C: Coord> Default for Font<C> {
     fn default() -> Self {
         Self {
             face: None,
             size: TextSize::DEFAULT,
-            thickness: SchCoord::ZERO,
+            thickness: C::ZERO,
             bold: false,
             italic: false,
             color: None,
@@ -136,7 +186,7 @@ impl Default for Font {
     }
 }
 
-impl Font {
+impl<C: Coord> Font<C> {
     /// Whether the font is KiCad's built-in stroke font (as opposed to an outline font such as a
     /// TrueType font).
     pub fn is_stroke_font(&self) -> bool {
@@ -161,12 +211,13 @@ impl Font {
                 ("face", Entry::List(child)) => self.face = Some(child.single(ctx)?),
                 ("thickness", Entry::List(child)) => self.thickness = child.single(ctx)?,
                 ("line_spacing", Entry::List(child)) => self.line_spacing = child.single(ctx)?,
-                ("color", Entry::List(child)) => self.color = Color::decode_optional(&child, ctx)?,
+                ("color", Entry::List(child)) if !is_board(ctx) => {
+                    self.color = Color::decode_optional(&child, ctx)?
+                }
 
                 ("size", Entry::List(mut child)) => {
-                    let clamp = |size: SchCoord| {
-                        if clamp_size { size.clamp(MIN_TEXT_SIZE, MAX_TEXT_SIZE) } else { size }
-                    };
+                    let (min, max) = (C::from_mm(MIN_TEXT_SIZE_MM), C::from_mm(MAX_TEXT_SIZE_MM));
+                    let clamp = |size: C| if clamp_size { size.clamp(min, max) } else { size };
                     let height = clamp(child.next(ctx)?);
                     let width = clamp(child.next(ctx)?);
                     child.finish()?;
@@ -185,7 +236,7 @@ impl Font {
     fn migrate_legacy_bold_width(&mut self) {
         if self.bold && self.thickness.iu() > 1 && self.is_stroke_font() {
             let base = (f64::from(self.thickness.iu()) / BOLD_STROKE_MULTIPLIER).round();
-            self.thickness = SchCoord((base as i32).max(2));
+            self.thickness = C::from_iu((base as i32).max(2));
         }
     }
 
@@ -206,7 +257,7 @@ impl Font {
             list.push(pair("line_spacing", &self.line_spacing, ctx)?);
         }
 
-        if self.thickness != SchCoord::ZERO {
+        if self.thickness != C::ZERO {
             list.push(pair("thickness", &self.thickness, ctx)?);
         }
 
@@ -227,26 +278,36 @@ impl Font {
 }
 
 /// How text is drawn: `(effects (font (size 1.27 1.27)) (justify left))`.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct TextEffects {
+///
+/// Lengths are in schematic units ([`SchCoord`]) unless another length type is given. The
+/// format being read ([`Context::format`]) decides the syntax: board and footprint text has no
+/// color or hyperlink, and reads `mirror`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextEffects<C = SchCoord> {
     /// Font settings.
-    pub font: Font,
+    pub font: Font<C>,
 
     /// Justification.
     pub justify: Justify,
 
-    /// A hyperlink the text opens, if any. `(href "...")`.
+    /// A hyperlink the text opens, if any. `(href "...")`. Board text has no hyperlinks.
     pub hyperlink: Option<String>,
 }
 
-impl TextEffects {
+impl<C: Coord> Default for TextEffects<C> {
+    fn default() -> Self {
+        Self { font: Font::default(), justify: Justify::default(), hyperlink: None }
+    }
+}
+
+impl<C: Coord> TextEffects<C> {
     /// Reads `(effects ...)`, also returning the visibility flag that older files put inside it
     /// (`hide`, `(hide)`, or `(hide yes)`) if present: `Some(true)` means hidden.
     ///
     /// KiCad moves that flag to the text's owner, which writes it outside `effects`; owners
     /// should do the same. Reading with [`FromSexpr`] discards it.
     ///
-    /// Text sizes are clamped to 1 µm–250 mm.
+    /// Text sizes are clamped to 1 µm–250 mm. A missing size is [`TextSize::DEFAULT`].
     pub fn decode_with_visibility(
         value: &Value,
         ctx: &Context,
@@ -281,7 +342,9 @@ impl TextEffects {
                 ("justify", Entry::List(child)) => {
                     decode_justify(&mut effects.justify, child, ctx)?
                 }
-                ("href", Entry::List(child)) => effects.hyperlink = Some(child.single(ctx)?),
+                ("href", Entry::List(child)) if !is_board(ctx) => {
+                    effects.hyperlink = Some(child.single(ctx)?)
+                }
                 (_, entry) => return Err(entry.unexpected()),
             }
         }
@@ -292,6 +355,11 @@ impl TextEffects {
 
         Ok((effects, hidden))
     }
+}
+
+/// Whether `ctx` is for board or footprint content, whose text KiCad reads with its board parser.
+fn is_board(ctx: &Context) -> bool {
+    matches!(ctx.format, FileFormat::Board | FileFormat::Footprint)
 }
 
 fn decode_justify(
@@ -320,16 +388,16 @@ fn decode_justify(
     Ok(())
 }
 
-/// Reads `(effects ...)` as KiCad's schematic `parseEDA_TEXT` does, discarding any legacy
-/// visibility flag (see [`TextEffects::decode_with_visibility`]).
-impl FromSexpr for TextEffects {
+/// Reads `(effects ...)` as KiCad's schematic or board `parseEDA_TEXT` does, discarding any
+/// legacy visibility flag (see [`TextEffects::decode_with_visibility`]).
+impl<C: Coord> FromSexpr for TextEffects<C> {
     fn from_sexpr(value: &Value, ctx: &Context) -> Result<Self, DecodeError> {
         Self::decode_with_visibility(value, ctx).map(|(effects, _)| effects)
     }
 }
 
 /// Writes `(effects ...)` as KiCad's `EDA_TEXT::Format` does, omitting default values.
-impl ToSexpr for TextEffects {
+impl<C: Coord> ToSexpr for TextEffects<C> {
     fn to_sexpr(&self, ctx: &Context) -> Result<Value, EncodeError> {
         let mut list = List::named("effects")?.with(self.font.encode(ctx)?);
 
@@ -365,7 +433,7 @@ impl ToSexpr for TextEffects {
 
 #[cfg(test)]
 mod tests {
-    use {super::*, kanga_kicad_sexpr::parse};
+    use {super::*, crate::PcbCoord, kanga_kicad_sexpr::parse};
 
     const SCH: Context = Context::for_format(FileFormat::Schematic, crate::SCHEMATIC_VERSION);
 
@@ -433,7 +501,10 @@ mod tests {
     fn sizes_are_clamped() {
         let src = "(effects (font (size 0 1000)))";
         let (effects, _) = decode(src, &SCH);
-        assert_eq!(effects.font.size, TextSize { width: MAX_TEXT_SIZE, height: MIN_TEXT_SIZE });
+        assert_eq!(
+            effects.font.size,
+            TextSize { width: SchCoord(2_500_000), height: SchCoord(10) }
+        );
 
         let (unclamped, _) = TextEffects::decode_unclamped(&parse(src).unwrap(), &SCH).unwrap();
         assert_eq!(
@@ -456,9 +527,53 @@ mod tests {
         assert_eq!(decode(plain, &old).0.font.thickness, SchCoord(2540));
     }
 
+    const PCB: Context = Context::for_format(FileFormat::Board, 20261031);
+
+    fn decode_board(src: &str) -> Result<(TextEffects<PcbCoord>, Option<bool>), DecodeError> {
+        TextEffects::decode_with_visibility(&parse(src).unwrap(), &PCB)
+    }
+
+    #[test]
+    fn board_text() {
+        let src = "(effects (font (size 1 1.5) (thickness 0.15)) (justify left bottom mirror))";
+        let (effects, hidden) = decode_board(src).unwrap();
+        assert_eq!(hidden, None);
+        assert_eq!(
+            effects.font.size,
+            TextSize { width: PcbCoord(1_500_000), height: PcbCoord(1_000_000) }
+        );
+        assert_eq!(effects.font.thickness, PcbCoord(150_000));
+        assert!(effects.justify.mirror);
+        assert_eq!(effects.to_sexpr(&PCB).unwrap().to_string(), src);
+
+        // A missing size is KiCad's legacy board default of 60 mils.
+        let (effects, hidden) = decode_board("(effects (font bold) hide)").unwrap();
+        assert_eq!(hidden, Some(true));
+        assert_eq!(effects.font.size, TextSize::DEFAULT);
+        assert_eq!(effects.font.size.height, PcbCoord(1_524_000));
+
+        // Sizes are clamped to 1 µm–250 mm in board units.
+        let (effects, _) = decode_board("(effects (font (size 0 1000)))").unwrap();
+        assert_eq!(
+            effects.font.size,
+            TextSize { width: PcbCoord(250_000_000), height: PcbCoord(1000) }
+        );
+
+        // Legacy bold widths migrate in board units too.
+        let old = Context::for_format(FileFormat::Footprint, 20241229);
+        let src = parse("(effects (font (size 1 1) (thickness 0.24) bold))").unwrap();
+        let (effects, _) = TextEffects::<PcbCoord>::decode_with_visibility(&src, &old).unwrap();
+        assert_eq!(effects.font.thickness, PcbCoord(150_000));
+
+        // Board text has no color or hyperlink.
+        assert!(decode_board("(effects (font (size 1 1) (color 1 2 3 1)))").is_err());
+        assert!(decode_board("(effects (font (size 1 1)) (href \"x\"))").is_err());
+    }
+
     #[test]
     fn errors() {
-        let bad = |src: &str| TextEffects::from_sexpr(&parse(src).unwrap(), &SCH).is_err();
+        let bad =
+            |src: &str| TextEffects::<SchCoord>::from_sexpr(&parse(src).unwrap(), &SCH).is_err();
         assert!(bad("(effects (font (size 1)))"));
         assert!(bad("(effects (font (size 1 1 1)))"));
         assert!(bad("(effects (font (weight 1)))"));

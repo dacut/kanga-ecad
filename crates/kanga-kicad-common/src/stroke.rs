@@ -2,7 +2,7 @@
 
 use {
     crate::{
-        Color, SchCoord,
+        Color, Coord, SchCoord,
         util::{pair, symbol},
     },
     kanga_kicad_sexpr::{
@@ -72,10 +72,12 @@ impl ToSexpr for LineStyle {
 }
 
 /// How a line is drawn: `(stroke (width 0.1524) (type dash) (color 255 0 0 1))`.
+///
+/// The width is in schematic units ([`SchCoord`]) unless another length type is given.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Stroke {
+pub struct Stroke<C = SchCoord> {
     /// The line width; zero means the item's default width.
-    pub width: SchCoord,
+    pub width: C,
 
     /// The line style.
     pub style: LineStyle,
@@ -84,7 +86,7 @@ pub struct Stroke {
     pub color: Option<Color>,
 }
 
-impl Stroke {
+impl<C: Coord> Stroke<C> {
     /// Reads `(stroke ...)` onto `self`: properties in the list replace those in `self`, and
     /// missing ones are kept. KiCad starts from different values depending on the owner (for
     /// example, symbol shapes start from a 6 mil width).
@@ -99,8 +101,7 @@ impl Stroke {
                 // Unlike other lengths, stroke widths are rounded but not clamped.
                 "width" => {
                     let mm: f64 = child.single(ctx)?;
-                    stroke.width =
-                        SchCoord(to_internal_units(mm, SchCoord::IU_PER_MM, f64::INFINITY));
+                    stroke.width = C::from_iu(to_internal_units(mm, C::IU_PER_MM, f64::INFINITY));
                 }
                 "type" => stroke.style = child.single(ctx)?,
                 "color" => stroke.color = Color::decode_optional(&child, ctx)?,
@@ -114,7 +115,7 @@ impl Stroke {
 
 /// Reads a stroke as KiCad's `STROKE_PARAMS_PARSER` does. Properties that are missing keep their
 /// [`Default`] values.
-impl FromSexpr for Stroke {
+impl<C: Coord> FromSexpr for Stroke<C> {
     fn from_sexpr(value: &Value, ctx: &Context) -> Result<Self, DecodeError> {
         let mut stroke = Self::default();
         stroke.update_from(value, ctx)?;
@@ -123,7 +124,7 @@ impl FromSexpr for Stroke {
 }
 
 /// Writes a stroke as KiCad's `STROKE_PARAMS::Format` does; the color is omitted when `None`.
-impl ToSexpr for Stroke {
+impl<C: Coord> ToSexpr for Stroke<C> {
     fn to_sexpr(&self, ctx: &Context) -> Result<Value, EncodeError> {
         let mut list = List::named("stroke")?.with(pair("width", &self.width, ctx)?).with(pair(
             "type",
@@ -156,7 +157,7 @@ mod tests {
             "(stroke (width 0.1524) (type dash_dot_dot) (color 255 0 0 1))",
         ] {
             let value = parse(src).unwrap();
-            let stroke = Stroke::from_sexpr(&value, &CTX).unwrap();
+            let stroke: Stroke = Stroke::from_sexpr(&value, &CTX).unwrap();
             assert_eq!(stroke.to_sexpr(&CTX).unwrap(), value, "{src}");
         }
     }
@@ -168,6 +169,19 @@ mod tests {
         assert_eq!(stroke.to_sexpr(&CTX).unwrap().to_string(), "(stroke (width 0) (type solid))");
         assert_eq!(decode("(stroke)").unwrap(), Stroke::default());
         assert_eq!(decode("(stroke (width 1e300))").unwrap().width, SchCoord(i32::MAX));
+    }
+
+    #[test]
+    fn board_units() {
+        let value = parse("(stroke (width 0.000001) (type solid))").unwrap();
+        let stroke = Stroke::<crate::PcbCoord>::from_sexpr(&value, &CTX).unwrap();
+        assert_eq!(stroke.width, crate::PcbCoord(1));
+        assert_eq!(stroke.to_sexpr(&CTX).unwrap(), value);
+
+        // Widths are not clamped to the board limit, only to `i32`.
+        let wide =
+            Stroke::<crate::PcbCoord>::from_sexpr(&parse("(stroke (width 1e300))").unwrap(), &CTX);
+        assert_eq!(wide.unwrap().width, crate::PcbCoord(i32::MAX));
     }
 
     #[test]

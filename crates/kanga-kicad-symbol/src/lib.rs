@@ -51,12 +51,11 @@ use {
 
 pub use {
     item::DrawItem,
+    kanga_kicad_common::{LineEnding, LineEndingStyle, Margins},
     pin::{Pin, PinAlternate, PinNumberDisplay, PinOrientation, PinShape, PinType},
-    shape::{
-        Arc, Bezier, Circle, Ellipse, LineEnding, LineEndingStyle, Polyline, Rectangle, ShapeStyle,
-    },
+    shape::{Arc, Bezier, Circle, Ellipse, Polyline, Rectangle, ShapeStyle},
     symbol::{AssociatedFootprint, BodyStyles, MANDATORY_FIELDS, PinMap, Power, Symbol, Unit},
-    text::{Margins, Text, TextBox},
+    text::{Text, TextBox},
 };
 
 /// The generator name written for libraries created with [`SymbolLib::new`].

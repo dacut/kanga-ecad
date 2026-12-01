@@ -5,21 +5,26 @@
 //! KiCad's schematic and symbol-library code does, including KiCad's defaults and its handling of
 //! older format versions back to [`MIN_SCHEMATIC_VERSION`].
 //!
-//! Lengths are integers in KiCad's internal units ([`SchCoord`]), so values read from a file are
-//! written back with exactly the text KiCad would write.
+//! Lengths are integers in KiCad's internal units, so values read from a file are written back
+//! with exactly the text KiCad would write. Schematics and symbol libraries use units of 100 nm
+//! ([`SchCoord`]); boards and footprints use 1 nm ([`PcbCoord`]). Types that hold lengths are
+//! generic over the [`Coord`] type and default to [`SchCoord`]; the format being read
+//! ([`Context::format`]) selects the format's syntax where it differs.
 //!
 //! # Scope
 //!
-//! These types currently implement the schematic and symbol-library forms. Board files share most
-//! of this syntax but use 1 nm units and their own version history; supporting them will
-//! generalize the length type.
+//! [`Stroke`], [`LineEnding`], [`TextEffects`], [`Uuid`], [`Color`], [`Paper`], and [`TitleBlock`] are shared by
+//! all of these formats. [`Fill`] and [`Property`] are the schematic forms; boards write fills and
+//! properties differently.
 //!
+//! [`Context::format`]: kanga_kicad_sexpr::Context::format
 //! [`FromSexpr`]: kanga_kicad_sexpr::FromSexpr
 //! [`ToSexpr`]: kanga_kicad_sexpr::ToSexpr
 
 mod angle;
 mod color;
 mod fill;
+mod line_ending;
 mod paper;
 mod property;
 mod stroke;
@@ -33,12 +38,13 @@ pub use {
     angle::Angle,
     color::Color,
     fill::{Fill, FillType},
+    line_ending::{LineEnding, LineEndingStyle},
     paper::{Paper, PaperSize},
     property::{CustomProperties, Property},
     stroke::{LineStyle, Stroke},
-    text::{Font, HorizontalAlign, Justify, TextEffects, TextSize, VerticalAlign},
+    text::{Font, HorizontalAlign, Justify, Margins, TextEffects, TextSize, VerticalAlign},
     title_block::{COMMENT_COUNT, TitleBlock},
-    units::{Point, SchCoord},
+    units::{Coord, PcbCoord, Point, SchCoord},
     uuid::{ParseUuidError, Uuid},
 };
 
@@ -51,3 +57,14 @@ pub const MIN_SCHEMATIC_VERSION: u32 = 20220914;
 
 /// The schematic and symbol-library format version these types write.
 pub const SCHEMATIC_VERSION: u32 = 20261123;
+
+/// The oldest board and footprint format version these types read: the version written by
+/// KiCad 7.0.
+///
+/// Readers of whole files should reject older versions; these types do not handle the syntax
+/// that preceded it.
+pub const MIN_BOARD_VERSION: u32 = 20221018;
+
+/// The board format version these types write (KiCad's `SEXPR_BOARD_FILE_VERSION`). Footprint
+/// libraries have their own version, which is never older.
+pub const BOARD_VERSION: u32 = 20261031;
