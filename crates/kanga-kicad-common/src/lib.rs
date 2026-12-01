@@ -1,5 +1,5 @@
 //! Building blocks shared by KiCad's file formats: coordinates, angles, UUIDs, colors, strokes,
-//! fills, text effects, properties, paper sizes, and title blocks.
+//! fills, text effects, properties, paper sizes, title blocks, and embedded files.
 //!
 //! Each type reads and writes its S-expression form (via [`FromSexpr`] and [`ToSexpr`]) the way
 //! KiCad's schematic and symbol-library code does, including KiCad's defaults and its handling of
@@ -28,8 +28,8 @@
 //!
 //! # Scope
 //!
-//! [`Stroke`], [`LineEnding`], [`TextEffects`], [`Uuid`], [`Color`], [`Paper`], and
-//! [`TitleBlock`] are shared by all of these formats. [`Fill`] and [`Property`] are the schematic forms; boards write fills and
+//! [`Stroke`], [`LineEnding`], [`TextEffects`], [`Uuid`], [`Color`], [`Paper`], [`TitleBlock`],
+//! and [`EmbeddedFiles`] are shared by all of these formats. [`Fill`] and [`Property`] are the schematic forms; boards write fills and
 //! properties differently.
 //!
 //! [`Context::format`]: kanga_kicad_sexpr::Context::format
@@ -38,6 +38,7 @@
 
 mod angle;
 mod color;
+mod embedded_files;
 mod fill;
 mod line_ending;
 mod paper;
@@ -52,6 +53,7 @@ mod uuid;
 pub use {
     angle::Angle,
     color::Color,
+    embedded_files::{EmbeddedFile, EmbeddedFileType, EmbeddedFiles},
     fill::{Fill, FillType},
     line_ending::{LineEnding, LineEndingStyle},
     paper::{Paper, PaperSize},

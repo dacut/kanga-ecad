@@ -45,7 +45,9 @@ mod text;
 mod util;
 
 use {
-    kanga_kicad_common::{MIN_SCHEMATIC_VERSION, Paper, SCHEMATIC_VERSION, TitleBlock, Uuid},
+    kanga_kicad_common::{
+        EmbeddedFiles, MIN_SCHEMATIC_VERSION, Paper, SCHEMATIC_VERSION, TitleBlock, Uuid,
+    },
     kanga_kicad_sexpr::{
         Context, DecodeError, EncodeError, FileFormat, FormatMode, FromSexpr, List, ListDecoder,
         ParseOptions, ReadError, ToSexpr, Value, from_str, pair, parse_with,
@@ -118,8 +120,8 @@ pub struct Schematic {
     /// Whether fonts are embedded (root sheet only); `None` if not recorded.
     pub embedded_fonts: Option<bool>,
 
-    /// Embedded files, kept as written: `(embedded_files ...)`.
-    pub embedded_files: Option<Value>,
+    /// Embedded files (root sheet only): `(embedded_files ...)`, written when there are any.
+    pub embedded_files: EmbeddedFiles,
 }
 
 impl Default for Schematic {
@@ -146,7 +148,7 @@ impl Schematic {
             sheet_instances: None,
             symbol_instances: None,
             embedded_fonts: None,
-            embedded_files: None,
+            embedded_files: EmbeddedFiles::default(),
         }
     }
 
@@ -350,7 +352,9 @@ impl Schematic {
                 }
 
                 "embedded_fonts" => schematic.embedded_fonts = Some(child.single(&ctx)?),
-                "embedded_files" => schematic.embedded_files = Some(child.value().clone()),
+                "embedded_files" => {
+                    schematic.embedded_files = EmbeddedFiles::from_sexpr(child.value(), &ctx)?
+                }
 
                 // Legacy generator token.
                 "host" => {}
@@ -453,8 +457,8 @@ impl ToSexpr for Schematic {
             list.push(pair("embedded_fonts", &embedded, ctx)?);
         }
 
-        if let Some(files) = &self.embedded_files {
-            list.push(files.clone());
+        if !self.embedded_files.is_empty() {
+            list.push(self.embedded_files.to_sexpr(ctx)?);
         }
 
         Ok(list.into())

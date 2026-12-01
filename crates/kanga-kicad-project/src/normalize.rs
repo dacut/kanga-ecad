@@ -2,12 +2,11 @@
 
 use {
     crate::{Project, TopLevelSheet, files, hierarchy::strip_virtual_root},
-    kanga_kicad_common::Uuid,
+    kanga_kicad_common::{EmbeddedFiles, Uuid},
     kanga_kicad_schematic::{
         InstancePath, Item, PlacedSymbol, ProjectInstances, RuleArea, Schematic, Sheet,
         SymbolInstance,
     },
-    kanga_kicad_sexpr::{List, Value},
     std::collections::{BTreeMap, BTreeSet},
 };
 
@@ -122,7 +121,7 @@ impl Project {
 
         // KiCad merges every file's embedded files, the first of a name winning, and writes
         // them sorted by name.
-        let mut embedded: BTreeMap<String, Value> = BTreeMap::new();
+        let mut embedded = EmbeddedFiles::default();
         let mut seen = BTreeSet::new();
         let order = first
             .iter()
@@ -130,30 +129,10 @@ impl Project {
             .chain(self.schematics.keys());
 
         for file in order.filter(|file| seen.insert(file.as_str())) {
-            let Some(Value::List(list)) =
-                self.schematics.get(file).and_then(|s| s.embedded_files.as_ref())
-            else {
-                continue;
-            };
-
-            for entry in list.children("file") {
-                let name = entry
-                    .child("name")
-                    .and_then(|n| n.args().first()?.as_atom())
-                    .map(|a| a.text().to_owned());
-                embedded
-                    .entry(name.unwrap_or_default())
-                    .or_insert_with(|| Value::List(entry.clone()));
+            if let Some(schematic) = self.schematics.get(file) {
+                embedded.merge(&schematic.embedded_files);
             }
         }
-
-        let embedded = match List::named("embedded_files") {
-            Ok(mut list) if !embedded.is_empty() => {
-                embedded.into_values().for_each(|entry| list.push(entry));
-                Some(Value::List(list))
-            }
-            _ => None,
-        };
 
         for (file, schematic) in &mut self.schematics {
             schematic.symbol_instances = None;
@@ -177,7 +156,7 @@ impl Project {
                 }
                 Some(_) => {
                     schematic.embedded_fonts = None;
-                    schematic.embedded_files = None;
+                    schematic.embedded_files = EmbeddedFiles::default();
                 }
                 None => {}
             }
