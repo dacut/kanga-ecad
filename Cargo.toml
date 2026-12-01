@@ -17,3 +17,15 @@ kanga-kicad-common = { path = "crates/kanga-kicad-common", version = "0.1.0" }
 kanga-kicad-symbol = { path = "crates/kanga-kicad-symbol", version = "0.1.0" }
 kanga-kicad-json = { path = "crates/kanga-kicad-json", version = "0.1.0" }
 kanga-kicad-schematic = { path = "crates/kanga-kicad-schematic", version = "0.1.0" }
+kanga-kicad-project = { path = "crates/kanga-kicad-project", version = "0.1.0" }
+
+# Third-party crates.
+time = { version = "0.3.47", default-features = false, features = ["std"] }
+zip = { version = "9.9.0", default-features = false, features = [
+    "bzip2",
+    "deflate",
+    "deflate64",
+    "lzma",
+    "time",
+    "zstd",
+] }
