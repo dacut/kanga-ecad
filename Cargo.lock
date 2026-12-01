@@ -23,3 +23,11 @@ dependencies = [
 [[package]]
 name = "kanga-kicad-sexpr"
 version = "0.1.0"
+
+[[package]]
+name = "kanga-kicad-symbol"
+version = "0.1.0"
+dependencies = [
+ "kanga-kicad-common",
+ "kanga-kicad-sexpr",
+]
