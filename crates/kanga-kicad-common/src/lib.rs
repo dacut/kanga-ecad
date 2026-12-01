@@ -12,16 +12,18 @@
 //! ([`Context::format`]) selects the format's syntax where it differs.
 //!
 //! A default type parameter does not guide type inference, so a standalone
-//! `Point::default()` needs its length type spelled out. The aliases [`SchPoint`], [`SchStroke`],
-//! [`SchLineEnding`], [`SchTextSize`], [`SchFont`], [`SchTextEffects`], and [`SchMargins`] name the
-//! schematic forms:
+//! `Point::default()` needs its length type spelled out. Aliases name each form: [`SchPoint`],
+//! [`SchStroke`], [`SchLineEnding`], [`SchTextSize`], [`SchFont`], [`SchTextEffects`], and
+//! [`SchMargins`] in schematic units, and [`PcbPoint`], [`PcbStroke`], [`PcbLineEnding`],
+//! [`PcbTextSize`], [`PcbFont`], [`PcbTextEffects`], and [`PcbMargins`] in board units:
 //!
 //! ```
-//! use kanga_kicad_common::{SchCoord, SchPoint, SchTextEffects};
+//! use kanga_kicad_common::{PcbCoord, PcbTextSize, SchCoord, SchPoint, SchTextEffects};
 //!
 //! let origin = SchPoint::default();
 //! assert_eq!(origin.x, SchCoord::ZERO);
 //! assert!(SchTextEffects::default().hyperlink.is_none());
+//! assert_eq!(PcbTextSize::default().height, PcbCoord::from_mils(60));
 //! ```
 //!
 //! # Scope
@@ -81,6 +83,27 @@ pub type SchTextEffects = TextEffects<SchCoord>;
 
 /// [`Margins`] in schematic units.
 pub type SchMargins = Margins<SchCoord>;
+
+/// A [`Point`] in board units.
+pub type PcbPoint = Point<PcbCoord>;
+
+/// A [`Stroke`] in board units.
+pub type PcbStroke = Stroke<PcbCoord>;
+
+/// A [`LineEnding`] in board units.
+pub type PcbLineEnding = LineEnding<PcbCoord>;
+
+/// A [`TextSize`] in board units.
+pub type PcbTextSize = TextSize<PcbCoord>;
+
+/// A [`Font`] in board units.
+pub type PcbFont = Font<PcbCoord>;
+
+/// [`TextEffects`] in board units.
+pub type PcbTextEffects = TextEffects<PcbCoord>;
+
+/// [`Margins`] in board units.
+pub type PcbMargins = Margins<PcbCoord>;
 
 /// The oldest schematic and symbol-library format version these types read: the symbol-library
 /// version written by KiCad 7.0 (KiCad 7 schematics are `20230121`).

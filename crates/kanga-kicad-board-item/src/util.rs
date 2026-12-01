@@ -1,14 +1,14 @@
 //! Helpers shared by the encoders and decoders.
 
 use {
-    kanga_kicad_common::{PcbCoord, Point, Uuid},
+    kanga_kicad_common::{PcbPoint, Uuid},
     kanga_kicad_sexpr::{
         Context, DecodeError, EncodeError, Entry, FileFormat, List, ListDecoder, Value, pair,
     },
 };
 
 /// A point in board units.
-pub(crate) type Pt = Point<PcbCoord>;
+pub(crate) type Pt = PcbPoint;
 
 /// Reads `(name x y)`.
 pub(crate) fn decode_point(mut d: ListDecoder<'_>, ctx: &Context) -> Result<Pt, DecodeError> {
