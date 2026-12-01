@@ -149,6 +149,13 @@ impl Package {
         // Through `write_file`, so paths are checked as for any other file; the package's own
         // (as left by extracting a package with another tool) are skipped.
         for (path, data, modified, unix_mode) in found {
+            // Names that differ on disk can be the same in a package (`a/b` and, on Unix, a file
+            // named `a\\b`); the first is kept.
+            if paths::normalize(&path).is_some_and(|normal| package.files.contains_key(&normal)) {
+                package.problems.push(PackageProblem::DuplicateFile(path));
+                continue;
+            }
+
             match package.write_file(&path, &data, modified, unix_mode) {
                 Ok(()) => {}
                 Err(PackageError::Reserved(_)) => {
@@ -198,10 +205,12 @@ impl Package {
     /// needed), with their modification times and Unix permissions. The package's own
     /// `mimetype` and manifest are not written, so the result is an ordinary KiCad project.
     ///
-    /// Symbolic links are never followed: `dir` being one, or a link where a subdirectory or a
-    /// file would go, is an error, and an existing file is replaced rather than written through. (This is
-    /// checked as each file is written; another process changing `dir` at the same time could
-    /// still get around it.)
+    /// Symbolic links inside the destination are never followed: `dir` being one, or a link
+    /// where a subdirectory or a file would go, is an error, and an existing file is replaced
+    /// rather than written through. (This is checked as each file is written; another process
+    /// changing `dir` at the same time could still get around it.) Links among `dir`'s own
+    /// ancestors are the caller's choice of destination, and are followed as in any path (on
+    /// macOS, `/tmp` and `/var` are such links).
     pub fn extract_to(&self, dir: impl AsRef<Path>) -> Result<(), PackageError> {
         // Without any trailing separator, which would make the check below follow a link.
         let dir: PathBuf = dir.as_ref().components().collect();

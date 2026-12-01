@@ -148,6 +148,30 @@ pub struct Package {
     problems: Vec<PackageProblem>,
 }
 
+/// The general-purpose flags specific to a compression method (bits 1 and 2), which Implode and
+/// LZMA data cannot be decoded without.
+const METHOD_FLAGS: u16 = 0b110;
+
+/// Writes `data` as a new, deflated entry at `path`.
+fn write_new(
+    writer: &mut ZipWriter<Cursor<Vec<u8>>>,
+    path: &str,
+    data: &[u8],
+    info: FileInfo,
+) -> Result<(), PackageError> {
+    let mut options = SimpleFileOptions::default()
+        .compression_method(CompressionMethod::Deflated)
+        .last_modified_time(info.modified)
+        .large_file(data.len() as u64 >= u64::from(u32::MAX));
+
+    if let Some(mode) = info.unix_mode {
+        options = options.unix_permissions(mode);
+    }
+
+    writer.start_file(path, options).map_err(zip_error)?;
+    writer.write_all(data).map_err(zip_error)
+}
+
 fn zip_error(error: impl fmt::Display) -> PackageError {
     PackageError::Zip(error.to_string())
 }
@@ -260,7 +284,11 @@ impl Package {
                     Err(e) => package.problems.push(PackageProblem::InvalidManifest(e)),
                 }
             } else if paths::is_reserved(&path) {
-                package.reserved.push((path, index));
+                if package.reserved.iter().any(|(reserved, _)| *reserved == path) {
+                    package.problems.push(PackageProblem::DuplicateFile(path));
+                } else {
+                    package.reserved.push((path, index));
+                }
             } else {
                 match package.files.entry(path) {
                     Entry::Occupied(entry) => {
@@ -346,8 +374,8 @@ impl Package {
     /// project file, and the other files in path order.
     ///
     /// Files from the archive the package was opened from are copied without being
-    /// decompressed. (Their general-purpose flags that are specific to a compression method
-    /// are not kept, which matters only for methods other than Deflate that use them.)
+    /// decompressed, except Implode and LZMA entries whose decoding depends on flags that cannot
+    /// be copied: those are decompressed and written with Deflate.
     pub fn to_bytes(&self) -> Result<Vec<u8>, PackageError> {
         let manifest = Manifest {
             format: manifest::FORMAT,
@@ -381,19 +409,7 @@ impl Package {
         for (path, file) in self.ordered_files() {
             match &file.contents {
                 Contents::Archived(index) => self.copy_entry(&mut writer, *index, path)?,
-                Contents::New(data) => {
-                    let mut options = options
-                        .compression_method(CompressionMethod::Deflated)
-                        .last_modified_time(file.info.modified)
-                        .large_file(data.len() as u64 >= u64::from(u32::MAX));
-
-                    if let Some(mode) = file.info.unix_mode {
-                        options = options.unix_permissions(mode);
-                    }
-
-                    writer.start_file(path.as_str(), options).map_err(zip_error)?;
-                    writer.write_all(data).map_err(zip_error)?;
-                }
+                Contents::New(data) => write_new(&mut writer, path, data, file.info)?,
             }
         }
 
@@ -402,6 +418,10 @@ impl Package {
 
     /// Copies entry `index` of the archive the package was opened from, as it is stored, under
     /// `path` (renaming it only if its name was not already that).
+    ///
+    /// The writer does not keep general-purpose flags specific to a compression method. Implode
+    /// and LZMA data cannot be decoded without theirs, so such an entry is decompressed and
+    /// written again with Deflate; if it cannot be decompressed, that is an error.
     fn copy_entry(
         &self,
         writer: &mut ZipWriter<Cursor<Vec<u8>>>,
@@ -412,8 +432,31 @@ impl Package {
             return Err(PackageError::Zip("the package's archive is missing".to_owned()));
         };
 
-        let mut archive = archive.clone();
-        let entry = archive.by_index_raw(index).map_err(zip_error)?;
+        let mut source = archive.clone();
+        let entry = source.by_index_raw(index).map_err(zip_error)?;
+        let method = entry.compression();
+        let needs_flags = method == CompressionMethod::IMPLODE || method == CompressionMethod::LZMA;
+
+        if needs_flags && entry.flags().as_u16() & METHOD_FLAGS != 0 {
+            let info = FileInfo {
+                modified: entry.last_modified().unwrap_or_default(),
+                size: entry.size(),
+                unix_mode: entry.unix_mode(),
+            };
+            drop(entry);
+
+            let data = read_entry(archive, index, info.size).map_err(|error| {
+                PackageError::CannotCopy {
+                    path: path.to_owned(),
+                    reason: format!(
+                        "{method:?} compression needs flags that cannot be written, and the data \
+                         cannot be decompressed ({error})"
+                    ),
+                }
+            })?;
+
+            return write_new(writer, path, &data, info);
+        }
 
         if entry.name().is_ok_and(|name| name == path) {
             writer.raw_copy_file(entry)
@@ -666,6 +709,16 @@ pub enum PackageError {
     /// The package has no project file.
     NoProject,
 
+    /// A file from the archive the package was opened from cannot be written so that it reads
+    /// back the same.
+    CannotCopy {
+        /// The file.
+        path: String,
+
+        /// Why.
+        reason: String,
+    },
+
     /// The package lists too many files, or paths too long, for its manifest to be read when it
     /// is opened: the manifest would be this many bytes.
     ManifestTooLarge(u64),
@@ -694,6 +747,7 @@ impl fmt::Display for PackageError {
             Self::InvalidPath(path) => write!(f, "{path:?} is not a path inside the package"),
             Self::Reserved(path) => write!(f, "{path} is reserved for the package itself"),
             Self::NoProject => f.write_str("the package has no project file"),
+            Self::CannotCopy { path, reason } => write!(f, "{path} cannot be copied: {reason}"),
             Self::ManifestTooLarge(size) => write!(
                 f,
                 "the package's manifest would be {size} bytes, more than the {MAX_MANIFEST_SIZE} \

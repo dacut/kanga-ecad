@@ -127,6 +127,22 @@ fn reserved_files_are_not_packed() {
 
 #[cfg(unix)]
 #[test]
+fn names_that_meet_in_the_package_are_reported() {
+    // On Unix, a backslash is part of a file name; in a package it separates directories.
+    let project = scratch("names_that_meet").join("demo");
+    write(&project.join("demo.kicad_pro"), b"{}");
+    write(&project.join("lib/part.kicad_sym"), b"(kicad_symbol_lib)\n");
+    write(&project.join("lib\\part.kicad_sym"), b"other");
+
+    let package = Package::from_directory(&project, &PackOptions::default()).unwrap();
+    assert!(
+        package.problems().contains(&PackageProblem::DuplicateFile("lib\\part.kicad_sym".into()))
+    );
+    assert_eq!(package.read("lib/part.kicad_sym").unwrap().unwrap(), b"(kicad_symbol_lib)\n");
+}
+
+#[cfg(unix)]
+#[test]
 fn files_reached_through_links_are_reported() {
     use std::os::unix::fs::symlink;
 

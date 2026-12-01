@@ -229,6 +229,7 @@ fn unsafe_and_odd_entries() {
         ("./a/./b.kicad_sym", b"first"),
         ("a/b.kicad_sym", b"second"),
         ("META-INF/signatures.xml", b"<kept/>"),
+        ("./META-INF/signatures.xml", b"<alias/>"),
         ("META-INF/manifest.json", b"{ broken"),
     ]);
 
@@ -242,11 +243,16 @@ fn unsafe_and_odd_entries() {
         PackageProblem::UnsafePath(b),
         PackageProblem::UnsafePath(c),
         PackageProblem::DuplicateFile(d),
+        PackageProblem::DuplicateFile(e),
         PackageProblem::InvalidManifest(_),
-    ] if a == "../escape.kicad_sch" && b == "/etc/passwd" && c.starts_with("C:") && d == "a/b.kicad_sym"));
+    ] if a == "../escape.kicad_sch" && b == "/etc/passwd" && c.starts_with("C:") && d == "a/b.kicad_sym"
+        && e == "META-INF/signatures.xml"));
 
-    // Other META-INF entries are kept.
-    assert!(names(&package.to_bytes().unwrap()).contains(&"META-INF/signatures.xml".to_owned()));
+    // Other META-INF entries are kept, once.
+    let written = Package::from_bytes(&package.to_bytes().unwrap()).unwrap();
+    assert!(!written.problems().iter().any(|p| matches!(p, PackageProblem::DuplicateFile(_))));
+    let names = names(&package.to_bytes().unwrap());
+    assert_eq!(names.iter().filter(|n| n.ends_with("signatures.xml")).count(), 1);
 }
 
 #[test]
@@ -442,4 +448,63 @@ fn saving_replaces_only_the_project_files() {
         reopened.load_project(&LoadOptions::default()).unwrap().file.filename(),
         Some("renamed.kicad_pro")
     );
+}
+
+/// Sets entry `name`'s compression method, and ORs `flags` into its general-purpose flags, in
+/// both its headers.
+fn patch(bytes: &mut [u8], name: &str, method: u16, flags: u16) {
+    for (signature, name_at, flags_at) in [(b"PK\x03\x04", 30, 6), (b"PK\x01\x02", 46, 8)] {
+        for at in 0..bytes.len().saturating_sub(4) {
+            let name_len = |at: usize, offset| {
+                u16::from_le_bytes([bytes[at + offset], bytes[at + offset + 1]]) as usize
+            };
+
+            if bytes[at..at + 4] != signature[..] {
+                continue;
+            }
+
+            let len = name_len(at, if name_at == 30 { 26 } else { 28 });
+
+            if bytes.get(at + name_at..at + name_at + len) == Some(name.as_bytes()) {
+                let old = u16::from_le_bytes([bytes[at + flags_at], bytes[at + flags_at + 1]]);
+                bytes[at + flags_at..at + flags_at + 2]
+                    .copy_from_slice(&(old | flags).to_le_bytes());
+                bytes[at + flags_at + 2..at + flags_at + 4].copy_from_slice(&method.to_le_bytes());
+            }
+        }
+    }
+}
+
+#[test]
+fn entries_needing_their_method_flags_are_rewritten() {
+    // LZMA with its end-of-stream flag (bit 1), as Python's `zipfile` writes it: written again
+    // with Deflate, as the flag cannot be.
+    let package = Package::from_bytes(include_bytes!("../tests/data/lzma.zip")).unwrap();
+    let contents = package.read("notes.txt").unwrap().unwrap();
+    assert_eq!(contents, b"LZMA in a package ".repeat(20));
+
+    let bytes = package.to_bytes().unwrap();
+    let mut archive = ZipArchive::new(Cursor::new(&bytes[..])).unwrap();
+    assert_eq!(archive.by_name("notes.txt").unwrap().compression(), CompressionMethod::Deflated);
+    let reopened = Package::from_bytes(&bytes).unwrap();
+    assert_eq!(reopened.read("notes.txt").unwrap().unwrap(), contents);
+    // Its time and permissions are kept (as a regular file's: Python records no file type).
+    let (before, after) = (package.info("notes.txt").unwrap(), reopened.info("notes.txt").unwrap());
+    assert_eq!((after.modified, after.size), (before.modified, before.size));
+    assert_eq!(after.unix_mode, before.unix_mode.map(|mode| 0o100_000 | (mode & 0o777)));
+
+    // Implode with its flags, which cannot be decompressed here, is refused.
+    let mut imploded = zip_of(&[("old.txt", b"pretend this is imploded")]);
+    patch(&mut imploded, "old.txt", 6, 0b110);
+    let package = Package::from_bytes(&imploded).unwrap();
+    assert!(
+        matches!(package.to_bytes(), Err(PackageError::CannotCopy { path, .. }) if path == "old.txt")
+    );
+
+    // Without them, it is copied as it is.
+    let mut imploded = zip_of(&[("old.txt", b"pretend this is imploded")]);
+    patch(&mut imploded, "old.txt", 6, 0);
+    let bytes = Package::from_bytes(&imploded).unwrap().to_bytes().unwrap();
+    let mut archive = ZipArchive::new(Cursor::new(&bytes[..])).unwrap();
+    assert_eq!(archive.by_name("old.txt").unwrap().compression(), CompressionMethod::IMPLODE);
 }
