@@ -269,7 +269,8 @@ impl<C: Coord> Font<C> {
             list.push(bool_pair("italic", true, ctx)?);
         }
 
-        if let Some(color) = &self.color {
+        // Board text has no color of its own, and KiCad's board parser refuses one.
+        if let Some(color) = self.color.as_ref().filter(|_| !is_board(ctx)) {
             list.push(color.to_sexpr(ctx)?);
         }
 
@@ -396,7 +397,9 @@ impl<C: Coord> FromSexpr for TextEffects<C> {
     }
 }
 
-/// Writes `(effects ...)` as KiCad's `EDA_TEXT::Format` does, omitting default values.
+/// Writes `(effects ...)` as KiCad's `EDA_TEXT::Format` does, omitting default values. In board
+/// and footprint content, the color and hyperlink are not written: KiCad's board parser refuses
+/// them, and its board writer omits them.
 impl<C: Coord> ToSexpr for TextEffects<C> {
     fn to_sexpr(&self, ctx: &Context) -> Result<Value, EncodeError> {
         let mut list = List::named("effects")?.with(self.font.encode(ctx)?);
@@ -423,7 +426,10 @@ impl<C: Coord> ToSexpr for TextEffects<C> {
             list.push(justify);
         }
 
-        if let Some(link) = self.hyperlink.as_deref().filter(|link| !link.is_empty()) {
+        // Nor hyperlinks.
+        if let Some(link) =
+            self.hyperlink.as_deref().filter(|link| !link.is_empty() && !is_board(ctx))
+        {
             list.push(pair("href", link, ctx)?);
         }
 
@@ -565,8 +571,15 @@ mod tests {
         let (effects, _) = TextEffects::<PcbCoord>::decode_with_visibility(&src, &old).unwrap();
         assert_eq!(effects.font.thickness, PcbCoord(150_000));
 
-        // Board text has no color or hyperlink.
+        // Board text has no color or hyperlink, and none is written.
         assert!(decode_board("(effects (font (size 1 1) (color 1 2 3 1)))").is_err());
+        let mut colored: TextEffects<PcbCoord> = TextEffects::default();
+        colored.font.color = Some(Color::rgba(1, 2, 3, 1.0));
+        colored.hyperlink = Some("https://kicad.org".to_owned());
+        let written = colored.to_sexpr(&PCB).unwrap();
+        assert_eq!(written.to_string(), "(effects (font (size 1.524 1.524)))");
+        assert!(TextEffects::<PcbCoord>::decode_with_visibility(&written, &PCB).is_ok());
+        assert!(colored.to_sexpr(&SCH).unwrap().to_string().contains("(href"));
         assert!(decode_board("(effects (font (size 1 1)) (href \"x\"))").is_err());
     }
 

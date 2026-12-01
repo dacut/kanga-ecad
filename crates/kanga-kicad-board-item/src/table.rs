@@ -61,6 +61,10 @@ pub struct Table {
     pub layer: Layer,
 
     /// The number of columns. The cells fill the table row by row.
+    ///
+    /// It may be no more than the number of cells or of column widths, whichever is larger: a
+    /// table with more has no rows, which KiCad does not create, and writing its columns could
+    /// take far more memory than the table itself.
     pub column_count: i32,
 
     /// Whether the outside border is drawn. `(border (external yes) ...)`.
@@ -124,6 +128,21 @@ impl Table {
         match usize::try_from(self.column_count) {
             Ok(columns) if columns > 0 => self.cells.len() / columns,
             _ => 0,
+        }
+    }
+
+    /// Checks that the column count is within what the table holds (see
+    /// [`column_count`](Self::column_count)).
+    fn check_column_count(&self) -> Result<(), String> {
+        let limit = self.cells.len().max(self.column_widths.len());
+
+        match usize::try_from(self.column_count) {
+            Ok(columns) if columns > limit => Err(format!(
+                "table has {columns} columns but only {} cells and {} column widths",
+                self.cells.len(),
+                self.column_widths.len()
+            )),
+            _ => Ok(()),
         }
     }
 
@@ -205,6 +224,7 @@ impl Table {
 
     /// Appends the table's geometry and cells, as KiCad's `formatTableData` does.
     pub(crate) fn encode_body(&self, list: &mut List, ctx: &Context) -> Result<(), EncodeError> {
+        self.check_column_count().map_err(EncodeError::Invalid)?;
         list.push(pair("column_count", &self.column_count, ctx)?);
 
         let mut border = List::named("border")?
@@ -272,6 +292,7 @@ impl FromSexpr for Table {
             }
         }
 
+        table.check_column_count().map_err(|error| DecodeError::invalid(error, value))?;
         Ok(table)
     }
 }
@@ -325,6 +346,26 @@ mod tests {
 
         table.column_count = 0;
         assert_eq!(table.row_count(), 0);
+    }
+
+    #[test]
+    fn column_count_is_bounded_by_the_contents() {
+        // A huge count with nothing behind it is refused rather than written out column by
+        // column.
+        let huge = "(table (column_count 2147483647))";
+        let error = Table::from_sexpr(&parse(huge).unwrap(), &BOARD).unwrap_err();
+        assert!(error.to_string().contains("2147483647 columns"), "{error}");
+
+        let mut table = Table::new(i32::MAX, Layer::F_SILKS);
+        assert!(table.to_sexpr(&BOARD).is_err());
+
+        // Up to the number of cells or widths is fine, as are counts that give no columns.
+        table.column_count = 2;
+        table.column_widths = vec![PcbCoord(1), PcbCoord(2)];
+        assert!(table.to_sexpr(&BOARD).is_ok());
+        for src in ["(table (column_count 2) (column_widths 1 2))", "(table (column_count -3))"] {
+            assert!(Table::from_sexpr(&parse(src).unwrap(), &BOARD).is_ok(), "{src}");
+        }
     }
 
     #[test]

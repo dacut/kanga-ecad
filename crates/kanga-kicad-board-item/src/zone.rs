@@ -625,7 +625,8 @@ impl Zone {
                 "link" => {
                     let mut repeat = RepeatLayout::default();
                     let link: String = child.next(ctx)?;
-                    repeat.link_set = link.parse().ok();
+                    // KiCad writes neither the link nor the anchor when nil.
+                    repeat.link_set = link.parse().ok().filter(|uuid: &Uuid| !uuid.is_nil());
 
                     for option in child.children() {
                         let option = option?;
@@ -637,7 +638,10 @@ impl Zone {
                             "other_items" => repeat.other_items = option.single(ctx)?,
                             "group_items" => repeat.group_items = option.single(ctx)?,
                             "locked_items" => repeat.locked_items = option.single(ctx)?,
-                            "anchor" => repeat.anchor = decode_uuid(option, ctx)?,
+                            "anchor" => {
+                                repeat.anchor =
+                                    decode_uuid(option, ctx)?.filter(|uuid| !uuid.is_nil())
+                            }
                             _ => return Err(option.unexpected()),
                         }
                     }
@@ -1211,6 +1215,15 @@ mod tests {
             (smoothed.smoothing, smoothed.corner_radius),
             (CornerSmoothing::None, PcbCoord::ZERO)
         );
+    }
+
+    #[test]
+    fn nil_links_are_none() {
+        let src = "(zone (layer \"F.Cu\") (placement (enabled no) (sheetname \"\") (link \
+                   \"00000000-0000-0000-0000-000000000000\" (anchor \"00000000-0000-0000-0000-000000000000\"))))";
+        let zone = decode(src, &BOARD);
+        let repeat = zone.rule_area.as_ref().unwrap().repeat.unwrap();
+        assert_eq!((repeat.link_set, repeat.anchor), (None, None));
     }
 
     #[test]

@@ -324,11 +324,7 @@ impl Text {
 
         push_uuid(list, self.uuid, ctx)?;
 
-        // Board text has no color or hyperlink of its own.
-        let mut effects = self.effects.clone();
-        effects.font.color = None;
-        effects.hyperlink = None;
-        list.push(effects.to_sexpr(ctx)?);
+        list.push(self.effects.to_sexpr(ctx)?);
 
         if let Some(cache) =
             self.render_cache.as_ref().filter(|_| !self.effects.font.is_stroke_font())

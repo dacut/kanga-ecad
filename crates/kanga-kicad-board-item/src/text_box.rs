@@ -320,6 +320,16 @@ mod tests {
     }
 
     #[test]
+    fn color_and_hyperlink_are_not_written() {
+        let src = "(gr_text_box \"x\" (start 0 0) (end 1 1) (layer \"F.Cu\"))";
+        let mut text_box = decode(src, &BOARD);
+        text_box.effects.font.color = Some(kanga_kicad_common::Color::rgba(1, 2, 3, 1.0));
+        text_box.effects.hyperlink = Some("https://kicad.org".to_owned());
+        let written = text_box.to_sexpr(&BOARD).unwrap();
+        assert!(TextBox::from_sexpr(&written, &BOARD).is_ok(), "{written}");
+    }
+
+    #[test]
     fn errors() {
         let bad = |src: &str| TextBox::from_sexpr(&parse(src).unwrap(), &BOARD).is_err();
         assert!(bad("(gr_text_box \"x\" (start 0 0))"));

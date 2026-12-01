@@ -220,7 +220,7 @@ keywords! {
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct ConstraintMember {
     /// The item's UUID, or `None` if it could not be read (KiCad gives it a random UUID, which
-    /// matches nothing).
+    /// matches nothing). `None` is written as the nil UUID, which reads back as `None`.
     pub item: Option<Uuid>,
 
     /// The part of the item.
@@ -281,7 +281,12 @@ impl FromSexpr for Constraint {
                             return Err(member.unexpected());
                         }
 
-                        let item = member.next::<String>(ctx)?.parse().ok();
+                        // The nil UUID is how a missing reference is written.
+                        let item = member
+                            .next::<String>(ctx)?
+                            .parse()
+                            .ok()
+                            .filter(|uuid: &Uuid| !uuid.is_nil());
                         let anchor = ConstraintAnchor::from_keyword(&member.next::<String>(ctx)?);
 
                         // Only a vertex may have an index.
@@ -403,6 +408,13 @@ mod tests {
         assert_eq!(constraint.members[0].anchor, ConstraintAnchor::Whole);
         assert_eq!(constraint.members[1].index, -1);
         assert!(constraint.driving);
+
+        // A member that could not be read is written as the nil UUID and reads back the same.
+        let malformed = "(constraint (type parallel) (members (member \"invalid\" start)))";
+        let constraint = Constraint::from_sexpr(&parse(malformed).unwrap(), &BOARD).unwrap();
+        assert_eq!(constraint.members[0].item, None);
+        let written = constraint.to_sexpr(&BOARD).unwrap();
+        assert_eq!(Constraint::from_sexpr(&written, &BOARD).unwrap(), constraint);
 
         let bad = format!("(constraint (members (member \"{A}\" start 2)))");
         assert!(Constraint::from_sexpr(&parse(&bad).unwrap(), &BOARD).is_err());

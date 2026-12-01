@@ -480,14 +480,15 @@ impl FromSexpr for Shape {
             if filled { ShapeFill::Solid } else { ShapeFill::None }
         });
 
+        // KiCad keeps the fill of other shapes but never writes it, so it is dropped first: KiCad
+        // reads back what it wrote with the default width below.
+        if !geometry.is_fillable() {
+            shape.fill = ShapeFill::None;
+        }
+
         // Only filled shapes may have no stroke width.
         if shape.stroke.width <= PcbCoord::ZERO && shape.fill == ShapeFill::None {
             shape.stroke.width = DEFAULT_LINE_WIDTH;
-        }
-
-        // KiCad keeps the fill of other shapes but never writes it.
-        if !geometry.is_fillable() {
-            shape.fill = ShapeFill::None;
         }
 
         shape.geometry = geometry;
@@ -695,8 +696,10 @@ mod tests {
 
         // Unfilled shapes get the default width; lines never keep a fill.
         let line = decode("(gr_line (start 0 0) (end 1 0) (stroke (width 0)) (fill yes))", &BOARD);
-        assert_eq!(line.stroke.width, PcbCoord::ZERO);
+        assert_eq!(line.stroke.width, DEFAULT_LINE_WIDTH);
         assert_eq!(line.fill, ShapeFill::None);
+        let written = line.to_sexpr(&BOARD).unwrap();
+        assert_eq!(Shape::from_sexpr(&written, &BOARD).unwrap(), line);
         let outline = decode("(gr_poly (pts (xy 0 0)) (layer \"Edge.Cuts\"))", &BOARD);
         assert_eq!(outline.stroke.width, DEFAULT_LINE_WIDTH);
     }
