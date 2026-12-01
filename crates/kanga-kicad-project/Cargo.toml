@@ -1,0 +1,18 @@
+[package]
+name = "kanga-kicad-project"
+description = "KiCad projects: the project file and the schematic sheet hierarchy"
+keywords = ["kicad", "eda", "schematic"]
+categories = ["parser-implementations"]
+authors.workspace = true
+edition.workspace = true
+homepage.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[dependencies]
+kanga-kicad-common.workspace = true
+kanga-kicad-json.workspace = true
+kanga-kicad-schematic.workspace = true
+kanga-kicad-sexpr.workspace = true
