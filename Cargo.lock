@@ -270,6 +270,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "kanga-kicad-pad"
+version = "0.1.0"
+dependencies = [
+ "kanga-kicad-board-item",
+ "kanga-kicad-common",
+ "kanga-kicad-layer",
+ "kanga-kicad-sexpr",
+]
+
+[[package]]
 name = "kanga-kicad-project"
 version = "0.1.0"
 dependencies = [

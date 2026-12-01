@@ -11,14 +11,14 @@ use {
 pub(crate) type Pt = PcbPoint;
 
 /// Reads `(name x y)`.
-pub(crate) fn decode_point(mut d: ListDecoder<'_>, ctx: &Context) -> Result<Pt, DecodeError> {
+pub fn decode_point(mut d: ListDecoder<'_>, ctx: &Context) -> Result<Pt, DecodeError> {
     let point = Pt::decode_from(&mut d, ctx)?;
     d.finish()?;
     Ok(point)
 }
 
 /// Builds `(name x y)`.
-pub(crate) fn point_list(name: &str, point: &Pt, ctx: &Context) -> Result<List, EncodeError> {
+pub fn point_list(name: &str, point: &Pt, ctx: &Context) -> Result<List, EncodeError> {
     let mut list = List::named(name)?;
     point.encode_into(&mut list, ctx)?;
     Ok(list)
@@ -28,17 +28,13 @@ pub(crate) fn point_list(name: &str, point: &Pt, ctx: &Context) -> Result<List, 
 ///
 /// KiCad gives an item whose UUID it cannot read a random one instead, so a malformed UUID is read
 /// as none: the item gets a new UUID when KiCad next loads it, as it would have anyway.
-pub(crate) fn decode_uuid(d: ListDecoder<'_>, ctx: &Context) -> Result<Option<Uuid>, DecodeError> {
+pub fn decode_uuid(d: ListDecoder<'_>, ctx: &Context) -> Result<Option<Uuid>, DecodeError> {
     let text: String = d.single(ctx)?;
     Ok(text.parse().ok())
 }
 
 /// Appends `(uuid "...")` if there is a UUID.
-pub(crate) fn push_uuid(
-    list: &mut List,
-    uuid: Option<Uuid>,
-    ctx: &Context,
-) -> Result<(), EncodeError> {
+pub fn push_uuid(list: &mut List, uuid: Option<Uuid>, ctx: &Context) -> Result<(), EncodeError> {
     if let Some(uuid) = uuid {
         list.push(pair("uuid", &uuid, ctx)?);
     }
@@ -49,7 +45,7 @@ pub(crate) fn push_uuid(
 /// Reads one of KiCad's "maybe absent" booleans in the board parser's form
 /// (`parseMaybeAbsentBool`): a bare flag or `(flag)` is `default`, and `(flag yes)`,
 /// `(flag true)`, `(flag no)`, and `(flag false)` are explicit.
-pub(crate) fn maybe_absent_bool(
+pub fn maybe_absent_bool(
     entry: Entry<'_>,
     default: bool,
     ctx: &Context,
@@ -66,7 +62,7 @@ pub(crate) fn maybe_absent_bool(
 }
 
 /// Appends `(name yes)` when `value` is set, as KiCad does for flags that default to off.
-pub(crate) fn push_flag(
+pub fn push_flag(
     list: &mut List,
     name: &str,
     value: bool,
