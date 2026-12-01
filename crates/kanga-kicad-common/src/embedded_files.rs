@@ -232,6 +232,10 @@ impl ToSexpr for EmbeddedFiles {
 
 /// Writes `(data |...|)` in lines of [`BASE64_LINE_LENGTH`] characters, the bars joined to the
 /// first and last.
+///
+/// A line that cannot be a bare symbol (such as one of only digits, which KiCad's writer leaves
+/// bare and its reader then refuses as a number) is quoted, with its bars written separately;
+/// KiCad reads quoted data too.
 fn encode_data(data: &str) -> Result<List, EncodeError> {
     if data.contains('|') {
         return Err(EncodeError::Invalid("embedded file data contains `|`".to_owned()));
@@ -244,6 +248,7 @@ fn encode_data(data: &str) -> Result<List, EncodeError> {
     while !rest.is_empty() {
         let split = rest.char_indices().nth(BASE64_LINE_LENGTH).map_or(rest.len(), |(i, _)| i);
         let (line, tail) = rest.split_at(split);
+        let last = tail.is_empty();
         let mut text = String::with_capacity(line.len() + 2);
 
         if first {
@@ -252,11 +257,25 @@ fn encode_data(data: &str) -> Result<List, EncodeError> {
 
         text.push_str(line);
 
-        if tail.is_empty() {
+        if last {
             text.push('|');
         }
 
-        list.push(Atom::symbol(text)?);
+        match Atom::symbol(text) {
+            Ok(atom) => list.push(atom),
+            Err(_) => {
+                if first {
+                    list.push(Atom::symbol("|")?);
+                }
+
+                list.push(Atom::string(line));
+
+                if last {
+                    list.push(Atom::symbol("|")?);
+                }
+            }
+        }
+
         rest = tail;
         first = false;
     }
@@ -295,6 +314,36 @@ mod tests {
         assert_eq!(files.files["b.png"].data, "QUJD");
         assert!(files.files["c.step"].data.is_empty());
         assert_eq!(files.to_sexpr(&SCH).unwrap().to_string(), src);
+    }
+
+    #[test]
+    fn lines_that_are_not_symbols_are_quoted() {
+        let file = |data: String| {
+            let mut files = EmbeddedFiles::default();
+            files.add("x", EmbeddedFile { data, ..EmbeddedFile::default() });
+            files
+        };
+
+        // A line of digits would read as a number.
+        let digits = file(format!("{}{}{}", "A".repeat(76), "1".repeat(76), "A".repeat(8)));
+        let written = digits.to_sexpr(&SCH).unwrap();
+        assert_eq!(
+            written.to_string(),
+            format!(
+                "(embedded_files (file (name \"x\") (type other) (data |{} \"{}\" {}|) (checksum \
+                 \"\")))",
+                "A".repeat(76),
+                "1".repeat(76),
+                "A".repeat(8)
+            )
+        );
+        assert_eq!(EmbeddedFiles::from_sexpr(&written, &SCH).unwrap(), digits);
+
+        // A quoted first or last line has its bars apart.
+        let spaced = file("A B".to_owned());
+        let written = spaced.to_sexpr(&SCH).unwrap();
+        assert!(written.to_string().contains("(data | \"A B\" |)"), "{written}");
+        assert_eq!(EmbeddedFiles::from_sexpr(&written, &SCH).unwrap(), spaced);
     }
 
     #[test]
