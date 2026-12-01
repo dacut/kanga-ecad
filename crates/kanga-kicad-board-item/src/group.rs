@@ -30,7 +30,7 @@ pub struct Group {
     /// The design block the group came from, as a library ID (`lib:name`). `(lib_id "...")`.
     pub lib_id: Option<String>,
 
-    /// The members' UUIDs. KiCad writes them sorted. A member whose UUID cannot be read gets a
+    /// The members' UUIDs, sorted as KiCad writes them. A member whose UUID cannot be read gets a
     /// random one in KiCad, which matches nothing, so it is dropped here.
     pub members: Vec<Uuid>,
 
@@ -85,6 +85,8 @@ impl FromSexpr for Group {
             }
         }
 
+        // In the order they are written.
+        group.members.sort_by_cached_key(Uuid::to_string);
         Ok(group)
     }
 }
@@ -375,14 +377,10 @@ mod tests {
         let group = Group::from_sexpr(&parse(&legacy).unwrap(), &BOARD).unwrap();
         assert!(group.locked);
         assert_eq!(group.lib_id.as_deref(), Some("a/b:c"));
-        assert_eq!(group.members.len(), 2);
-        assert!(
-            group
-                .to_sexpr(&BOARD)
-                .unwrap()
-                .to_string()
-                .contains(&format!("(members \"{A}\" \"{B}\")"))
-        );
+        assert_eq!(group.members, [A.parse().unwrap(), B.parse().unwrap()]);
+        let written = group.to_sexpr(&BOARD).unwrap();
+        assert!(written.to_string().contains(&format!("(members \"{A}\" \"{B}\")")));
+        assert_eq!(Group::from_sexpr(&written, &BOARD).unwrap(), group);
 
         assert!(Group::from_sexpr(&parse("(group name)").unwrap(), &BOARD).is_err());
         assert!(Group::from_sexpr(&parse("(group (layer \"F.Cu\"))").unwrap(), &BOARD).is_err());

@@ -534,18 +534,10 @@ impl Zone {
                         }
                     };
 
-                    // Smoothing has meaning only for filled zones; `none` always applies.
-                    if self.rule_area.is_none() || smoothing == CornerSmoothing::None {
-                        self.smoothing = smoothing;
-                    }
+                    // Cleared for rule areas once all of the zone has been read.
+                    self.smoothing = smoothing;
                 }
-                "radius" => {
-                    let radius = child.single(ctx)?;
-
-                    if self.rule_area.is_none() {
-                        self.corner_radius = radius;
-                    }
-                }
+                "radius" => self.corner_radius = child.single(ctx)?,
                 "island_removal_mode" => {
                     self.island_removal = match child.single::<i64>(ctx)? {
                         0 => IslandRemoval::Always,
@@ -678,13 +670,13 @@ impl Zone {
         Ok(())
     }
 
-    /// Reads `(filled_polygon ...)`; a legacy one without a layer is on the zone's first layer.
+    /// Reads `(filled_polygon ...)`, returning whether it had no layer. A legacy one without a
+    /// layer is put on the zone's first layer once all of the zone has been read.
     fn decode_filled_polygon(
         &mut self,
         mut d: ListDecoder<'_>,
         ctx: &Context,
-    ) -> Result<(), DecodeError> {
-        let first_layer = self.layers.iter().next();
+    ) -> Result<bool, DecodeError> {
         let mut layer = None;
         let mut island = false;
         let mut points = None;
@@ -703,9 +695,12 @@ impl Zone {
         }
 
         let points = points.ok_or_else(|| d.missing("`(pts ...)`"))?;
-        let layer = layer.or(first_layer).ok_or_else(|| d.missing("`(layer ...)`"))?;
-        self.filled_polygons.push(FilledPolygon { layer, island, points });
-        Ok(())
+        self.filled_polygons.push(FilledPolygon {
+            layer: layer.unwrap_or(Layer::F_CU),
+            island,
+            points,
+        });
+        Ok(layer.is_none())
     }
 }
 
@@ -723,6 +718,7 @@ impl FromSexpr for Zone {
         let mut stroked_fill = ctx.is_before(UNSTROKED_FILL_VERSION);
         let mut legacy_net_name = None;
         let mut legacy_segments = false;
+        let mut unlayered_fills = Vec::new();
 
         for entry in d.entries() {
             let mut child = match entry? {
@@ -818,7 +814,11 @@ impl FromSexpr for Zone {
                         zone.outline.push(points);
                     }
                 }
-                "filled_polygon" => zone.decode_filled_polygon(child, ctx)?,
+                "filled_polygon" => {
+                    if zone.decode_filled_polygon(child, ctx)? {
+                        unlayered_fills.push(zone.filled_polygons.len() - 1);
+                    }
+                }
                 "fill_segments" => {
                     for segment in child.children() {
                         let mut segment = segment?;
@@ -872,6 +872,26 @@ impl FromSexpr for Zone {
                 "custom_property" => zone.custom_properties.decode_entry(child, ctx)?,
                 _ => return Err(child.unexpected()),
             }
+        }
+
+        // KiCad puts a legacy fill without a layer on the zone's first layer as of reading it;
+        // waiting for all of the zone keeps the fill whatever order the zone's children are in.
+        if !unlayered_fills.is_empty() {
+            let first_layer =
+                zone.layers.iter().next().ok_or_else(|| d.missing("`(layer ...)`"))?;
+
+            for index in unlayered_fills {
+                if let Some(polygon) = zone.filled_polygons.get_mut(index) {
+                    polygon.layer = first_layer;
+                }
+            }
+        }
+
+        // Smoothing has meaning only for filled zones. KiCad ignores it in a rule area as of
+        // reading it, but writes `keepout` first, so a rule area loses it on being saved.
+        if zone.rule_area.is_some() {
+            zone.smoothing = CornerSmoothing::None;
+            zone.corner_radius = PcbCoord::ZERO;
         }
 
         // KiCad 5's stroked fills and segment fills need polygon operations to migrate.
@@ -1209,12 +1229,19 @@ mod tests {
         let area = area.rule_area.unwrap();
         assert!(!area.no_tracks && area.no_vias && !area.no_pads);
 
-        // Rule areas are not smoothed.
-        let smoothed = decode("(zone (keepout) (fill (smoothing chamfer) (radius 1)))", &BOARD);
-        assert_eq!(
-            (smoothed.smoothing, smoothed.corner_radius),
-            (CornerSmoothing::None, PcbCoord::ZERO)
-        );
+        // Rule areas are not smoothed, whichever comes first.
+        for src in [
+            "(zone (keepout) (fill (smoothing chamfer) (radius 1)))",
+            "(zone (fill (smoothing chamfer) (radius 1)) (keepout))",
+        ] {
+            let smoothed = decode(src, &BOARD);
+            assert_eq!(
+                (smoothed.smoothing, smoothed.corner_radius),
+                (CornerSmoothing::None, PcbCoord::ZERO)
+            );
+            let written = smoothed.to_sexpr(&BOARD).unwrap();
+            assert_eq!(Zone::from_sexpr(&written, &BOARD).unwrap(), smoothed);
+        }
     }
 
     #[test]
@@ -1236,6 +1263,28 @@ mod tests {
 
         let segments = "(zone (layer \"F.Cu\") (fill_segments (pts (xy 0 0) (xy 1 0))))";
         assert!(decode(segments, &old).filled_polygons.is_empty());
+    }
+
+    #[test]
+    fn unlayered_fills_go_on_the_first_layer() {
+        let unstroked = Context::for_format(FileFormat::Board, 20221018);
+
+        for src in [
+            "(zone (layer \"B.Cu\") (filled_areas_thickness no) (filled_polygon (pts (xy 0 0) (xy 1 0) \
+             (xy 0 1))))",
+            "(zone (filled_areas_thickness no) (filled_polygon (pts (xy 0 0) (xy 1 0) (xy 0 1))) \
+             (layer \"B.Cu\"))",
+        ] {
+            let zone = decode(src, &unstroked);
+            let layers: Vec<_> = zone.filled_polygons.iter().map(|p| p.layer).collect();
+            assert_eq!(layers, [Layer::B_CU]);
+            let written = zone.to_sexpr(&BOARD).unwrap();
+            assert_eq!(Zone::from_sexpr(&written, &BOARD).unwrap(), zone);
+        }
+
+        let no_layers = "(zone (layers) (filled_polygon (pts (xy 0 0))))";
+        let error = Zone::from_sexpr(&parse(no_layers).unwrap(), &BOARD).unwrap_err();
+        assert!(error.to_string().contains("layer"), "{error}");
     }
 
     #[test]
