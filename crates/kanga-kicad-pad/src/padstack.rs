@@ -270,6 +270,11 @@ impl PadstackLayer {
 /// [`PadstackMode::FrontInnerBack`], KiCad writes `"Inner"` and `"B.Cu"`; in
 /// [`PadstackMode::Custom`], it writes every copper layer of the board other than the front, or in
 /// a footprint library those the pad gives. A layer without an entry has the pad's own shape.
+///
+/// Writing a padstack fails if it has a layer its mode does not allow, which would read back as
+/// another layer or not at all: in [`PadstackMode::FrontInnerBack`], layers other than
+/// [`PadstackLayerId::Inner`] and the back; in [`PadstackMode::Custom`], [`PadstackLayerId::Inner`],
+/// the front, and layers that are not copper.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Padstack {
     /// How the copper differs between layers.
@@ -294,6 +299,25 @@ impl Padstack {
             List::named("padstack")?.with(List::named("mode")?.with(Atom::symbol(mode)?));
 
         for (id, layer) in &self.layers {
+            // Layers that would read back as another layer, or not at all, are refused.
+            let readable = match (self.mode, *id) {
+                (PadstackMode::FrontInnerBack, PadstackLayerId::Inner) => true,
+                (PadstackMode::FrontInnerBack, PadstackLayerId::Copper(layer)) => {
+                    layer == Layer::B_CU
+                }
+                (PadstackMode::Custom, PadstackLayerId::Inner) => false,
+                (PadstackMode::Custom, PadstackLayerId::Copper(layer)) => {
+                    layer.is_copper() && layer != Layer::F_CU
+                }
+            };
+
+            if !readable {
+                return Err(EncodeError::Invalid(format!(
+                    "a {mode} padstack cannot have a `{}` layer",
+                    id.name()
+                )));
+            }
+
             list.push(layer.encode(*id, clearance, ctx)?);
         }
 

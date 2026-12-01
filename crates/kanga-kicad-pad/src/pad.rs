@@ -793,6 +793,10 @@ impl Pad {
             self.size = MIN_PAD_SIZE;
         }
 
+        if self.shape == PadShape::ChamferedRect {
+            self.shape = chamfered_shape(self.chamfer_ratio, self.chamfers);
+        }
+
         let mut layers = stack.layers;
 
         for layer in layers.values_mut() {
@@ -837,17 +841,19 @@ impl Pad {
     /// Gives a padstack layer the pad's values for the properties its shape uses that the pad
     /// does not write, and drops those it does not use, as KiCad writes each layer's own.
     fn resolve_layer(&self, layer: &mut PadstackLayer) {
-        let shape = layer.shape.unwrap_or(self.shape);
+        let mut shape = layer.shape.unwrap_or(self.shape);
 
         if shape == PadShape::ChamferedRect {
             let ratio = *layer.chamfer_ratio.get_or_insert(self.chamfer_ratio);
             let chamfers = *layer.chamfers.get_or_insert(self.chamfers);
 
-            // The chamfers written for the layer make it chamfered when read back.
-            if ratio > 0.0 || !chamfers.is_empty() {
-                layer.shape = Some(PadShape::ChamferedRect);
-            }
-        } else {
+            // The layer is written as a rounded rectangle, which the chamfers written with it
+            // make chamfered when read back, or not.
+            shape = chamfered_shape(ratio, chamfers);
+            layer.shape = Some(shape);
+        }
+
+        if shape != PadShape::ChamferedRect {
             layer.chamfer_ratio = None;
             layer.chamfers = None;
         }
@@ -895,6 +901,12 @@ impl Pad {
             self.drill.shape = DrillShape::Circle;
         }
     }
+}
+
+/// What a chamfered rectangle, written as `roundrect` with its chamfers, reads back as: still
+/// chamfered only if the ratio or the corners make it so.
+fn chamfered_shape(ratio: f64, chamfers: Chamfers) -> PadShape {
+    if ratio > 0.0 || !chamfers.is_empty() { PadShape::ChamferedRect } else { PadShape::RoundRect }
 }
 
 /// The thermal spoke angle KiCad uses for a shape: 45° for a circle or a custom shape with a
@@ -1333,6 +1345,7 @@ mod tests {
         crate::padstack::{PadstackLayerId, PadstackMode},
         kanga_kicad_common::BOARD_VERSION,
         kanga_kicad_sexpr::{FileFormat, parse},
+        std::collections::BTreeMap,
     };
 
     const BOARD: Context = Context::for_format(FileFormat::Board, BOARD_VERSION);
@@ -1578,6 +1591,42 @@ mod tests {
         let back = &pad.padstack.as_ref().unwrap().layers[&PadstackLayerId::Copper(Layer::B_CU)];
         assert_eq!((back.shape, back.chamfer_ratio), (Some(PadShape::ChamferedRect), Some(0.3)));
         written(&pad);
+
+        // Chamfers cleared after they were given leave a rounded rectangle, on the front or
+        // another layer, as what is written reads back.
+        let pad = decode(
+            "(pad \"1\" smd roundrect (size 1 1) (layers \"F.Cu\") (chamfer_ratio 0.3) (chamfer \
+             top_left) (padstack (mode custom) (layer \"F.Cu\" (chamfer_ratio 0) (chamfer)) \
+             (layer \"B.Cu\" (chamfer_ratio 0.2)) (layer \"In1.Cu\" (chamfer_ratio 0.2) \
+             (chamfer_ratio 0))))",
+        );
+        assert_eq!((pad.shape, pad.chamfer_ratio), (PadShape::RoundRect, 0.2));
+        let stack = pad.padstack.as_ref().unwrap();
+        let back = &stack.layers[&PadstackLayerId::Copper(Layer::B_CU)];
+        assert_eq!(back.shape, Some(PadShape::ChamferedRect));
+        let inner = &stack.layers[&PadstackLayerId::Copper(Layer::inner_copper(1).unwrap())];
+        assert_eq!((inner.shape, inner.chamfer_ratio), (Some(PadShape::RoundRect), None));
+        written(&pad);
+
+        // Layers a padstack's mode does not allow are not written.
+        let mut pad = decode("(pad \"1\" thru_hole circle (layers \"*.Cu\"))");
+        let in1 = PadstackLayerId::Copper(Layer::inner_copper(1).unwrap());
+
+        for (mode, id, allowed) in [
+            (PadstackMode::Custom, PadstackLayerId::Inner, false),
+            (PadstackMode::Custom, PadstackLayerId::Copper(Layer::F_CU), false),
+            (PadstackMode::Custom, PadstackLayerId::Copper(Layer::F_SILKS), false),
+            (PadstackMode::Custom, in1, true),
+            (PadstackMode::Custom, PadstackLayerId::Copper(Layer::B_CU), true),
+            (PadstackMode::FrontInnerBack, in1, false),
+            (PadstackMode::FrontInnerBack, PadstackLayerId::Copper(Layer::F_CU), false),
+            (PadstackMode::FrontInnerBack, PadstackLayerId::Inner, true),
+            (PadstackMode::FrontInnerBack, PadstackLayerId::Copper(Layer::B_CU), true),
+        ] {
+            let layers = BTreeMap::from([(id, PadstackLayer::default())]);
+            pad.padstack = Some(Padstack { mode, layers });
+            assert_eq!(pad.to_sexpr(&BOARD).is_ok(), allowed, "{mode:?} {id:?}");
+        }
 
         // A custom layer gets the pad's anchor and primitives.
         let pad = decode(
