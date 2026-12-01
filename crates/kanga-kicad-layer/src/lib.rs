@@ -137,6 +137,7 @@ impl Layer {
     }
 
     /// Whether this is a copper layer.
+    #[allow(clippy::manual_is_multiple_of)]
     pub const fn is_copper(self) -> bool {
         self.0 % 2 == 0
     }
