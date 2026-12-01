@@ -41,7 +41,7 @@ mod symbol;
 mod text;
 
 use {
-    kanga_kicad_common::{MIN_SCHEMATIC_VERSION, SCHEMATIC_VERSION, SchCoord},
+    kanga_kicad_common::{MIN_SCHEMATIC_VERSION, SCHEMATIC_VERSION},
     kanga_kicad_sexpr::{
         Context, DecodeError, EncodeError, FileFormat, FormatMode, FromSexpr, List, ListDecoder,
         Location, ParseOptions, ReadError, ToSexpr, Value, from_str, pair, parse_with,
@@ -60,11 +60,11 @@ pub use {
 
 /// A decoration at one end of a line, in schematic units: [`kanga_kicad_common::LineEnding`]
 /// for symbols.
-pub type LineEnding = kanga_kicad_common::LineEnding<SchCoord>;
+pub type LineEnding = kanga_kicad_common::SchLineEnding;
 
 /// The space between a text box's border and its text, in schematic units:
 /// [`kanga_kicad_common::Margins`] for symbols.
-pub type Margins = kanga_kicad_common::Margins<SchCoord>;
+pub type Margins = kanga_kicad_common::SchMargins;
 
 /// The generator name written for libraries created with [`SymbolLib::new`].
 pub const GENERATOR: &str = "kanga-ecad";
@@ -371,7 +371,10 @@ impl ToSexpr for SymbolLib {
 
 #[cfg(test)]
 mod tests {
-    use {super::*, kanga_kicad_common::Property};
+    use {
+        super::*,
+        kanga_kicad_common::{Property, SchCoord},
+    };
 
     const LIB: &str = r#"(kicad_symbol_lib
 	(version 20261123)

@@ -11,10 +11,23 @@
 //! generic over the [`Coord`] type and default to [`SchCoord`]; the format being read
 //! ([`Context::format`]) selects the format's syntax where it differs.
 //!
+//! A default type parameter does not guide type inference, so a standalone
+//! `Point::default()` needs its length type spelled out. The aliases [`SchPoint`], [`SchStroke`],
+//! [`SchLineEnding`], [`SchTextSize`], [`SchFont`], [`SchTextEffects`], and [`SchMargins`] name the
+//! schematic forms:
+//!
+//! ```
+//! use kanga_kicad_common::{SchCoord, SchPoint, SchTextEffects};
+//!
+//! let origin = SchPoint::default();
+//! assert_eq!(origin.x, SchCoord::ZERO);
+//! assert!(SchTextEffects::default().hyperlink.is_none());
+//! ```
+//!
 //! # Scope
 //!
-//! [`Stroke`], [`LineEnding`], [`TextEffects`], [`Uuid`], [`Color`], [`Paper`], and [`TitleBlock`] are shared by
-//! all of these formats. [`Fill`] and [`Property`] are the schematic forms; boards write fills and
+//! [`Stroke`], [`LineEnding`], [`TextEffects`], [`Uuid`], [`Color`], [`Paper`], and
+//! [`TitleBlock`] are shared by all of these formats. [`Fill`] and [`Property`] are the schematic forms; boards write fills and
 //! properties differently.
 //!
 //! [`Context::format`]: kanga_kicad_sexpr::Context::format
@@ -47,6 +60,27 @@ pub use {
     units::{Coord, PcbCoord, Point, SchCoord},
     uuid::{ParseUuidError, Uuid},
 };
+
+/// A [`Point`] in schematic units.
+pub type SchPoint = Point<SchCoord>;
+
+/// A [`Stroke`] in schematic units.
+pub type SchStroke = Stroke<SchCoord>;
+
+/// A [`LineEnding`] in schematic units.
+pub type SchLineEnding = LineEnding<SchCoord>;
+
+/// A [`TextSize`] in schematic units.
+pub type SchTextSize = TextSize<SchCoord>;
+
+/// A [`Font`] in schematic units.
+pub type SchFont = Font<SchCoord>;
+
+/// [`TextEffects`] in schematic units.
+pub type SchTextEffects = TextEffects<SchCoord>;
+
+/// [`Margins`] in schematic units.
+pub type SchMargins = Margins<SchCoord>;
 
 /// The oldest schematic and symbol-library format version these types read: the symbol-library
 /// version written by KiCad 7.0 (KiCad 7 schematics are `20230121`).
