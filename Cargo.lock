@@ -226,6 +226,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "kanga-kicad-board-item"
+version = "0.1.0"
+dependencies = [
+ "kanga-kicad-common",
+ "kanga-kicad-layer",
+ "kanga-kicad-sexpr",
+]
+
+[[package]]
 name = "kanga-kicad-common"
 version = "0.1.0"
 dependencies = [
@@ -235,6 +244,13 @@ dependencies = [
 [[package]]
 name = "kanga-kicad-json"
 version = "0.1.0"
+
+[[package]]
+name = "kanga-kicad-layer"
+version = "0.1.0"
+dependencies = [
+ "kanga-kicad-sexpr",
+]
 
 [[package]]
 name = "kanga-kicad-lib-table"

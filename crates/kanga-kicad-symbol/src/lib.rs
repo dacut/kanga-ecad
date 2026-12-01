@@ -51,13 +51,20 @@ use {
 
 pub use {
     item::DrawItem,
+    kanga_kicad_common::LineEndingStyle,
     pin::{Pin, PinAlternate, PinNumberDisplay, PinOrientation, PinShape, PinType},
-    shape::{
-        Arc, Bezier, Circle, Ellipse, LineEnding, LineEndingStyle, Polyline, Rectangle, ShapeStyle,
-    },
+    shape::{Arc, Bezier, Circle, Ellipse, Polyline, Rectangle, ShapeStyle},
     symbol::{AssociatedFootprint, BodyStyles, MANDATORY_FIELDS, PinMap, Power, Symbol, Unit},
-    text::{Margins, Text, TextBox},
+    text::{Text, TextBox},
 };
+
+/// A decoration at one end of a line, in schematic units: [`kanga_kicad_common::LineEnding`]
+/// for symbols.
+pub type LineEnding = kanga_kicad_common::SchLineEnding;
+
+/// The space between a text box's border and its text, in schematic units:
+/// [`kanga_kicad_common::Margins`] for symbols.
+pub type Margins = kanga_kicad_common::SchMargins;
 
 /// The generator name written for libraries created with [`SymbolLib::new`].
 pub const GENERATOR: &str = "kanga-ecad";
@@ -364,7 +371,10 @@ impl ToSexpr for SymbolLib {
 
 #[cfg(test)]
 mod tests {
-    use {super::*, kanga_kicad_common::Property};
+    use {
+        super::*,
+        kanga_kicad_common::{Property, SchCoord},
+    };
 
     const LIB: &str = r#"(kicad_symbol_lib
 	(version 20261123)
@@ -568,6 +578,16 @@ mod tests {
 
         assert_eq!(lib.symbol("R_Small").unwrap().extends.as_deref(), Some("R"));
         assert_eq!(lib.to_kicad_string().unwrap(), LIB);
+    }
+
+    #[test]
+    fn shared_types_infer_schematic_units() {
+        // These names were this crate's own types, in schematic units, before they moved to the
+        // common crate; they still need no annotation.
+        let ending = LineEnding::default();
+        assert_eq!(ending.style, LineEndingStyle::None);
+        let margins = Margins::default();
+        assert_eq!(margins.left, SchCoord::ZERO);
     }
 
     #[test]

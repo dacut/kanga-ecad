@@ -3,7 +3,7 @@
 use {
     crate::shape::{decode_point, decode_stroke, point_list, private_flag},
     kanga_kicad_common::{
-        Angle, CustomProperties, Fill, HorizontalAlign, Justify, Point, SchCoord, Stroke,
+        Angle, CustomProperties, Fill, HorizontalAlign, Justify, Margins, Point, SchCoord, Stroke,
         TextEffects, VerticalAlign,
     },
     kanga_kicad_sexpr::{
@@ -105,29 +105,6 @@ impl ToSexpr for Text {
         list.push(effects);
         self.custom_properties.encode_into(&mut list, ctx)?;
         Ok(list.into())
-    }
-}
-
-/// The space between a text box's border and its text.
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
-pub struct Margins {
-    /// Left margin.
-    pub left: SchCoord,
-
-    /// Top margin.
-    pub top: SchCoord,
-
-    /// Right margin.
-    pub right: SchCoord,
-
-    /// Bottom margin.
-    pub bottom: SchCoord,
-}
-
-impl Margins {
-    /// The same margin on every side.
-    pub const fn uniform(margin: SchCoord) -> Self {
-        Self { left: margin, top: margin, right: margin, bottom: margin }
     }
 }
 
