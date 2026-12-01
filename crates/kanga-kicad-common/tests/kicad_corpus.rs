@@ -7,8 +7,8 @@
 
 use {
     kanga_kicad_common::{
-        BOARD_VERSION, Fill, MIN_BOARD_VERSION, MIN_SCHEMATIC_VERSION, Paper, PcbCoord, Property,
-        SCHEMATIC_VERSION, SchCoord, Stroke, TextEffects, TitleBlock, Uuid,
+        BOARD_VERSION, EmbeddedFiles, Fill, MIN_BOARD_VERSION, MIN_SCHEMATIC_VERSION, Paper,
+        PcbCoord, Property, SCHEMATIC_VERSION, SchCoord, Stroke, TextEffects, TitleBlock, Uuid,
     },
     kanga_kicad_sexpr::{
         Context, FileFormat, FormatMode, FromSexpr, List, ListDecoder, ToSexpr, Value,
@@ -164,6 +164,7 @@ fn visit(
         "property" if !board => Some(("property", Property::check(value, ctx))),
         "paper" => Some(("paper", Paper::check(value, ctx))),
         "uuid" => Some(("uuid", check_uuid(value, ctx))),
+        "embedded_files" => Some(("embedded_files", EmbeddedFiles::check(value, ctx))),
 
         // KiCad does not write an empty title block, so there is nothing to compare one to.
         "title_block" => Some(("title_block", TitleBlock::check(value, ctx))),

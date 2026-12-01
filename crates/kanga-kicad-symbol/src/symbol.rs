@@ -5,7 +5,7 @@ use {
         DrawItem,
         escape::{escape_filter, unescape},
     },
-    kanga_kicad_common::{Property, SchCoord},
+    kanga_kicad_common::{EmbeddedFiles, Property, SchCoord},
     kanga_kicad_sexpr::{
         Atom, AtomKind, Context, DecodeError, EncodeError, Entry, FileFormat, FromSexpr, List,
         ListDecoder, ToSexpr, Value, pair,
@@ -193,8 +193,8 @@ pub struct Symbol {
     /// Whether fonts used by the symbol are embedded in it.
     pub embedded_fonts: bool,
 
-    /// Embedded files, kept as written: `(embedded_files ...)`.
-    pub embedded_files: Option<Value>,
+    /// Embedded files: `(embedded_files ...)`, written when there are any.
+    pub embedded_files: EmbeddedFiles,
 }
 
 impl Symbol {
@@ -225,7 +225,7 @@ impl Symbol {
             pin_maps: Vec::new(),
             units: Vec::new(),
             embedded_fonts: false,
-            embedded_files: None,
+            embedded_files: EmbeddedFiles::default(),
         }
     }
 
@@ -322,7 +322,9 @@ impl FromSexpr for Symbol {
                 "extends" => symbol.extends = Some(unescape_slash(child.single(ctx)?)),
                 "symbol" => symbol.units.push(decode_unit(child, &symbol.name, ctx)?),
                 "embedded_fonts" => symbol.embedded_fonts = child.single(ctx)?,
-                "embedded_files" => symbol.embedded_files = Some(child.value().clone()),
+                "embedded_files" => {
+                    symbol.embedded_files = EmbeddedFiles::from_sexpr(child.value(), ctx)?
+                }
 
                 // Items outside a unit belong to unit 1, body style 1.
                 head if DrawItem::HEADS.contains(&head) => {
@@ -674,8 +676,8 @@ impl ToSexpr for Symbol {
 
         list.push(pair("embedded_fonts", &self.embedded_fonts, ctx)?);
 
-        if let Some(files) = &self.embedded_files {
-            list.push(files.clone());
+        if !self.embedded_files.is_empty() {
+            list.push(self.embedded_files.to_sexpr(ctx)?);
         }
 
         Ok(list.into())
