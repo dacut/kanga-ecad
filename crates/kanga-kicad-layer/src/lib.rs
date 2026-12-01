@@ -414,7 +414,8 @@ impl LayerSet {
             let board = Self::copper(copper_layers);
             let copper = self & board;
 
-            if copper == board {
+            // With no copper layers, every set would match the board's (empty) copper.
+            if !board.is_empty() && copper == board {
                 names.push("*.Cu".to_owned());
                 rest = rest - Self::ALL_COPPER;
             } else if copper == Self::FRONT_AND_BACK_COPPER {
@@ -631,6 +632,12 @@ mod tests {
         assert_eq!(names(four), ["F.Cu", "B.Cu", "In1.Cu", "In2.Cu"]);
         assert_eq!(both.names_for_board(2, false, true), ["*.Cu"]);
         assert_eq!(both.names_for_board(4, false, true), ["F&B.Cu"]);
+
+        // A board without copper layers gets no copper wildcard.
+        assert!(LayerSet::EMPTY.names_for_board(0, false, false).is_empty());
+        let silk = LayerSet::of(&[Layer::F_SILKS]);
+        assert_eq!(silk.names_for_board(0, false, true), ["F.SilkS"]);
+        assert_eq!(both.names_for_board(0, false, false), ["F.Cu", "B.Cu"]);
 
         let decoded = LayerSet::decode_names(
             parse("(layers \"*.Cu\" F.Mask)").unwrap().as_list().unwrap().args(),

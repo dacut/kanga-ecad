@@ -458,10 +458,13 @@ impl FromSexpr for Dimension {
 
         dim.locked |= locked_before;
 
-        if let Some(mut text) = text {
-            (text.layer, text.uuid, text.locked) = (dim.layer, dim.uuid, dim.locked);
+        // The text carries the dimension's identity, as it is written, whether or not the file had
+        // any.
+        if let Some(text) = text {
             dim.text = text;
         }
+
+        (dim.text.layer, dim.text.uuid, dim.text.locked) = (dim.layer, dim.uuid, dim.locked);
 
         Ok(dim)
     }
@@ -666,6 +669,17 @@ mod tests {
                    (at 0 0 0)))";
         let dim = decode(src, &FOOTPRINT);
         assert_eq!((dim.layer, dim.locked), (Layer::F_FAB, true));
+    }
+
+    #[test]
+    fn text_identity_without_text_is_stable() {
+        let src = "(dimension locked (type aligned) (layer \"F.Fab\") (uuid \
+                   \"11111111-1111-1111-1111-111111111111\") (pts (xy 0 0) (xy 1 0)))";
+        let dim = decode(src, &BOARD);
+        assert_eq!((dim.text.layer, dim.text.uuid, dim.text.locked), (dim.layer, dim.uuid, true));
+
+        let written = dim.to_sexpr(&BOARD).unwrap();
+        assert_eq!(Dimension::from_sexpr(&written, &BOARD).unwrap(), dim);
     }
 
     #[test]
