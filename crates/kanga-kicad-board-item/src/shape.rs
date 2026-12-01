@@ -443,7 +443,13 @@ impl FromSexpr for Shape {
 
         match &mut geometry {
             ShapeGeometry::Rect { start, end, corner_radius: radius } => {
-                *radius = corner_radius;
+                // KiCad's `EDA_SHAPE::SetCornerRadius`: from zero to half the shorter side.
+                let width = (end.x.to_i64() - start.x.to_i64()).abs();
+                let height = (end.y.to_i64() - start.y.to_i64()).abs();
+                let max_radius = width.min(height) / 2;
+                *radius = PcbCoord(
+                    i32::try_from(corner_radius.to_i64().clamp(0, max_radius)).unwrap_or(i32::MAX),
+                );
 
                 // KiCad normalizes rectangles on boards, but not in footprints.
                 if !in_footprint(ctx) {

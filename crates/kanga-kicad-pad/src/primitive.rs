@@ -247,7 +247,17 @@ mod tests {
         assert!(!hatched.filled);
         assert_eq!(hatched.width, DEFAULT_LINE_WIDTH);
 
-        for primitive in [bbox, hatched] {
+        // Corner radii are clamped from zero to half the shorter side, as KiCad does.
+        let negative = decode("(gr_rect (start 0 0) (end 2 1) (radius -0.1) (width 0.1))").unwrap();
+        let large = decode("(gr_rect (start 0 0) (end 2 1) (radius 3) (width 0.1))").unwrap();
+        let radius = |primitive: &PadPrimitive| match primitive.geometry {
+            ShapeGeometry::Rect { corner_radius, .. } => corner_radius,
+            _ => panic!("not a rectangle"),
+        };
+        assert_eq!(radius(&negative), PcbCoord::ZERO);
+        assert_eq!(radius(&large), PcbCoord::from_mm(0.5));
+
+        for primitive in [bbox, hatched, negative, large] {
             let written = primitive.to_sexpr(&FOOTPRINT).unwrap();
             assert_eq!(PadPrimitive::from_sexpr(&written, &FOOTPRINT).unwrap(), primitive);
         }

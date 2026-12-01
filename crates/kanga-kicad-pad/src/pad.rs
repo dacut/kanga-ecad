@@ -840,8 +840,13 @@ impl Pad {
         let shape = layer.shape.unwrap_or(self.shape);
 
         if shape == PadShape::ChamferedRect {
-            layer.chamfer_ratio = layer.chamfer_ratio.or(Some(self.chamfer_ratio));
-            layer.chamfers = layer.chamfers.or(Some(self.chamfers));
+            let ratio = *layer.chamfer_ratio.get_or_insert(self.chamfer_ratio);
+            let chamfers = *layer.chamfers.get_or_insert(self.chamfers);
+
+            // The chamfers written for the layer make it chamfered when read back.
+            if ratio > 0.0 || !chamfers.is_empty() {
+                layer.shape = Some(PadShape::ChamferedRect);
+            }
         } else {
             layer.chamfer_ratio = None;
             layer.chamfers = None;
@@ -1562,6 +1567,16 @@ mod tests {
         assert_eq!(back.roundrect_ratio, Some(0.1));
         let inner = &stack.layers[&PadstackLayerId::Copper(Layer::inner_copper(1).unwrap())];
         assert_eq!((inner.shape, inner.chamfer_ratio), (Some(PadShape::RoundRect), None));
+        written(&pad);
+
+        // A layer that inherits a chamfered shape is chamfered, as its written chamfers read.
+        let pad = decode(
+            "(pad \"1\" smd roundrect (size 1 1) (layers \"F.Cu\") (chamfer_ratio 0.3) (chamfer \
+             top_left) (padstack (mode custom) (layer \"B.Cu\" (size 2 2))))",
+        );
+        assert_eq!(pad.shape, PadShape::ChamferedRect);
+        let back = &pad.padstack.as_ref().unwrap().layers[&PadstackLayerId::Copper(Layer::B_CU)];
+        assert_eq!((back.shape, back.chamfer_ratio), (Some(PadShape::ChamferedRect), Some(0.3)));
         written(&pad);
 
         // A custom layer gets the pad's anchor and primitives.
