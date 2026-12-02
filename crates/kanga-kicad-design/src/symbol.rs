@@ -342,11 +342,14 @@ fn compose_references(
 }
 
 /// The name of the symbol's unit in its reference (KiCad's `SCH_SYMBOL::SubReference`): the
-/// unit's display name if the definition gives one, else from the project's settings.
+/// unit's display name if the definition gives one (the last, if its body styles give several),
+/// else from the project's settings.
 fn unit_name(symbol: &DesignSymbol<'_>, naming: &UnitNaming) -> String {
+    // KiCad keeps one name per unit, so a later body style's name replaces an earlier one's.
     let display_name = symbol.lib_symbol.and_then(|lib| {
         lib.units
             .iter()
+            .rev()
             .filter(|unit| i64::from(unit.unit) == i64::from(symbol.unit))
             .find_map(|unit| unit.display_name.as_deref())
     });

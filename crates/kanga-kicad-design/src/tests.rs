@@ -36,8 +36,10 @@ const LIB_SYMBOLS: &str = r##"(lib_symbols
         (symbol "Dual2_2_1" (pin input line (at 0 0 0) (length 1.27) (name "B") (number "2"))))
     (symbol "Amp:Single" (property "Reference" "U") (property "Value" "Single")
         (symbol "Single_1_1" (pin input line (at 0 0 0) (length 1.27) (name "A") (number "1"))))
-    (symbol "Amp:Named" (property "Reference" "U") (property "Value" "Named")
+    (symbol "Amp:Named" (body_styles demorgan) (property "Reference" "U") (property "Value" "Named")
         (symbol "Named_1_1" (unit_name "Left")
+            (pin input line (at 0 0 0) (length 1.27) (name "A") (number "1")))
+        (symbol "Named_1_2" (unit_name "Right")
             (pin input line (at 0 0 0) (length 1.27) (name "A") (number "1")))
         (symbol "Named_2_1" (pin input line (at 0 0 0) (length 1.27) (name "B") (number "2"))))
     (symbol "power:GND" (power) (property "Reference" "#PWR") (property "Value" "GND")
@@ -259,7 +261,8 @@ fn unit_naming() {
     let design = Design::new(&project, &DesignOptions::default());
 
     let names: Vec<&str> = design.symbols.iter().map(|s| s.unit_reference.as_str()).collect();
-    assert_eq!(names, ["U1.2", "U2.Left"]);
+    // Unit 1 is named in both body styles; the last name wins, as in KiCad.
+    assert_eq!(names, ["U1.2", "U2.Right"]);
 }
 
 #[test]
