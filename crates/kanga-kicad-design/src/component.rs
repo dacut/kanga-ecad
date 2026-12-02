@@ -54,7 +54,8 @@ impl Component {
 /// Groups `symbols` into components, as KiCad's netlist exporters do.
 ///
 /// Symbols whose definition is missing and those whose reference starts with `#` are left out.
-/// The units of a symbol with several units are grouped by reference, unless it ends in `?`.
+/// The units of a symbol with several units are grouped by reference, unless they are
+/// unannotated (their reference, before any sheet suffix, ends in `?`).
 /// Components are ordered by the first sheet use one of their units is on, then by reference
 /// (KiCad's `StrNumCmp`, ignoring case).
 pub(crate) fn group_components(symbols: &[DesignSymbol<'_>]) -> Vec<Component> {
@@ -66,7 +67,8 @@ pub(crate) fn group_components(symbols: &[DesignSymbol<'_>]) -> Vec<Component> {
             continue;
         }
 
-        let shared = symbol.unit_count() > 1 && !symbol.reference.ends_with('?');
+        // A sheet's suffix may end in `?` too; only the reference itself marks it unannotated.
+        let shared = symbol.unit_count() > 1 && !symbol.base_reference.ends_with('?');
 
         match by_reference.get(symbol.reference.as_str()).filter(|_| shared) {
             Some(&group) => groups[group].push(index),

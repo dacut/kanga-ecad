@@ -482,6 +482,30 @@ fn package_spread_over_sheets() {
     assert_eq!(design.components[0].units, [0, 1]);
 }
 
+#[test]
+fn suffix_ending_in_a_question_mark() {
+    // The units of U1 are annotated, though the sheet's suffix makes their reference end in `?`.
+    let unit = |id: u64, unit: u32| {
+        symbol(
+            id,
+            "Amp:Dual",
+            &[("Reference", "U1"), ("Value", "TL072")],
+            "",
+            &[(&a(), "U1", unit, "")],
+        )
+    };
+    let root = sheet_file(0xa, 10, "A", "a.kicad_sch", "_?", "2") + root_pages();
+    let project = project(&[
+        ("demo.kicad_sch", schematic(1, &root)),
+        ("a.kicad_sch", schematic(2, &(unit(0x10, 1) + &unit(0x11, 2)))),
+    ]);
+    let design = Design::new(&project, &DesignOptions::default());
+
+    assert_eq!(design.symbols[0].reference, "U1_?");
+    assert_eq!(references(&design), ["U1_?"]);
+    assert_eq!(design.components[0].units, [0, 1]);
+}
+
 fn sheet_file(id: u64, x: u32, name: &str, file: &str, suffix: &str, page: &str) -> String {
     format!(
         "(sheet (at {x} 10) (size 20 20) (uuid \"{}\")
