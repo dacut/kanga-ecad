@@ -865,7 +865,13 @@ impl Footprint {
             FootprintTextKind::Reference => 0,
             FootprintTextKind::Value => 1,
             FootprintTextKind::User if text.hidden => {
-                let name = format!("Field{}", self.fields.len());
+                // KiCad names the field after the number of fields, even when a field already has
+                // that name; the next unused number is taken here, so that neither field is lost
+                // when the footprint is read again.
+                let name = (self.fields.len()..)
+                    .map(|n| format!("Field{n}"))
+                    .find(|name| self.field(name).is_none())
+                    .unwrap_or_default();
                 self.fields.push(Field { name, text });
                 return Ok(());
             }
@@ -1495,6 +1501,45 @@ mod tests {
         let value = parse("(footprint \"R\" (clearance 0))").unwrap();
         let footprint = Footprint::from_sexpr(&value, &Context::default()).unwrap();
         assert_eq!(footprint.clearance, Some(PcbCoord::ZERO));
+
+        // Hidden text takes a field name that is not already used.
+        let footprint = decode_at(
+            "(footprint \"R\" (property \"Field5\" \"mine\") (fp_text user \"secret\" (at 0 0) \
+             (layer \"F.Fab\") hide (effects (font (size 1 1)))))",
+            20221018,
+        );
+        assert_eq!(footprint.field("Field5").unwrap().text.text, "mine");
+        assert_eq!(footprint.field("Field6").unwrap().text.text, "secret");
+        written(&footprint);
+
+        // Normalized angles are kept as they are written.
+        let footprint = decode_at(
+            "(footprint \"R\" (at 0 0 270.1) (property \"Reference\" \"R1\" (at 0 0 -359.9) \
+             (layer \"F.SilkS\") (effects (font (size 1 1)))))",
+            20221018,
+        );
+        assert_eq!(footprint.orientation, Angle(-89.9));
+        assert_eq!(footprint.field(REFERENCE_FIELD).unwrap().text.angle, Angle(0.1));
+        written(&footprint);
+    }
+
+    /// Drawings are written as footprint items whatever the context's format.
+    #[test]
+    fn drawings_outside_footprints() {
+        let footprint = decode(
+            "(footprint \"R\" (fp_line (start 0 0) (end 1 0) (stroke (width 0.1) (type solid)) \
+             (layer \"F.SilkS\")) (fp_text user \"x\" (at 0 0) (layer \"F.SilkS\") (effects \
+             (font (size 1 1)))))",
+        );
+        let heads: Vec<_> = footprint
+            .drawings
+            .iter()
+            .map(|drawing| {
+                let value = drawing.to_sexpr(&Context::default()).unwrap();
+                value.as_list().unwrap().head().unwrap().to_owned()
+            })
+            .collect();
+        assert_eq!(heads, ["fp_line", "fp_text"]);
     }
 
     #[test]

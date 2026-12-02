@@ -1,6 +1,9 @@
 //! Angle normalization and the footprint transform, as KiCad computes them.
 
-use kanga_kicad_common::{Angle, PcbCoord, PcbPoint};
+use {
+    kanga_kicad_common::{Angle, PcbCoord, PcbPoint},
+    kanga_kicad_sexpr::number::format_general,
+};
 
 /// Brings an angle in degrees within two periods of zero, as KiCad's `foldToTwoPeriods` does;
 /// angles that are not finite become zero.
@@ -14,9 +17,9 @@ fn fold(degrees: f64, period: f64) -> f64 {
     }
 }
 
-/// The angle in `[0, 360)`, as KiCad's `EDA_ANGLE::Normalize` gives it.
-pub(crate) fn normalize_360(angle: Angle) -> Angle {
-    let mut degrees = fold(angle.0, 360.0);
+/// The degrees in `[0, 360)`, as KiCad's `EDA_ANGLE::Normalize` gives them.
+fn to_360(degrees: f64) -> f64 {
+    let mut degrees = fold(degrees, 360.0);
 
     while degrees < 0.0 {
         degrees += 360.0;
@@ -26,12 +29,12 @@ pub(crate) fn normalize_360(angle: Angle) -> Angle {
         degrees -= 360.0;
     }
 
-    Angle(degrees)
+    degrees
 }
 
-/// The angle in `(-180, 180]`, as KiCad's `EDA_ANGLE::Normalize180` gives it.
-pub(crate) fn normalize_180(angle: Angle) -> Angle {
-    let mut degrees = fold(angle.0, 360.0);
+/// The degrees in `(-180, 180]`, as KiCad's `EDA_ANGLE::Normalize180` gives them.
+fn to_180(degrees: f64) -> f64 {
+    let mut degrees = fold(degrees, 360.0);
 
     while degrees <= -180.0 {
         degrees += 360.0;
@@ -41,13 +44,33 @@ pub(crate) fn normalize_180(angle: Angle) -> Angle {
         degrees -= 360.0;
     }
 
-    Angle(degrees)
+    degrees
+}
+
+/// The degrees as an angle is written, with ten significant digits.
+fn as_written(degrees: f64) -> f64 {
+    format_general(degrees, 10).ok().and_then(|text| text.parse().ok()).unwrap_or(degrees)
+}
+
+/// The angle in `[0, 360)`, as KiCad's `EDA_ANGLE::Normalize` gives it, as it is written.
+///
+/// Normalizing can leave digits that are not written (`-359.9` becomes
+/// `0.10000000000002274`), so the result is rounded as it is written, and normalized again in
+/// case that rounding reached 360°. What is written then reads back the same.
+pub(crate) fn normalize_360(angle: Angle) -> Angle {
+    Angle(to_360(as_written(to_360(angle.0))))
+}
+
+/// The angle in `(-180, 180]`, as KiCad's `EDA_ANGLE::Normalize180` gives it, as it is written;
+/// see [`normalize_360`].
+pub(crate) fn normalize_180(angle: Angle) -> Angle {
+    Angle(to_180(as_written(to_180(angle.0))))
 }
 
 /// Rotates a point about the origin as KiCad's `RotatePoint` does for floating-point values,
 /// exactly for multiples of 90°.
 fn rotate(x: f64, y: f64, angle: Angle) -> (f64, f64) {
-    let degrees = normalize_360(angle).0;
+    let degrees = to_360(angle.0);
 
     if degrees == 0.0 {
         (x, y)
@@ -100,6 +123,12 @@ mod tests {
         assert_eq!(normalize_180(Angle(270.0)), Angle(-90.0));
         assert_eq!(normalize_180(Angle(-180.0)), Angle(180.0));
         assert_eq!(normalize_180(Angle(180.0)), Angle(180.0));
+
+        // Rounded as written, staying in range.
+        assert_eq!(normalize_360(Angle(-359.9)), Angle(0.1));
+        assert_eq!(normalize_360(Angle(-1e-11)), Angle(0.0));
+        assert_eq!(normalize_180(Angle(270.1)), Angle(-89.9));
+        assert_eq!(normalize_180(Angle(-179.99999999999)), Angle(180.0));
     }
 
     #[test]

@@ -89,7 +89,7 @@ impl Model3D {
             match child.head() {
                 // Before KiCad 5, the offset was in inches.
                 "at" => model.offset = decode_xyz(child, ctx)?.map(|inches| inches * 25.4),
-                "opacity" => model.opacity = child.single(ctx)?,
+                "opacity" => model.opacity = as_written(child.single(ctx)?),
                 "offset" => model.offset = decode_xyz(child, ctx)?,
                 "scale" => model.scale = decode_xyz(child, ctx)?,
                 "rotate" => model.rotation = decode_xyz(child, ctx)?,
@@ -99,6 +99,12 @@ impl Model3D {
 
         Ok(model)
     }
+}
+
+/// The opacity as KiCad writes it, with four decimal places, so that what is written reads back
+/// the same.
+fn as_written(opacity: f64) -> f64 {
+    if opacity.is_finite() { format!("{opacity:.4}").parse().unwrap_or(opacity) } else { opacity }
 }
 
 /// Writes `(model "file" ...)` as KiCad's footprint writer does.
@@ -386,6 +392,14 @@ mod tests {
             "(model \"x\" (offset (xyz 0 0 0)) (scale (xyz 1 1 1)) (rotate (xyz 0 0 0)))"
         );
         assert!(body.is_none());
+
+        // The opacity is kept as it is written.
+        let opacity = |text: &str| {
+            let src = format!("(model x.wrl (opacity {text}))");
+            decode_model(&parse(&src).unwrap(), &mut None, &CTX).unwrap().unwrap().opacity
+        };
+        assert_eq!(opacity("0.123456"), 0.1235);
+        assert_eq!(opacity("0.999999"), 1.0);
     }
 
     #[test]

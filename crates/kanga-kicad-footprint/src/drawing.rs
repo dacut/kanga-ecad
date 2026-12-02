@@ -3,7 +3,7 @@
 use {
     kanga_kicad_board_item::{Barcode, Dimension, ReferenceImage, Shape, Table, Text, TextBox},
     kanga_kicad_common::Uuid,
-    kanga_kicad_sexpr::{Context, DecodeError, EncodeError, FromSexpr, ToSexpr, Value},
+    kanga_kicad_sexpr::{Context, DecodeError, EncodeError, FileFormat, FromSexpr, ToSexpr, Value},
 };
 
 /// A graphic item of a footprint (one of KiCad's footprint "drawings").
@@ -69,9 +69,12 @@ impl Drawing {
     }
 }
 
-/// Writes the item as it is written in a footprint.
+/// Writes the item as it is written in a footprint (`fp_line` rather than `gr_line`, and so on),
+/// whatever the format of `ctx`.
 impl ToSexpr for Drawing {
     fn to_sexpr(&self, ctx: &Context) -> Result<Value, EncodeError> {
+        let ctx = &ctx.with_format(FileFormat::Footprint);
+
         match self {
             Self::Shape(item) => item.to_sexpr(ctx),
             Self::Text(item) => item.to_sexpr(ctx),
