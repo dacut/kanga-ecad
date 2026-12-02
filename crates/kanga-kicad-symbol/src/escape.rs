@@ -8,7 +8,13 @@ const MAX_DEPTH: usize = 32;
 /// Replaces escape tokens such as `{slash}` and `{space}` with the characters they stand for, as
 /// KiCad's `UnescapeString` does. Unknown tokens, and tokens directly after `$`, `~`, `^`, or `_`
 /// (variable references and text markup), are kept.
-pub(crate) fn unescape(source: &str) -> String {
+///
+/// ```
+/// use kanga_kicad_symbol::unescape;
+///
+/// assert_eq!(unescape("A{slash}B{space}${X}"), "A/B ${X}");
+/// ```
+pub fn unescape(source: &str) -> String {
     unescape_at_depth(source, 0)
 }
 

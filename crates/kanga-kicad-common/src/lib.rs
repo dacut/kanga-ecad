@@ -43,6 +43,7 @@ mod fill;
 mod line_ending;
 mod paper;
 mod property;
+mod strings;
 mod stroke;
 mod text;
 mod title_block;
@@ -58,6 +59,7 @@ pub use {
     line_ending::{LineEnding, LineEndingStyle},
     paper::{Paper, PaperSize},
     property::{CustomProperties, Property},
+    strings::str_num_cmp,
     stroke::{LineStyle, Stroke},
     text::{Font, HorizontalAlign, Justify, Margins, TextEffects, TextSize, VerticalAlign},
     title_block::{COMMENT_COUNT, TitleBlock},

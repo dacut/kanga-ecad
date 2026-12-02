@@ -1,6 +1,6 @@
 //! The sheet hierarchy and its ordering.
 
-use {kanga_kicad_schematic::InstancePath, std::cmp::Ordering};
+use {kanga_kicad_common::str_num_cmp, kanga_kicad_schematic::InstancePath, std::cmp::Ordering};
 
 /// One use of a schematic file in the hierarchy (KiCad's `SCH_SHEET_PATH`).
 ///
@@ -28,7 +28,7 @@ pub struct SheetPath {
 
 /// Removes a leading nil UUID, which stands for KiCad's virtual root above the top-level sheets
 /// (KiCad's `SCHEMATIC::NormalizeInstancePath`).
-pub(crate) fn strip_virtual_root(path: &InstancePath) -> InstancePath {
+pub fn strip_virtual_root(path: &InstancePath) -> InstancePath {
     match path.0.split_first() {
         Some((first, rest)) if first.is_nil() => InstancePath(rest.to_vec()),
         _ => path.clone(),
@@ -59,64 +59,7 @@ pub fn compare_page_numbers(a: &str, b: &str) -> Ordering {
         (Ok(x), Ok(y)) => x.cmp(&y),
         (Ok(_), Err(_)) => Ordering::Less,
         (Err(_), Ok(_)) => Ordering::Greater,
-        (Err(_), Err(_)) => natural_compare(a, b),
-    }
-}
-
-/// KiCad's `StrNumCmp` (case-sensitive): runs of digits compare as numbers.
-///
-/// This follows KiCad's quirk of also skipping the character after a run of digits once the
-/// numbers are equal and that character has been compared.
-fn natural_compare(a: &str, b: &str) -> Ordering {
-    let a: Vec<char> = a.chars().collect();
-    let b: Vec<char> = b.chars().collect();
-    let (mut i, mut j) = (0, 0);
-
-    while i < a.len() && j < b.len() {
-        let (mut c1, mut c2) = (a[i], b[j]);
-
-        if c1.is_ascii_digit() && c2.is_ascii_digit() {
-            let read_number = |chars: &[char], pos: &mut usize| {
-                let mut n: i32 = 0;
-
-                while *pos < chars.len() && chars[*pos].is_ascii_digit() {
-                    n = n.wrapping_mul(10).wrapping_add(chars[*pos] as i32 - '0' as i32);
-                    *pos += 1;
-                }
-
-                n
-            };
-
-            let n1 = read_number(&a, &mut i);
-            let n2 = read_number(&b, &mut j);
-
-            match n1.cmp(&n2) {
-                Ordering::Equal => {}
-                other => return other,
-            }
-
-            c1 = a.get(i).copied().unwrap_or('\0');
-            c2 = b.get(j).copied().unwrap_or('\0');
-        }
-
-        match c1.cmp(&c2) {
-            Ordering::Equal => {}
-            other => return other,
-        }
-
-        if i < a.len() {
-            i += 1;
-        }
-
-        if j < b.len() {
-            j += 1;
-        }
-    }
-
-    match (i < a.len(), j < b.len()) {
-        (false, true) => Ordering::Less,
-        (true, false) => Ordering::Greater,
-        _ => Ordering::Equal,
+        (Err(_), Err(_)) => str_num_cmp(a, b, false),
     }
 }
 

@@ -1,0 +1,628 @@
+//! Resolving small designs held in memory.
+
+use {
+    super::*,
+    kanga_kicad_common::Uuid,
+    kanga_kicad_project::{LoadOptions, MemoryFiles},
+    kanga_kicad_schematic::InstancePath,
+};
+
+/// A UUID ending in `n`.
+fn u(n: u64) -> String {
+    format!("00000000-0000-0000-0000-{n:012x}")
+}
+
+fn uuid(n: u64) -> Uuid {
+    u(n).parse().unwrap()
+}
+
+fn path(steps: &[u64]) -> InstancePath {
+    InstancePath(steps.iter().map(|&n| uuid(n)).collect())
+}
+
+/// `(lib_symbols ...)` with a resistor (`Device:R`), a two-unit op amp (`Amp:Dual`), its
+/// replacement (`Amp:Dual2`, the same pins), an incompatible one (`Amp:Single`), and a power
+/// symbol (`power:GND`).
+const LIB_SYMBOLS: &str = r##"(lib_symbols
+    (symbol "Device:R" (property "Reference" "R") (property "Value" "R")
+        (symbol "R_1_1" (pin passive line (at 0 3.81 270) (length 1.27) (name "~") (number "1"))))
+    (symbol "Amp:Dual" (property "Reference" "U") (property "Value" "Dual")
+        (property "Footprint" "Lib:SO8")
+        (symbol "Dual_1_1" (pin input line (at 0 0 0) (length 1.27) (name "A") (number "1")))
+        (symbol "Dual_2_1" (pin input line (at 0 0 0) (length 1.27) (name "B") (number "2"))))
+    (symbol "Amp:Dual2" (property "Reference" "U") (property "Value" "Dual2")
+        (property "Footprint" "Lib:SO8-EP") (property "MPN" "D2")
+        (symbol "Dual2_1_1" (pin input line (at 0 0 0) (length 1.27) (name "A") (number "1")))
+        (symbol "Dual2_2_1" (pin input line (at 0 0 0) (length 1.27) (name "B") (number "2"))))
+    (symbol "Amp:Single" (property "Reference" "U") (property "Value" "Single")
+        (symbol "Single_1_1" (pin input line (at 0 0 0) (length 1.27) (name "A") (number "1"))))
+    (symbol "Amp:Named" (body_styles demorgan) (property "Reference" "U") (property "Value" "Named")
+        (symbol "Named_1_1" (unit_name "Left")
+            (pin input line (at 0 0 0) (length 1.27) (name "A") (number "1")))
+        (symbol "Named_1_2" (unit_name "Right")
+            (pin input line (at 0 0 0) (length 1.27) (name "A") (number "1")))
+        (symbol "Named_2_1" (pin input line (at 0 0 0) (length 1.27) (name "B") (number "2"))))
+    (symbol "power:GND" (power) (property "Reference" "#PWR") (property "Value" "GND")
+        (symbol "GND_1_1" (pin power_in line (at 0 0 0) (length 0) (name "~") (number "1")))))"##;
+
+fn schematic(id: u64, body: &str) -> String {
+    format!(
+        "(kicad_sch (version 20261123) (generator \"eeschema\") (uuid \"{}\") (paper \"A4\")\n\
+         {LIB_SYMBOLS}\n{body})",
+        u(id)
+    )
+}
+
+/// A sheet box at (`x`, 10) using `file`, with `extra` attributes and instances
+/// `(path, page, variants)` in project `demo`.
+fn sheet(
+    id: u64,
+    x: u32,
+    name: &str,
+    file: &str,
+    extra: &str,
+    instances: &[(&str, &str, &str)],
+) -> String {
+    let instances: String = instances
+        .iter()
+        .map(|(path, page, variants)| format!("(path \"{path}\" (page \"{page}\") {variants})"))
+        .collect();
+
+    format!(
+        "(sheet (at {x} 10) (size 20 20) {extra} (uuid \"{}\")
+            (property \"Sheetname\" \"{name}\") (property \"Sheetfile\" \"{file}\")
+            (instances (project \"demo\" {instances})))\n",
+        u(id),
+    )
+}
+
+/// A placed `lib_id` symbol with `fields` (`(name value)`), `extra` attributes, and instances
+/// `(path, reference, unit, variants)` in project `demo`.
+fn symbol(
+    id: u64,
+    lib_id: &str,
+    fields: &[(&str, &str)],
+    extra: &str,
+    instances: &[(&str, &str, u32, &str)],
+) -> String {
+    let fields: String =
+        fields.iter().map(|(name, value)| format!("(property \"{name}\" \"{value}\")")).collect();
+    let instances: String = instances
+        .iter()
+        .map(|(path, reference, unit, variants)| {
+            format!("(path \"{path}\" (reference \"{reference}\") (unit {unit}) {variants})")
+        })
+        .collect();
+
+    format!(
+        "(symbol (lib_id \"{lib_id}\") (at 50 50 0) (unit 1) {extra} (uuid \"{}\") {fields}
+            (instances (project \"demo\" {instances})))\n",
+        u(id)
+    )
+}
+
+fn root_pages() -> &'static str {
+    "(sheet_instances (path \"/\" (page \"1\")))"
+}
+
+fn project(files: &[(&str, String)]) -> Project {
+    let mut memory = MemoryFiles::new();
+
+    for (name, text) in files {
+        memory.insert(*name, text.clone());
+    }
+
+    if !files.iter().any(|(name, _)| *name == "demo.kicad_pro") {
+        memory.insert("demo.kicad_pro", "{}");
+    }
+
+    let project = Project::load(&memory, "demo.kicad_pro", &LoadOptions::default()).unwrap();
+    assert_eq!(project.problems, []);
+    project
+}
+
+/// The root at UUID 1, using `child.kicad_sch` (UUID 2) twice: sheet 0xa (page 2) and 0xb
+/// (page 3), with `extra_a` and `extra_b` on the sheet boxes and `variants_a`/`variants_b` on
+/// their instances.
+fn two_uses(child: &str, extra_a: &str, extra_b: &str, variants: (&str, &str)) -> Project {
+    let root = format!(
+        "{}{}{}",
+        sheet(
+            0xa,
+            10,
+            "A",
+            "child.kicad_sch",
+            extra_a,
+            &[(&format!("/{}", u(1)), "2", variants.0)]
+        ),
+        sheet(
+            0xb,
+            40,
+            "B",
+            "child.kicad_sch",
+            extra_b,
+            &[(&format!("/{}", u(1)), "3", variants.1)]
+        ),
+        root_pages(),
+    );
+
+    project(&[("demo.kicad_sch", schematic(1, &root)), ("child.kicad_sch", schematic(2, child))])
+}
+
+fn a() -> String {
+    format!("/{}/{}", u(1), u(0xa))
+}
+
+fn b() -> String {
+    format!("/{}/{}", u(1), u(0xb))
+}
+
+fn references(design: &Design<'_>) -> Vec<String> {
+    design.components.iter().map(|c| c.reference.clone()).collect()
+}
+
+#[test]
+fn reused_sheet() {
+    let child = symbol(
+        0x10,
+        "Device:R",
+        &[("Reference", "R1"), ("Value", "10k"), ("Footprint", "R:0603")],
+        "",
+        &[(&b(), "R2", 1, ""), (&a(), "R1", 1, "")],
+    );
+    let project = two_uses(&child, "", "", ("", ""));
+    let design = Design::new(&project, &DesignOptions::default());
+
+    let sheets: Vec<(&str, Option<usize>, i64)> =
+        design.sheets.iter().map(|s| (s.path.name.as_str(), s.parent, s.page_number)).collect();
+    assert_eq!(sheets, [("demo", None, 1), ("A", Some(0), 2), ("B", Some(0), 3)]);
+    assert!(design.sheets[0].sheet.is_none());
+    assert_eq!(design.sheets[1].sheet.map(|s| s.uuid), Some(uuid(0xa)));
+    assert_eq!(design.sheets[1].field("Sheetname"), Some("A"));
+
+    let uses: Vec<(&str, &InstancePath, usize)> =
+        design.symbols.iter().map(|s| (s.reference.as_str(), &s.path, s.sheet)).collect();
+    assert_eq!(uses, [("R1", &path(&[1, 0xa, 0x10]), 1), ("R2", &path(&[1, 0xb, 0x10]), 2)]);
+    assert_eq!(design.symbols[1].field("Reference"), Some("R2"));
+    assert_eq!(design.symbols[1].footprint(), "R:0603");
+    assert!(design.symbols.iter().all(|s| s.is_annotated() && !s.is_power()));
+
+    assert_eq!(references(&design), ["R1", "R2"]);
+    assert_eq!(design.component("R2").unwrap().units, [1]);
+    assert_eq!(design.symbols_on(2).count(), 1);
+}
+
+#[test]
+fn units_and_merged_fields() {
+    let root = format!(
+        "{}{}{}",
+        // Unit 2 is first in the file, and has the MPN; unit 1 has the value.
+        symbol(
+            0x11,
+            "Amp:Dual",
+            &[("Reference", "U1"), ("Value", ""), ("Footprint", "Lib:SO8"), ("MPN", "X1")],
+            "",
+            &[(&format!("/{}", u(1)), "U1", 2, "")],
+        ),
+        symbol(
+            0x10,
+            "Amp:Dual",
+            &[("Reference", "U1"), ("Value", "TL072"), ("Footprint", "Lib:SO8"), ("MPN", "")],
+            "",
+            &[(&format!("/{}", u(1)), "U1", 1, "")],
+        ),
+        root_pages(),
+    );
+
+    let project = project(&[("demo.kicad_sch", schematic(1, &root))]);
+    let design = Design::new(&project, &DesignOptions::default());
+
+    let units: Vec<(&str, &str, i32)> = design
+        .symbols
+        .iter()
+        .map(|s| (s.reference.as_str(), s.unit_reference.as_str(), s.unit))
+        .collect();
+    assert_eq!(units, [("U1", "U1B", 2), ("U1", "U1A", 1)]);
+
+    assert_eq!(design.components.len(), 1);
+    let component = &design.components[0];
+    assert_eq!(component.units, [1, 0]);
+    assert_eq!(component.value, "TL072");
+    assert_eq!(component.footprint, "Lib:SO8");
+    assert_eq!(component.field("MPN"), Some("X1"));
+    assert_eq!(component.field("Value"), Some("TL072"));
+    assert_eq!(design.units(component).map(|s| s.unit).collect::<Vec<_>>(), [1, 2]);
+}
+
+#[test]
+fn unit_naming() {
+    let root = format!(
+        "{}{}{}",
+        symbol(
+            0x10,
+            "Amp:Dual",
+            &[("Reference", "U1")],
+            "",
+            &[(&format!("/{}", u(1)), "U1", 2, "")]
+        ),
+        symbol(
+            0x11,
+            "Amp:Named",
+            &[("Reference", "U2")],
+            "",
+            &[(&format!("/{}", u(1)), "U2", 1, "")]
+        ),
+        root_pages(),
+    );
+
+    let pro = r#"{"schematic": {"subpart_id_separator": 46, "subpart_first_id": 49}}"#;
+    let project =
+        project(&[("demo.kicad_pro", pro.to_owned()), ("demo.kicad_sch", schematic(1, &root))]);
+    let design = Design::new(&project, &DesignOptions::default());
+
+    let names: Vec<&str> = design.symbols.iter().map(|s| s.unit_reference.as_str()).collect();
+    // Unit 1 is named in both body styles; the last name wins, as in KiCad.
+    assert_eq!(names, ["U1.2", "U2.Right"]);
+}
+
+#[test]
+fn attributes_from_sheets() {
+    let child = format!(
+        "{}{}",
+        symbol(
+            0x10,
+            "Device:R",
+            &[("Reference", "R1")],
+            "",
+            &[(&a(), "R1", 1, ""), (&b(), "R2", 1, "")]
+        ),
+        symbol(
+            0x11,
+            "Device:R",
+            &[("Reference", "R3")],
+            "(in_bom no) (on_board yes) (in_pos_files no)",
+            &[(&a(), "R3", 1, ""), (&b(), "R4", 1, "")],
+        ),
+    );
+    let project = two_uses(&child, "(dnp yes)", "(in_bom no) (exclude_from_sim yes)", ("", ""));
+    let design = Design::new(&project, &DesignOptions::default());
+
+    let dnp = Attributes { dnp: true, ..Attributes::default() };
+    let no_bom_sim =
+        Attributes { exclude_from_bom: true, exclude_from_sim: true, ..Attributes::default() };
+    assert_eq!(design.sheets[1].attributes, dnp);
+    assert_eq!(design.sheets[2].attributes, no_bom_sim);
+
+    let attributes: Vec<(&str, Attributes, Attributes)> = design
+        .symbols
+        .iter()
+        .map(|s| (s.reference.as_str(), s.own_attributes, s.attributes))
+        .collect();
+    let own = Attributes {
+        exclude_from_bom: true,
+        exclude_from_pos_files: true,
+        ..Attributes::default()
+    };
+
+    assert_eq!(
+        attributes,
+        [
+            ("R1", Attributes::default(), dnp),
+            ("R3", own, own.or(dnp)),
+            ("R2", Attributes::default(), no_bom_sim),
+            ("R4", own, own.or(no_bom_sim)),
+        ]
+    );
+}
+
+#[test]
+fn variants() {
+    let variant = r#"(variant (name "Lite") (dnp yes) (field (name "Value") (value "22k")))"#;
+    let swap = r#"(variant (name "Lite") (symbol_override "Amp:Dual2"))"#;
+    let bad_swap = r#"(variant (name "Lite") (symbol_override "Amp:Single"))"#;
+    let child = format!(
+        "{}{}",
+        symbol(
+            0x10,
+            "Device:R",
+            &[("Reference", "R1"), ("Value", "10k")],
+            "",
+            &[(&a(), "R1", 1, variant), (&b(), "R2", 1, "")],
+        ),
+        symbol(
+            0x11,
+            "Amp:Dual",
+            &[("Reference", "U1"), ("Value", "Dual"), ("Footprint", "Lib:SO8"), ("MPN", "")],
+            "",
+            &[(&a(), "U1", 1, swap), (&b(), "U2", 1, bad_swap)],
+        ),
+    );
+    let sheet_variant = r#"(variant (name "Lite") (in_bom no))"#;
+    let project = two_uses(&child, "", "", ("", sheet_variant));
+
+    let base = Design::new(&project, &DesignOptions::default());
+    let lite = Design::new(&project, &DesignOptions::default().variant("Lite"));
+    let summary = |design: &Design<'_>| -> Vec<(String, String, String, bool, bool)> {
+        design
+            .symbols
+            .iter()
+            .map(|s| {
+                (
+                    s.reference.clone(),
+                    s.value().to_owned(),
+                    s.footprint().to_owned(),
+                    s.attributes.dnp,
+                    s.attributes.exclude_from_bom,
+                )
+            })
+            .collect()
+    };
+
+    let row =
+        |r: &str, v: &str, f: &str, dnp, bom| (r.to_owned(), v.to_owned(), f.to_owned(), dnp, bom);
+    assert_eq!(
+        summary(&base),
+        [
+            row("R1", "10k", "", false, false),
+            row("U1", "Dual", "Lib:SO8", false, false),
+            row("R2", "10k", "", false, false),
+            row("U2", "Dual", "Lib:SO8", false, false),
+        ]
+    );
+
+    // Where the variant sets no value, the compatible replacement's non-empty fields replace the
+    // symbol's own; the incompatible replacement is ignored.
+    assert_eq!(
+        summary(&lite),
+        [
+            row("R1", "22k", "", true, false),
+            row("U1", "Dual2", "Lib:SO8-EP", false, false),
+            row("R2", "10k", "", false, true),
+            row("U2", "Dual", "Lib:SO8", false, true),
+        ]
+    );
+    assert_eq!(lite.symbols[1].field("MPN"), Some("D2"));
+    assert_eq!(lite.symbols[1].variant_lib_symbol.map(|s| s.name.as_str()), Some("Amp:Dual2"));
+    assert!(lite.symbols[3].variant_lib_symbol.is_none());
+    assert_eq!(lite.symbols[3].lib_symbol.map(|s| s.name.as_str()), Some("Amp:Dual"));
+}
+
+#[test]
+fn reference_suffixes() {
+    // Sheet A's suffix is literal; sheet B's refers to a field, which refers to another.
+    let suffix_a = r#"(property "Sheet reference suffix" "_A")"#;
+    let suffix_b =
+        r#"(property "Sheet reference suffix" "_${CH}") (property "CH" "${N}") (property "N" "B")"#;
+    let child = format!(
+        "{}{}",
+        symbol(
+            0x10,
+            "Device:R",
+            &[("Reference", "R1")],
+            "",
+            &[(&a(), "R1", 1, ""), (&b(), "R1", 1, "")]
+        ),
+        symbol(
+            0x11,
+            "Device:R",
+            &[("Reference", "R?")],
+            "",
+            &[(&a(), "R?", 1, ""), (&b(), "R?", 1, "")]
+        ),
+    );
+    let root = format!(
+        "{}{}{}",
+        sheet_with_fields(0xa, 10, "A", suffix_a, &[(&format!("/{}", u(1)), "2")]),
+        sheet_with_fields(0xb, 40, "B", suffix_b, &[(&format!("/{}", u(1)), "3")]),
+        root_pages(),
+    );
+    let project = project(&[
+        ("demo.kicad_sch", schematic(1, &root)),
+        ("child.kicad_sch", schematic(2, &child)),
+    ]);
+    let design = Design::new(&project, &DesignOptions::default());
+
+    let suffixes: Vec<&str> = design.sheets.iter().map(|s| s.ref_suffix.as_str()).collect();
+    assert_eq!(suffixes, ["", "_A", "_B"]);
+
+    let refs: Vec<(&str, &str)> =
+        design.symbols.iter().map(|s| (s.base_reference.as_str(), s.reference.as_str())).collect();
+    // Unannotated references get no suffix.
+    assert_eq!(refs, [("R1", "R1_A"), ("R?", "R?"), ("R1", "R1_B"), ("R?", "R?")]);
+    assert_eq!(references(&design), ["R1_A", "R?", "R1_B", "R?"]);
+}
+
+/// A sheet box using `child.kicad_sch` with extra fields after its mandatory ones.
+fn sheet_with_fields(
+    id: u64,
+    x: u32,
+    name: &str,
+    fields: &str,
+    instances: &[(&str, &str)],
+) -> String {
+    let instances: String = instances
+        .iter()
+        .map(|(path, page)| format!("(path \"{path}\" (page \"{page}\"))"))
+        .collect();
+
+    format!(
+        "(sheet (at {x} 10) (size 20 20) (uuid \"{}\")
+            (property \"Sheetname\" \"{name}\") (property \"Sheetfile\" \"child.kicad_sch\") {fields}
+            (instances (project \"demo\" {instances})))\n",
+        u(id)
+    )
+}
+
+#[test]
+fn package_spread_over_sheets() {
+    // U1's unit A is in sheet A (suffix _A, from a.kicad_sch) and unit B in sheet B (_B).
+    let unit = |id: u64, sheet: &str, unit: u32| {
+        symbol(
+            id,
+            "Amp:Dual",
+            &[("Reference", "U1"), ("Value", "TL072")],
+            "",
+            &[(sheet, "U1", unit, "")],
+        )
+    };
+    let root = format!(
+        "{}{}{}",
+        sheet_file(0xa, 10, "A", "a.kicad_sch", "_A", "2"),
+        sheet_file(0xb, 40, "B", "b.kicad_sch", "_B", "3"),
+        root_pages(),
+    );
+    let project = project(&[
+        ("demo.kicad_sch", schematic(1, &root)),
+        ("a.kicad_sch", schematic(2, &unit(0x10, &a(), 1))),
+        ("b.kicad_sch", schematic(3, &unit(0x11, &b(), 2))),
+    ]);
+    let design = Design::new(&project, &DesignOptions::default());
+
+    let refs: Vec<(&str, &str)> =
+        design.symbols.iter().map(|s| (s.reference.as_str(), s.unit_reference.as_str())).collect();
+    assert_eq!(refs, [("U1_A", "U1A_A"), ("U1_A", "U1B_B")]);
+    assert_eq!(references(&design), ["U1_A"]);
+    assert_eq!(design.components[0].units, [0, 1]);
+}
+
+#[test]
+fn runaway_suffix() {
+    // Each level of X multiplies the text by 32; unbounded, six levels would be 128 GiB.
+    let x = "${X}".repeat(32);
+    let fields = format!(r#"(property "Sheet reference suffix" "${{X}}") (property "X" "{x}")"#);
+    let root =
+        sheet_with_fields(0xa, 10, "A", &fields, &[(&format!("/{}", u(1)), "2")]) + root_pages();
+    let child = symbol(0x10, "Device:R", &[("Reference", "R1")], "", &[(&a(), "R1", 1, "")]);
+    let project = project(&[
+        ("demo.kicad_sch", schematic(1, &root)),
+        ("child.kicad_sch", schematic(2, &child)),
+    ]);
+    let design = Design::new(&project, &DesignOptions::default());
+
+    assert_eq!(design.sheets[1].ref_suffix, "");
+    assert_eq!(design.symbols[0].reference, "R1");
+}
+
+#[test]
+fn suffix_ending_in_a_question_mark() {
+    // The units of U1 are annotated, though the sheet's suffix makes their reference end in `?`.
+    let unit = |id: u64, unit: u32| {
+        symbol(
+            id,
+            "Amp:Dual",
+            &[("Reference", "U1"), ("Value", "TL072")],
+            "",
+            &[(&a(), "U1", unit, "")],
+        )
+    };
+    let root = sheet_file(0xa, 10, "A", "a.kicad_sch", "_?", "2") + root_pages();
+    let project = project(&[
+        ("demo.kicad_sch", schematic(1, &root)),
+        ("a.kicad_sch", schematic(2, &(unit(0x10, 1) + &unit(0x11, 2)))),
+    ]);
+    let design = Design::new(&project, &DesignOptions::default());
+
+    assert_eq!(design.symbols[0].reference, "U1_?");
+    assert_eq!(references(&design), ["U1_?"]);
+    assert_eq!(design.components[0].units, [0, 1]);
+}
+
+fn sheet_file(id: u64, x: u32, name: &str, file: &str, suffix: &str, page: &str) -> String {
+    format!(
+        "(sheet (at {x} 10) (size 20 20) (uuid \"{}\")
+            (property \"Sheetname\" \"{name}\") (property \"Sheetfile\" \"{file}\")
+            (property \"Sheet reference suffix\" \"{suffix}\")
+            (instances (project \"demo\" (path \"/{}\" (page \"{page}\")))))\n",
+        u(id),
+        u(1)
+    )
+}
+
+#[test]
+fn what_is_not_a_component() {
+    let root = format!(
+        "{}{}{}{}{}{}",
+        symbol(
+            0x10,
+            "power:GND",
+            &[("Reference", "#PWR01"), ("Value", "GND")],
+            "",
+            &[(&format!("/{}", u(1)), "#PWR01", 1, "")]
+        ),
+        symbol(
+            0x11,
+            "Missing:X",
+            &[("Reference", "X1")],
+            "",
+            &[(&format!("/{}", u(1)), "X1", 1, "")]
+        ),
+        // Unannotated units are not grouped.
+        symbol(
+            0x12,
+            "Amp:Dual",
+            &[("Reference", "U?")],
+            "",
+            &[(&format!("/{}", u(1)), "U?", 1, "")]
+        ),
+        symbol(
+            0x13,
+            "Amp:Dual",
+            &[("Reference", "U?")],
+            "",
+            &[(&format!("/{}", u(1)), "U?", 2, "")]
+        ),
+        // Duplicate single-unit references stay apart.
+        symbol(
+            0x14,
+            "Device:R",
+            &[("Reference", "R1")],
+            "",
+            &[(&format!("/{}", u(1)), "R1", 1, "")]
+        ),
+        symbol(
+            0x15,
+            "Device:R",
+            &[("Reference", "R1")],
+            "",
+            &[(&format!("/{}", u(1)), "R1", 1, "")]
+        ),
+    ) + root_pages();
+    let project = project(&[("demo.kicad_sch", schematic(1, &root))]);
+    let design = Design::new(&project, &DesignOptions::default());
+
+    assert!(design.symbols[0].is_power() && design.symbols[0].is_virtual());
+    assert!(design.symbols[1].lib_symbol.is_none());
+    assert_eq!(design.symbols[1].unit_count(), 0);
+    assert!(!design.symbols[2].is_annotated());
+    assert_eq!(design.symbols[2].unit_reference, "U?A");
+
+    let components: Vec<(&str, &[usize])> =
+        design.components.iter().map(|c| (c.reference.as_str(), c.units.as_slice())).collect();
+    assert_eq!(components, [("R1", &[4][..]), ("R1", &[5]), ("U?", &[2]), ("U?", &[3])]);
+}
+
+#[test]
+fn missing_instance_falls_back_to_the_field() {
+    // A symbol with no instances for this project gets one from its field when loading; a
+    // symbol in a hand-built project without one uses the field, then the prefix.
+    let root = symbol(0x10, "Device:R", &[("Reference", "R7")], "", &[]) + root_pages();
+    let project = project(&[("demo.kicad_sch", schematic(1, &root))]);
+    let design = Design::new(&project, &DesignOptions::default());
+    assert_eq!(design.symbols[0].reference, "R7");
+    assert!(design.symbols[0].instance.is_some());
+
+    let mut bare = project.clone();
+    for schematic in bare.schematics.values_mut() {
+        for item in &mut schematic.items {
+            if let kanga_kicad_schematic::Item::Symbol(symbol) = item {
+                symbol.instances.clear();
+                symbol.property_mut("Reference").unwrap().value.clear();
+            }
+        }
+    }
+
+    let design = Design::new(&bare, &DesignOptions::default());
+    assert_eq!(design.symbols[0].reference, "R?");
+    assert!(design.symbols[0].instance.is_none());
+    assert!(!design.symbols[0].is_annotated());
+}
