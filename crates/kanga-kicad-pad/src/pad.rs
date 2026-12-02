@@ -331,8 +331,8 @@ impl ZoneConnection {
         }
     }
 
-    /// Reads `(zone_connect n)`.
-    pub(crate) fn decode(d: ListDecoder<'_>, ctx: &Context) -> Result<Self, DecodeError> {
+    /// Reads `(zone_connect n)`, as pads and footprints write it.
+    pub fn decode(d: ListDecoder<'_>, ctx: &Context) -> Result<Self, DecodeError> {
         let value = d.clone().single_value()?;
 
         Ok(match i64::from_sexpr(&value, ctx)? {
