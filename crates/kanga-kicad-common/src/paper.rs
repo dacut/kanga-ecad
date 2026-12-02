@@ -3,14 +3,17 @@
 use {
     crate::util::symbol,
     kanga_kicad_sexpr::{
-        Atom, Context, DecodeError, EncodeError, FromSexpr, List, ListDecoder, ToSexpr, Value,
+        Atom, Context, DecodeError, EncodeError, FileFormat, FromSexpr, List, ListDecoder, ToSexpr,
+        Value,
     },
 };
 
 /// Custom page dimensions are clamped to this range when read, in millimeters
-/// (`MIN_PAGE_SIZE_MM` and `MAX_PAGE_SIZE_EESCHEMA_MM`).
+/// (`MIN_PAGE_SIZE_MM`, and `MAX_PAGE_SIZE_EESCHEMA_MM` or, for boards and footprints,
+/// `MAX_PAGE_SIZE_PCBNEW_MM`).
 const MIN_PAGE_SIZE_MM: f64 = 25.4;
 const MAX_PAGE_SIZE_MM: f64 = 120_000.0 * 0.0254;
+const MAX_BOARD_PAGE_SIZE_MM: f64 = 48_000.0 * 0.0254;
 
 const MILS_PER_MM: f64 = 1000.0 / 25.4;
 
@@ -148,7 +151,7 @@ impl Paper {
 }
 
 /// Reads `(paper ...)` as KiCad's `parsePAGE_INFO` does: names are case-insensitive, and custom
-/// dimensions are clamped to 25.4–3048 mm.
+/// dimensions are clamped to 25.4–3048 mm, or 25.4–1219.2 mm in boards and footprints.
 impl FromSexpr for Paper {
     fn from_sexpr(value: &Value, ctx: &Context) -> Result<Self, DecodeError> {
         let mut d = ListDecoder::new(value, "paper")?;
@@ -156,7 +159,11 @@ impl FromSexpr for Paper {
         let name: String = d.next(ctx)?;
 
         let mut paper = if name.eq_ignore_ascii_case("User") {
-            let clamp = |mm: f64| mm.clamp(MIN_PAGE_SIZE_MM, MAX_PAGE_SIZE_MM);
+            let max = match ctx.format {
+                FileFormat::Board | FileFormat::Footprint => MAX_BOARD_PAGE_SIZE_MM,
+                _ => MAX_PAGE_SIZE_MM,
+            };
+            let clamp = |mm: f64| mm.clamp(MIN_PAGE_SIZE_MM, max);
 
             let width = clamp(d.next(ctx)?);
             let height = clamp(d.next(ctx)?);
@@ -245,6 +252,10 @@ mod tests {
             encode(decode("(paper \"User\" 1 99999)").unwrap()),
             "(paper \"User\" 25.4 3048)"
         );
+
+        let board = Context::for_format(FileFormat::Board, 0);
+        let paper = Paper::from_sexpr(&parse("(paper \"User\" 1 99999)").unwrap(), &board);
+        assert_eq!(encode(paper.unwrap()), "(paper \"User\" 25.4 1219.2)");
     }
 
     #[test]
