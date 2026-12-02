@@ -40,15 +40,17 @@ mod drill;
 mod pad;
 mod padstack;
 mod primitive;
-mod teardrop;
 
+// Types pads share with vias are re-exported from `kanga_kicad_board_item` for convenience.
 pub use {
-    drill::{Drill, DrillShape, LayerDrill, PostMachining, PostMachiningMode},
+    drill::{Drill, DrillShape},
+    kanga_kicad_board_item::{
+        FrontBack, LayerDrill, PostMachining, PostMachiningMode, TeardropParameters,
+    },
     pad::{
         AnchorShape, Chamfers, CustomShapeClearance, Delay, Pad, PadKind, PadProperty, PadShape,
-        SimElectricalType, Tenting, UnusedLayers, ZoneConnection,
+        SimElectricalType, UnusedLayers, ZoneConnection,
     },
     padstack::{Padstack, PadstackLayer, PadstackLayerId, PadstackMode},
     primitive::PadPrimitive,
-    teardrop::TeardropParameters,
 };

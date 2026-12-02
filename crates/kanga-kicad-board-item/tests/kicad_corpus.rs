@@ -7,7 +7,7 @@
 use {
     kanga_kicad_board_item::{
         Barcode, BoardPoint, Constraint, Dimension, Group, ReferenceImage, Shape, Table, Text,
-        TextBox, Zone,
+        TextBox, Track, Via, Zone,
     },
     kanga_kicad_common::{BOARD_VERSION, MIN_BOARD_VERSION},
     kanga_kicad_sexpr::{
@@ -85,8 +85,18 @@ fn check<T: FromSexpr + ToSexpr + PartialEq>(value: &Value, ctx: &Context) -> Ou
 /// Checks one item.
 type Checker = fn(&Value, &Context) -> Outcome;
 
-/// The checker for an item with head `head`, and the kind it is counted as.
-fn checker(head: &str) -> Option<(&'static str, Checker)> {
+/// The checker for an item with head `head` in a list with head `parent`, and the kind it is
+/// counted as.
+fn checker(head: &str, parent: &str) -> Option<(&'static str, Checker)> {
+    // Outlines have arcs of their own; tracks are on the board.
+    if parent == "kicad_pcb" {
+        match head {
+            "segment" | "arc" => return Some(("track", check::<Track>)),
+            "via" => return Some(("via", check::<Via>)),
+            _ => {}
+        }
+    }
+
     if Shape::is_shape_head(head) {
         return Some(("shape", check::<Shape>));
     }
@@ -117,11 +127,19 @@ struct Stats {
     exact_items: usize,
 }
 
-fn visit(value: &Value, ctx: &Context, exact: bool, file: &str, source: &str, stats: &mut Stats) {
+fn visit(
+    value: &Value,
+    parent: &str,
+    ctx: &Context,
+    exact: bool,
+    file: &str,
+    source: &str,
+    stats: &mut Stats,
+) {
     let Some(list) = value.as_list() else { return };
     let Some(head) = list.head() else { return };
 
-    if let Some((kind, check)) = checker(head) {
+    if let Some((kind, check)) = checker(head, parent) {
         // Read without a board, as from a footprint library, KiCad gives items no nets; the
         // library reader drops them.
         let exact = exact && !(file.ends_with(".kicad_mod") && list.child("net").is_some());
@@ -162,7 +180,7 @@ fn visit(value: &Value, ctx: &Context, exact: bool, file: &str, source: &str, st
     };
 
     for item in &list.items {
-        visit(item, &child_ctx, exact, file, source, stats);
+        visit(item, head, &child_ctx, exact, file, source, stats);
     }
 }
 
@@ -201,7 +219,8 @@ fn corpus_items() {
         let exact =
             version >= EXACT_FROM_VERSION && prettify(&source, FormatMode::Normal) == source;
         exact_files += usize::from(exact);
-        visit(root, &Context::for_format(format, version), exact, &name, &source, &mut stats);
+        let ctx = Context::for_format(format, version);
+        visit(root, "", &ctx, exact, &name, &source, &mut stats);
     }
 
     eprintln!(

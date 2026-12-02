@@ -2,6 +2,7 @@
 
 use {
     kanga_kicad_common::{PcbPoint, Uuid},
+    kanga_kicad_layer::Layer,
     kanga_kicad_sexpr::{
         Context, DecodeError, EncodeError, Entry, FileFormat, List, ListDecoder, Value, pair,
     },
@@ -73,6 +74,17 @@ pub fn push_flag(
     }
 
     Ok(())
+}
+
+/// Where a copper layer is in the board's stack, front to back: front copper, inner layers in
+/// order, then back copper. Other layers come after.
+pub(crate) fn copper_stack_order(layer: Layer) -> u8 {
+    match layer {
+        Layer::F_CU => 0,
+        Layer::B_CU => u8::MAX - 1,
+        layer if layer.is_copper() => layer.id(),
+        _ => u8::MAX,
+    }
 }
 
 /// Whether items are being written inside a footprint, where KiCad prefixes graphic items with
