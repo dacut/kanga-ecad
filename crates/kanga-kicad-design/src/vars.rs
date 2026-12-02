@@ -236,8 +236,8 @@ impl Design<'_> {
         }
 
         for (index, property) in use_.symbol.properties.iter().enumerate() {
-            // A field whose text is only a reference to itself stops resolution, leaving the
-            // token's name (as KiCad does).
+            // A field whose text is only a reference to itself stops resolution of any token,
+            // leaving the token's name: KiCad checks this before comparing names.
             let own: String = property.value.chars().filter(|c| *c != ' ').collect();
 
             if own.eq_ignore_ascii_case(&format!("${{{}}}", property.name)) {
@@ -531,6 +531,8 @@ impl Design<'_> {
                 continue;
             }
 
+            // KiCad shows the name (`FOR_GUI`), removing escapes, so an escaped reference in a
+            // sheet name is expanded by the next pass over the text using the path.
             text.push_str(&finalize(self.sheet_field_shown(run, index, SHEET_NAME_FIELD, depth)));
             text.push('/');
         }
@@ -603,6 +605,10 @@ impl Design<'_> {
 
     /// KiCad's `SCHEMATIC::ResolveCrossReference`: `REF:FIELD` or `REF:FIELD:VARIANT`, where
     /// `REF` is a symbol's or sheet's UUID (or path of UUIDs) or a symbol's reference.
+    ///
+    /// Depth grows through each resolver as in KiCad, so a target's own nested references can
+    /// run out of depth and come back unresolved, to be resolved by the referring symbol's next
+    /// pass, as KiCad does.
     fn cross_reference(&self, run: &Run, token: &str, depth: usize) -> String {
         let (reference, remainder) = token.split_once(':').unwrap_or((token, ""));
         let (field, variant) = match remainder.split_once(':') {

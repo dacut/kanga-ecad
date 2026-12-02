@@ -102,6 +102,8 @@ impl FieldList {
             if name == "*" {
                 for field in &available {
                     let present = preset.fields.iter().any(|f| f.name == field.name);
+                    // As in KiCad, a later hidden `__Name` does not count, so the wildcard shows
+                    // that field (and the hidden entry, a duplicate, is ignored).
                     let later = self.fields.iter().any(|other| normalize(other) == field.name);
 
                     if !present && !later {

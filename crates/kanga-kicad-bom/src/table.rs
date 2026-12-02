@@ -321,6 +321,8 @@ impl<'d, 'a> Bom<'d, 'a> {
                 continue;
             }
 
+            // As in KiCad, only each row's first symbol is compared, so a part whose units
+            // differ in a grouped field can be split across rows.
             let found = rows.iter().position(|row| {
                 self.unit_match(index, row[0])
                     || (preset.group_symbols && self.group_match(index, row[0]))
