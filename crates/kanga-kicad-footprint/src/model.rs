@@ -6,18 +6,24 @@ use {
     kanga_kicad_layer::Layer,
     kanga_kicad_sexpr::{
         Atom, Context, DecodeError, EncodeError, Entry, FromSexpr, List, ListDecoder, ToSexpr,
-        Value, pair,
+        Value, number::format_double, pair,
     },
 };
 
-/// Reads `(name (xyz x y z))`.
+/// The value as a number is written (ten significant digits), so that what is written reads
+/// back the same.
+fn as_written(value: f64) -> f64 {
+    format_double(value).ok().and_then(|text| text.parse().ok()).unwrap_or(value)
+}
+
+/// Reads `(name (xyz x y z))`, as the values are written.
 fn decode_xyz(mut d: ListDecoder<'_>, ctx: &Context) -> Result<[f64; 3], DecodeError> {
     let value = d.next_value().ok_or_else(|| d.missing("`(xyz x y z)`"))?;
     let mut xyz = ListDecoder::new(value, "xyz")?;
-    let point = [xyz.next(ctx)?, xyz.next(ctx)?, xyz.next(ctx)?];
+    let point: [f64; 3] = [xyz.next(ctx)?, xyz.next(ctx)?, xyz.next(ctx)?];
     xyz.finish()?;
     d.finish()?;
-    Ok(point)
+    Ok(point.map(as_written))
 }
 
 /// Builds `(name (xyz x y z))`.
@@ -88,8 +94,10 @@ impl Model3D {
 
             match child.head() {
                 // Before KiCad 5, the offset was in inches.
-                "at" => model.offset = decode_xyz(child, ctx)?.map(|inches| inches * 25.4),
-                "opacity" => model.opacity = as_written(child.single(ctx)?),
+                "at" => {
+                    model.offset = decode_xyz(child, ctx)?.map(|inches| as_written(inches * 25.4));
+                }
+                "opacity" => model.opacity = opacity_as_written(child.single(ctx)?),
                 "offset" => model.offset = decode_xyz(child, ctx)?,
                 "scale" => model.scale = decode_xyz(child, ctx)?,
                 "rotate" => model.rotation = decode_xyz(child, ctx)?,
@@ -103,7 +111,7 @@ impl Model3D {
 
 /// The opacity as KiCad writes it, with four decimal places, so that what is written reads back
 /// the same.
-fn as_written(opacity: f64) -> f64 {
+fn opacity_as_written(opacity: f64) -> f64 {
     if opacity.is_finite() { format!("{opacity:.4}").parse().unwrap_or(opacity) } else { opacity }
 }
 
@@ -387,6 +395,13 @@ mod tests {
                 .unwrap()
                 .unwrap();
         assert_eq!(legacy.offset, [25.4, 0.0, 0.0]);
+
+        // Converted and overlong values are kept as they are written.
+        let src = "(model x.wrl (at (xyz 0.3 0 0)) (scale (xyz 1.00000000001 1 1)))";
+        let model = decode_model(&parse(src).unwrap(), &mut body, &CTX).unwrap().unwrap();
+        assert_eq!((model.offset[0], model.scale[0]), (7.62, 1.0));
+        let reread = decode_model(&model.to_sexpr(&CTX).unwrap(), &mut body, &CTX);
+        assert_eq!(reread.unwrap().unwrap(), model);
         assert_eq!(
             Model3D::new("x").to_sexpr(&CTX).unwrap().to_string(),
             "(model \"x\" (offset (xyz 0 0 0)) (scale (xyz 1 1 1)) (rotate (xyz 0 0 0)))"
