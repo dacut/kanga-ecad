@@ -486,6 +486,24 @@ fn package_spread_over_sheets() {
 }
 
 #[test]
+fn runaway_suffix() {
+    // Each level of X multiplies the text by 32; unbounded, six levels would be 128 GiB.
+    let x = "${X}".repeat(32);
+    let fields = format!(r#"(property "Sheet reference suffix" "${{X}}") (property "X" "{x}")"#);
+    let root =
+        sheet_with_fields(0xa, 10, "A", &fields, &[(&format!("/{}", u(1)), "2")]) + root_pages();
+    let child = symbol(0x10, "Device:R", &[("Reference", "R1")], "", &[(&a(), "R1", 1, "")]);
+    let project = project(&[
+        ("demo.kicad_sch", schematic(1, &root)),
+        ("child.kicad_sch", schematic(2, &child)),
+    ]);
+    let design = Design::new(&project, &DesignOptions::default());
+
+    assert_eq!(design.sheets[1].ref_suffix, "");
+    assert_eq!(design.symbols[0].reference, "R1");
+}
+
+#[test]
 fn suffix_ending_in_a_question_mark() {
     // The units of U1 are annotated, though the sheet's suffix makes their reference end in `?`.
     let unit = |id: u64, unit: u32| {

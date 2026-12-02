@@ -12,7 +12,7 @@ use {
         SheetInstance,
     },
     kanga_kicad_symbol::unescape,
-    std::collections::HashMap,
+    std::{cell::Cell, collections::HashMap},
 };
 
 /// One use of a sheet in the hierarchy, with what that use resolves to.
@@ -61,6 +61,9 @@ impl DesignSheet<'_> {
         self.fields.iter().find(|f| f.name == name).map(|f| f.value.as_str())
     }
 }
+
+/// How much text expanding one sheet's reference suffix may produce, in bytes.
+const MAX_EXPANSION: usize = 64 * 1024;
 
 /// Resolves every use of every sheet in `project`'s hierarchy, in its order.
 pub(crate) fn resolve_sheets<'a>(
@@ -232,24 +235,56 @@ fn sheet_ref_suffix(sheet: &Sheet, above: &[&[Property]]) -> String {
 
     let mut scopes = vec![sheet.properties.as_slice()];
     scopes.extend_from_slice(above);
-    expand_text_vars(&unescape(&text.value), 0, &|token| suffix_field(&scopes, token, 0))
+    let budget = Cell::new(MAX_EXPANSION);
+    let expanded = expand_text_vars(&unescape(&text.value), 0, &|token| {
+        suffix_field(&scopes, token, 0, &budget)
+    });
+
+    // A suffix that outgrew the budget is not a usable suffix.
+    if budget.get() == 0 { String::new() } else { expanded }
 }
 
 /// The value of the first user field named `token` in `scopes`, with its own references
 /// expanded.
-fn suffix_field(scopes: &[&[Property]], token: &str, depth: usize) -> Option<String> {
+///
+/// Every value found is charged to `budget`. Once it runs out, references are left unresolved
+/// (KiCad has no limit, so a field referring to itself many times grows exponentially with
+/// [`MAX_DEPTH`]).
+fn suffix_field(
+    scopes: &[&[Property]],
+    token: &str,
+    depth: usize,
+    budget: &Cell<usize>,
+) -> Option<String> {
     let property = scopes.iter().find_map(|fields| fields.iter().find(|p| p.name == token))?;
 
     if [SHEET_NAME_FIELD, SHEET_FILE_FIELD, SHEET_REF_SUFFIX_FIELD].contains(&token) {
         return None;
     }
 
-    let value = unescape(&property.value);
+    let value = charge(budget, unescape(&property.value))?;
 
     if value.contains("${") && depth < MAX_DEPTH {
         let depth = depth + 1;
-        Some(expand_text_vars(&value, depth, &|token| suffix_field(scopes, token, depth)))
+        let expanded =
+            expand_text_vars(&value, depth, &|token| suffix_field(scopes, token, depth, budget));
+        charge(budget, expanded)
     } else {
         Some(value)
+    }
+}
+
+/// `text`, if `budget` covers its length, which is then taken from it; otherwise `None`, with
+/// the budget used up.
+fn charge(budget: &Cell<usize>, text: String) -> Option<String> {
+    match budget.get().checked_sub(text.len()) {
+        Some(left) if budget.get() > 0 => {
+            budget.set(left);
+            Some(text)
+        }
+        _ => {
+            budget.set(0);
+            None
+        }
     }
 }
