@@ -20,7 +20,10 @@ use {
         Atom, Context, DecodeError, EncodeError, Entry, FileFormat, FormatMode, FromSexpr, List,
         ListDecoder, ParseOptions, ReadError, ToSexpr, Value, from_str, pair,
     },
-    std::collections::{BTreeMap, HashMap, HashSet},
+    std::{
+        borrow::Cow,
+        collections::{BTreeMap, HashMap, HashSet},
+    },
 };
 
 /// The generator name written for boards created with [`Board::new`].
@@ -211,6 +214,10 @@ pub struct NetChain {
 ///   layers, and pads that remove unused layers always list them; a custom via padstack has a
 ///   size for each of the board's copper layers after the front, the front's where none is given.
 /// - Constraints without members are dropped.
+/// - The footprints' embedded files are listed with the board's, as KiCad writes them there: the
+///   board's file is kept where both have a name. Footprints on a board list their files without
+///   data, so the board's carry it; a footprint with data of its own, as from a library, has it
+///   written with the board's files.
 /// - Settings KiCad keeps in the project file, and the legacy net classes, are read and dropped.
 ///
 /// Items are kept in the order they are read, by kind; KiCad sorts each kind when writing, so
@@ -221,8 +228,6 @@ pub struct NetChain {
 /// - Generators' properties are kept as written; KiCad reads them into the generator and writes
 ///   back the generator's settings (see [`Generator`]).
 /// - Drill charts and stackup tables are kept as written.
-/// - KiCad writes the embedded files of footprints in the board's; here only the board's own are
-///   written.
 /// - KiCad asks the user what to do with items on unknown layers (names that are not KiCad's
 ///   layer names); here they are an error, as when KiCad has no user to ask. Items on KiCad's
 ///   layers that the board does not have are kept, as in KiCad.
@@ -292,7 +297,9 @@ pub struct Board {
     /// Whether fonts are embedded. `(embedded_fonts no)`.
     pub embedded_fonts: bool,
 
-    /// The embedded files: `(embedded_files ...)`, written when there are any.
+    /// The embedded files, with their data, including those of footprints: `(embedded_files
+    /// ...)`, written when there are any. When written, the footprints' files of other names are
+    /// added.
     pub embedded_files: EmbeddedFiles,
 }
 
@@ -509,6 +516,12 @@ impl Board {
         }
 
         self.normalize_copper_layers(enabled & LayerSet::ALL_COPPER);
+
+        // KiCad writes footprints' embedded files with the board's.
+        for footprint in &self.footprints {
+            self.embedded_files.merge(&footprint.embedded_files);
+        }
+
         self.constraints.retain(|constraint| !constraint.members.is_empty());
         self.resolve_groups();
         self.set_generator_layers();
@@ -989,8 +1002,20 @@ impl ToSexpr for Board {
 
         list.push(pair("embedded_fonts", &self.embedded_fonts, ctx)?);
 
-        if !self.embedded_files.is_empty() {
-            list.push(self.embedded_files.to_sexpr(ctx)?);
+        // KiCad writes the footprints' files with the board's, the board's first. The board's
+        // are copied only if a footprint has a file of another name.
+        let mut files = Cow::Borrowed(&self.embedded_files);
+
+        for footprint in &self.footprints {
+            for (name, file) in &footprint.embedded_files.files {
+                if !files.files.contains_key(name) {
+                    files.to_mut().files.insert(name.clone(), file.clone());
+                }
+            }
+        }
+
+        if !files.is_empty() {
+            list.push(files.to_sexpr(ctx)?);
         }
 
         Ok(list.into())
@@ -1178,6 +1203,44 @@ mod tests {
             "(property \"A\" \"1\") (property \"B\" \"2\") (variants (variant (name \"V1\") \
              (description \"d\")))"
         ));
+    }
+
+    #[test]
+    fn embedded_files() {
+        let file = |name: &str, data: &str| {
+            format!("(file (name \"{name}\") (type model) (data |{data}|) (checksum \"00\"))")
+        };
+        let board = decode(&format!(
+            "(kicad_pcb (version {BOARD_VERSION}) (generator pcbnew) {LAYERS} (footprint \"R\" \
+             (layer \"F.Cu\") (embedded_files {} {})) (embedded_files {}))",
+            file("a.step", "KLUv"),
+            file("b.step", "KLUw"),
+            file("a.step", "KLUx"),
+        ))
+        .unwrap();
+
+        // The footprint's file of another name is listed with the board's; data is the board's.
+        let names: Vec<_> = board.embedded_files.files.keys().map(String::as_str).collect();
+        assert_eq!(names, ["a.step", "b.step"]);
+        assert_eq!(board.embedded_files.files["a.step"].data, "KLUx");
+        written(&board);
+
+        // A footprint added with data of its own has it written with the board's files.
+        let mut board = Board::new();
+        let footprint = kanga_kicad_footprint::FootprintFile::parse(&format!(
+            "(footprint \"R\" (version {BOARD_VERSION}) (generator x) (layer \"F.Cu\") \
+             (embedded_files {}))",
+            file("c.step", "KLUy")
+        ))
+        .unwrap()
+        .footprint;
+        assert_eq!(footprint.embedded_files.files["c.step"].data, "KLUy");
+        board.footprints.push(footprint);
+        let text = board.to_sexpr(&Context::default()).unwrap().to_string();
+        assert!(
+            text.contains("(embedded_files (file (name \"c.step\") (type model) (data |KLUy|)"),
+            "{text}"
+        );
     }
 
     #[test]
