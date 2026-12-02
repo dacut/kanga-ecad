@@ -226,6 +226,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "kanga-kicad-board"
+version = "0.1.0"
+dependencies = [
+ "kanga-kicad-board-item",
+ "kanga-kicad-common",
+ "kanga-kicad-footprint",
+ "kanga-kicad-layer",
+ "kanga-kicad-pad",
+ "kanga-kicad-sexpr",
+]
+
+[[package]]
 name = "kanga-kicad-board-item"
 version = "0.1.0"
 dependencies = [

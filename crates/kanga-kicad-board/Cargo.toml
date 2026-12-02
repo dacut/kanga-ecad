@@ -1,0 +1,20 @@
+[package]
+name = "kanga-kicad-board"
+description = "KiCad board files (.kicad_pcb): layers, setup, stackup, nets, and the items on them"
+keywords = ["kicad", "eda", "pcb", "board"]
+categories = ["parser-implementations"]
+authors.workspace = true
+edition.workspace = true
+homepage.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[dependencies]
+kanga-kicad-board-item.workspace = true
+kanga-kicad-common.workspace = true
+kanga-kicad-footprint.workspace = true
+kanga-kicad-layer.workspace = true
+kanga-kicad-pad.workspace = true
+kanga-kicad-sexpr.workspace = true
