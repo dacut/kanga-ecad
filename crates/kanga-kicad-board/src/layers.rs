@@ -1,7 +1,7 @@
 //! The board's layers: `(layers (0 "F.Cu" signal) ... (25 "Edge.Cuts" user) ...)`.
 
 use {
-    kanga_kicad_layer::Layer,
+    kanga_kicad_layer::{Layer, LayerSet},
     kanga_kicad_sexpr::{
         Atom, AtomKind, Context, DecodeError, EncodeError, FromSexpr, List, ListDecoder, Value,
     },
@@ -129,11 +129,11 @@ fn write_order(layer: Layer) -> Option<usize> {
     } else if layer.is_inner_copper() {
         Some(usize::from(layer.id()))
     } else if layer == Layer::B_CU {
-        Some(100)
+        Some(1000)
     } else if let Some(index) = TECHNICAL_ORDER.iter().position(|&l| l == layer) {
-        Some(200 + index)
+        Some(2000 + index)
     } else if layer.is_user() {
-        Some(300 + usize::from(layer.id()))
+        Some(3000 + usize::from(layer.id()))
     } else {
         None
     }
@@ -200,12 +200,7 @@ pub(crate) fn decode_layers(
     let copper_count =
         entries.iter().position(|entry| !entry.layer_type.is_copper()).unwrap_or(entries.len());
 
-    if copper_count < 2 || copper_count % 2 != 0 {
-        return Err(DecodeError::invalid(
-            format!("{copper_count} is not a valid number of copper layers"),
-            d.value(),
-        ));
-    }
+    check_copper_count(copper_count, d.value())?;
 
     let mut layers: Vec<BoardLayer> = Vec::new();
 
@@ -216,7 +211,7 @@ pub(crate) fn decode_layers(
             Layer::B_CU
         } else if index < copper_count {
             Layer::from_name(&entry.name)
-                .filter(|layer| layer.is_inner_copper())
+                .filter(|&layer| LayerSet::INNER_COPPER.contains(layer))
                 .or_else(|| u8::try_from(index).ok().and_then(Layer::inner_copper))
                 .ok_or_else(|| DecodeError::invalid("too many copper layers", &entry.value))?
         } else {
@@ -243,7 +238,22 @@ pub(crate) fn decode_layers(
 
     layers.retain(|layer| write_order(layer.layer).is_some());
     layers.sort_by_key(|layer| write_order(layer.layer));
+
+    // A copper layer given twice leaves fewer than were counted.
+    check_copper_count(layers.iter().filter(|layer| layer.layer.is_copper()).count(), d.value())?;
     Ok(layers)
+}
+
+/// Fails unless a board may have `count` copper layers: an even number from 2 to 32.
+fn check_copper_count(count: usize, value: &Value) -> Result<(), DecodeError> {
+    if count < 2 || !count.is_multiple_of(2) || count > usize::from(Layer::MAX_COPPER) {
+        return Err(DecodeError::invalid(
+            format!("{count} is not a valid number of copper layers"),
+            value,
+        ));
+    }
+
+    Ok(())
 }
 
 /// Builds `(layers ...)` as KiCad's `formatBoardLayers` does, in KiCad's order.
@@ -332,6 +342,18 @@ mod tests {
         let layers = decode(src).unwrap();
         assert_eq!(layers[2].layer_type, LayerType::Front);
         assert_eq!(encode(&layers), src);
+
+        // Inner layers past In30.Cu are taken in turn.
+        let layers = decode(
+            "(layers (0 \"F.Cu\" signal) (102 \"In50.Cu\" signal) (104 \"In51.Cu\" signal) (2 \
+             \"B.Cu\" signal))",
+        )
+        .unwrap();
+        assert_eq!(
+            encode(&layers),
+            "(layers (0 \"F.Cu\" signal) (4 \"In1.Cu\" signal) (6 \"In2.Cu\" signal) (2 \
+             \"B.Cu\" signal))"
+        );
     }
 
     #[test]
@@ -339,6 +361,9 @@ mod tests {
         for src in [
             "(layers (0 \"F.Cu\" signal))",
             "(layers (0 \"F.Cu\" signal) (4 \"In1.Cu\" signal) (2 \"B.Cu\" signal))",
+            // A copper layer given twice leaves three.
+            "(layers (0 \"F.Cu\" signal) (4 \"In1.Cu\" signal) (4 \"In1.Cu\" signal) (2 \"B.Cu\" \
+             signal))",
             "(layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal) (99 \"Nowhere\" user))",
             "(layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal) (9 \"F.Adhes\" user extra))",
             "(layers (0 \"F.Cu\"))",

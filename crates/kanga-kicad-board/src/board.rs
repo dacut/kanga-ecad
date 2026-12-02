@@ -202,7 +202,7 @@ pub struct NetChain {
 ///   list, which is not kept; KiCad writes nets by name.
 /// - Tracks not on a copper layer, and zones with no outline, are dropped, as KiCad drops them.
 /// - Zones, in footprints too, are limited to the board's layers, with their fills on other
-///   layers dropped.
+///   layers dropped, and their net if that leaves them off copper.
 /// - Group and generator members the board does not have are dropped, and then groups left
 ///   empty, and tuning patterns and via stacks left empty. A generator whose member tracks and
 ///   vias are all on one layer is on that layer, unless it is a via stack.
@@ -497,6 +497,11 @@ impl Board {
             }
 
             zone.filled_polygons.retain(|polygon| zone.layers.contains(polygon.layer));
+
+            // A zone left off copper has no net, as KiCad writes none for it.
+            if !zone.is_on_copper() {
+                zone.net = None;
+            }
         }
 
         self.constraints.retain(|constraint| !constraint.members.is_empty());
@@ -1043,6 +1048,18 @@ mod tests {
         assert_eq!(board.zones[0].layers, LayerSet::of(&[Layer::F_CU]));
         assert!(board.zones[0].filled_polygons.is_empty());
         assert_eq!(board.footprints[0].zones[0].layers, LayerSet::of(&[Layer::F_CU, Layer::B_CU]));
+
+        // A zone left off copper loses its net.
+        let off_copper = decode(&format!(
+            "(kicad_pcb (version {BOARD_VERSION}) (generator pcbnew) {LAYERS} (zone (net \"GND\") \
+             (layers \"In1.Cu\" \"Edge.Cuts\") (polygon (pts (xy 0 0) (xy 1 0) (xy 1 1)))))"
+        ))
+        .unwrap();
+        assert_eq!(
+            (off_copper.zones[0].layers, &off_copper.zones[0].net),
+            (LayerSet::of(&[Layer::EDGE_CUTS]), &None)
+        );
+        written(&off_copper);
         assert_eq!(board.groups.len(), 1);
         assert_eq!(board.groups[0].members.len(), 1);
         assert_eq!(board.generators.len(), 1);
