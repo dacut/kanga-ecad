@@ -626,3 +626,108 @@ fn missing_instance_falls_back_to_the_field() {
     assert!(design.symbols[0].instance.is_none());
     assert!(!design.symbols[0].is_annotated());
 }
+
+#[test]
+fn text_variables() {
+    let root_path = format!("/{}", u(1));
+    let fields: &[(&str, &str)] = &[
+        ("Reference", "R1"),
+        ("Value", "${PN}-${MPN}"),
+        ("Footprint", "Resistor_SMD:R_0603"),
+        ("Datasheet", "${R2:VALUE} ${U1B:Value} ${U9:Value} ${R2:NOPE}"),
+        ("Description", r"${SHEETNAME} ${#}/${##} ${TITLE} ${COMMENT2} ${PROJECTNAME} \${PN}"),
+        ("MPN", "M1"),
+        ("Lib", "${FOOTPRINT_LIBRARY}:${FOOTPRINT_NAME} ${SYMBOL_LIBRARY} ${SYMBOL_NAME} ${DNP}"),
+        ("Odd", "${NOPE} ${NET_NAME(1)} ${OP} ${CURRENT_DATE} @{1+${MPN}}"),
+    ];
+    let root = format!(
+        "(title_block (title \"Demo ${{PN}}\") (comment 2 \"second\")) {}{}{}{}",
+        symbol(0x10, "Device:R", fields, "(dnp yes)", &[(&root_path, "R1", 1, "")]),
+        symbol(
+            0x11,
+            "Device:R",
+            &[("Reference", "R2"), ("Value", "4k7")],
+            "",
+            &[(&root_path, "R2", 1, "")]
+        ),
+        symbol(
+            0x12,
+            "Amp:Dual",
+            &[("Reference", "U1"), ("Value", "TL072")],
+            "",
+            &[(&root_path, "U1", 2, "")]
+        ),
+        root_pages(),
+    );
+    let pro = r#"{"text_variables": {"PN": "X"}}"#;
+    let project =
+        project(&[("demo.kicad_pro", pro.to_owned()), ("demo.kicad_sch", schematic(1, &root))]);
+    let design = Design::new(&project, &DesignOptions::default());
+    let shown = |name: &str| design.shown_field(0, name).unwrap();
+
+    assert_eq!(shown("Reference"), "R1");
+    assert_eq!(shown("Value"), "X-M1");
+    assert_eq!(shown("Datasheet"), "4k7 TL072 <Unresolved: U9> <Unresolved: R2:NOPE>");
+    assert_eq!(shown("Description"), "demo 1/1 Demo X second demo ${PN}");
+    assert_eq!(shown("Lib"), "Resistor_SMD:R_0603 Device R DNP");
+    assert_eq!(shown("Odd"), "${NOPE} ${NET_NAME(1)} ${OP} ${CURRENT_DATE} @{1+M1}");
+    assert_eq!(design.shown_field(0, "Missing"), None);
+
+    // Options supply the date and override the project's variables.
+    let options = DesignOptions::default().current_date("2026-12-02").text_variable("PN", "Y");
+    let design = Design::new(&project, &options);
+    assert_eq!(design.shown_field(0, "Value").unwrap(), "Y-M1");
+    assert!(design.shown_field(0, "Odd").unwrap().contains(" 2026-12-02 "));
+    assert_eq!(design.resolve_symbol_text(1, "${REFERENCE}=${VALUE}"), "R2=4k7");
+    assert_eq!(
+        design.resolve_symbol_text(2, "${REFERENCE} ${UNIT} ${SHORT_REFERENCE}"),
+        "U1B B U1"
+    );
+    assert_eq!(design.resolve_sheet_text(0, "${SHEETPATH} ${VALUE}"), "/ ${VALUE}");
+}
+
+#[test]
+fn text_variables_in_sheets() {
+    let child = symbol(
+        0x10,
+        "Device:R",
+        &[("Reference", "R1"), ("Value", "${SHEETPATH} ${CH} ${SHEETNAME} ${SHEETFILE}")],
+        "",
+        &[(&a(), "R1", 1, "")],
+    );
+    let root = format!(
+        "{}{}",
+        sheet_with_fields(
+            0xa,
+            10,
+            "Amp ${CH}",
+            r#"(property "CH" "L")"#,
+            &[(&format!("/{}", u(1)), "2")]
+        ),
+        root_pages(),
+    );
+    let project = project(&[
+        ("demo.kicad_sch", schematic(1, &root)),
+        ("child.kicad_sch", schematic(2, &child)),
+    ]);
+    let design = Design::new(&project, &DesignOptions::default());
+
+    assert_eq!(design.shown_field(0, "Value").unwrap(), "/Amp L/ L Amp L child.kicad_sch");
+}
+
+#[test]
+fn runaway_text_variables() {
+    // A field referring to itself twice doubles with each level.
+    let x = "${X}${X}";
+    let root = symbol(
+        0x10,
+        "Device:R",
+        &[("Reference", "R1"), ("Value", "${X}"), ("X", x)],
+        "",
+        &[(&format!("/{}", u(1)), "R1", 1, "")],
+    ) + root_pages();
+    let project = project(&[("demo.kicad_sch", schematic(1, &root))]);
+    let design = Design::new(&project, &DesignOptions::default());
+    let value = design.shown_field(0, "Value").unwrap();
+    assert!(value.len() <= 2 * text::MAX_EXPANSION, "{}", value.len());
+}

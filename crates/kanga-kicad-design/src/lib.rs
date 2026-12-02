@@ -46,10 +46,14 @@
 //! assert!(!design.symbols[r1.units[0]].attributes.dnp);
 //! ```
 //!
+//! Fields are kept as written; [`Design::shown_field`] gives a field's text as KiCad shows it,
+//! with text variables (`${VALUE}`, `${R1:VALUE}`, `${SHEETNAME}`, and the like) resolved.
+//!
 //! # Not yet resolved
 //!
-//! - Text variables (`${VALUE}`, `${R1:VALUE}`, and the like) are left as written, except in
-//!   sheets' reference suffixes.
+//! - Text variables that need the design's connectivity (`${NET_NAME(1)}`), simulation results
+//!   (`${OP}`), or object properties (`${PROPERTY.*}`), and expressions (`@{...}`), are left as
+//!   written.
 //! - Rule areas' attributes (such as a rule area marking what it covers as not populated) are
 //!   not applied to the symbols in them.
 //! - A variant's replacement symbol is found only in the schematic's `lib_symbols`, not in
@@ -60,8 +64,9 @@ mod sheet;
 mod symbol;
 mod text;
 mod units;
+mod vars;
 
-use kanga_kicad_project::Project;
+use {kanga_kicad_project::Project, std::collections::BTreeMap};
 
 pub use {component::Component, sheet::DesignSheet, symbol::DesignSymbol, units::UnitNaming};
 
@@ -71,12 +76,40 @@ pub use {component::Component, sheet::DesignSheet, symbol::DesignSymbol, units::
 pub struct DesignOptions {
     /// The variant to resolve, or `None` for the design without any variant's changes.
     pub variant: Option<String>,
+
+    /// Text variables that replace or add to the project's (as `kicad-cli --define-var` does).
+    pub text_variables: BTreeMap<String, String>,
+
+    /// The text for `${CURRENT_DATE}`, which KiCad gives as `YYYY-MM-DD`. Left unresolved if
+    /// `None`, so results do not depend on the clock unless asked to.
+    pub current_date: Option<String>,
+
+    /// The text for `${CURRENT_TIME_HH_MM_SS}`. Left unresolved if `None`.
+    pub current_time: Option<String>,
 }
 
 impl DesignOptions {
     /// Returns these options with the variant `name`.
     pub fn variant(mut self, name: impl Into<String>) -> Self {
         self.variant = Some(name.into());
+        self
+    }
+
+    /// Returns these options with the text variable `name` set to `value`.
+    pub fn text_variable(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.text_variables.insert(name.into(), value.into());
+        self
+    }
+
+    /// Returns these options with `${CURRENT_DATE}` resolving to `date`.
+    pub fn current_date(mut self, date: impl Into<String>) -> Self {
+        self.current_date = Some(date.into());
+        self
+    }
+
+    /// Returns these options with `${CURRENT_TIME_HH_MM_SS}` resolving to `time`.
+    pub fn current_time(mut self, time: impl Into<String>) -> Self {
+        self.current_time = Some(time.into());
         self
     }
 }
@@ -138,6 +171,15 @@ pub struct Design<'a> {
     /// The variant resolved, if any.
     pub variant: Option<String>,
 
+    /// The project's text variables, with [`DesignOptions::text_variables`] applied.
+    pub text_variables: BTreeMap<String, String>,
+
+    /// The text for `${CURRENT_DATE}`, if given.
+    pub current_date: Option<String>,
+
+    /// The text for `${CURRENT_TIME_HH_MM_SS}`, if given.
+    pub current_time: Option<String>,
+
     /// How units are named in references.
     pub unit_naming: UnitNaming,
 
@@ -164,8 +206,20 @@ impl<'a> Design<'a> {
         let sheets = sheet::resolve_sheets(project, variant.as_deref());
         let symbols = symbol::resolve_symbols(project, &sheets, variant.as_deref(), &unit_naming);
         let components = component::group_components(&symbols);
+        let mut text_variables = project.file.text_variables();
+        text_variables.extend(options.text_variables.clone());
 
-        Self { project, variant, unit_naming, sheets, symbols, components }
+        Self {
+            project,
+            variant,
+            text_variables,
+            current_date: options.current_date.clone(),
+            current_time: options.current_time.clone(),
+            unit_naming,
+            sheets,
+            symbols,
+            components,
+        }
     }
 
     /// The symbol uses on sheet use `sheet` (an index in [`sheets`](Self::sheets)).

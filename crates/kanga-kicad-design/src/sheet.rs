@@ -3,7 +3,7 @@
 use {
     crate::{
         Attributes, Field,
-        text::{MAX_DEPTH, expand_text_vars},
+        text::{MAX_DEPTH, MAX_EXPANSION, charge, expand_text_vars},
     },
     kanga_kicad_common::Property,
     kanga_kicad_project::{Project, SheetPath, strip_virtual_root},
@@ -61,9 +61,6 @@ impl DesignSheet<'_> {
         self.fields.iter().find(|f| f.name == name).map(|f| f.value.as_str())
     }
 }
-
-/// How much text expanding one sheet's reference suffix may produce, in bytes.
-const MAX_EXPANSION: usize = 64 * 1024;
 
 /// Resolves every use of every sheet in `project`'s hierarchy, in its order.
 pub(crate) fn resolve_sheets<'a>(
@@ -177,7 +174,7 @@ fn find_sheet_instance<'a>(
 
 /// A sheet box's attributes in `variant` (KiCad's `SCH_SHEET::GetDNP` and the like): the
 /// variant's, if the instance has it, else the sheet's own.
-fn sheet_attributes(
+pub(crate) fn sheet_attributes(
     sheet: &Sheet,
     instance: Option<&SheetInstance>,
     variant: Option<&str>,
@@ -271,20 +268,5 @@ fn suffix_field(
         charge(budget, expanded)
     } else {
         Some(value)
-    }
-}
-
-/// `text`, if `budget` covers its length, which is then taken from it; otherwise `None`, with
-/// the budget used up.
-fn charge(budget: &Cell<usize>, text: String) -> Option<String> {
-    match budget.get().checked_sub(text.len()) {
-        Some(left) if budget.get() > 0 => {
-            budget.set(left);
-            Some(text)
-        }
-        _ => {
-            budget.set(0);
-            None
-        }
     }
 }

@@ -1,0 +1,760 @@
+//! Text variables (`${VALUE}`, `${R1:VALUE}`, `${SHEETNAME}`, and the like), resolved as KiCad's
+//! `SCH_SYMBOL::ResolveTextVar`, `SCH_SHEET::ResolveTextVar`, `SCHEMATIC::ResolveTextVar`, and
+//! the title block's and project's resolvers do.
+
+use {
+    crate::{
+        Attributes, Design,
+        sheet::sheet_attributes,
+        symbol::{field_text, symbol_attributes, unit_name, variant_lib_symbol},
+        text::{MAX_EXPANSION, expand_text_vars, finalize, resolve_text_vars},
+    },
+    kanga_kicad_common::{TitleBlock, Uuid},
+    kanga_kicad_schematic::{SHEET_FILE_FIELD, SHEET_NAME_FIELD, SHEET_REF_SUFFIX_FIELD, Variant},
+    kanga_kicad_symbol::{Pin, Symbol, unescape},
+    std::cell::Cell,
+};
+
+/// Field names that simulation models use; a symbol without them reads them as empty.
+const SIM_FIELDS: [&str; 6] =
+    ["SIM.DEVICE", "SIM.TYPE", "SIM.PINS", "SIM.PARAMS", "SIM.LIBRARY", "SIM.NAME"];
+
+/// Functions of a pin number, such as `${NET_NAME(3)}`.
+const PIN_FUNCTIONS: [&str; 9] = [
+    "SHORT_NET_NAME(",
+    "NET_NAME(",
+    "NET_CLASS(",
+    "PIN_NAME(",
+    "PIN_BASE_NAME(",
+    "PIN_ALT_LIST(",
+    "REFERENCE(",
+    "SHORT_REFERENCE(",
+    "UNIT(",
+];
+
+/// Functions that need the connectivity of the design.
+const NET_FUNCTIONS: [&str; 3] = ["SHORT_NET_NAME(", "NET_NAME(", "NET_CLASS("];
+
+impl Design<'_> {
+    /// The text of the symbol use's field `name` as KiCad shows it (KiCad's
+    /// `SCH_FIELD::GetShownText`), with text variables resolved, or `None` if the symbol has no
+    /// such field. `Reference` is the [reference with the unit](crate::DesignSymbol::unit_reference).
+    ///
+    /// Text variables are resolved as KiCad does, except:
+    ///
+    /// - expressions (`@{...}`) are left as written;
+    /// - variables that need the design's connectivity (`${NET_NAME(1)}` and the like), the
+    ///   simulator's results (`${OP}`), object properties (`${PROPERTY.*}`), the version control
+    ///   hash, and the variant's description are left unresolved;
+    /// - `${CURRENT_DATE}` and `${CURRENT_TIME_HH_MM_SS}` resolve only when the
+    ///   [options](crate::DesignOptions) give them.
+    pub fn shown_field(&self, symbol: usize, name: &str) -> Option<String> {
+        let use_ = self.symbols.get(symbol)?;
+        let index = use_.symbol.properties.iter().position(|p| p.name == name)?;
+        let run = Run::new();
+        Some(finalize(self.symbol_field_shown(&run, symbol, index, self.variant(), 0)))
+    }
+
+    /// `text` with the text variables in it resolved for the symbol use `symbol`, as in one of
+    /// its fields (see [`shown_field`](Self::shown_field)).
+    pub fn resolve_symbol_text(&self, symbol: usize, text: &str) -> String {
+        if symbol >= self.symbols.len() {
+            return text.to_owned();
+        }
+
+        let run = Run::new();
+        let variant = self.variant();
+        finalize(resolve_text_vars(text, 0, &run.budget, &|token, depth| {
+            self.symbol_var(&run, symbol, variant, token, depth + 1)
+        }))
+    }
+
+    /// `text` with the text variables in it resolved for the sheet use `sheet`, as in text
+    /// drawn on that sheet's schematic (see [`shown_field`](Self::shown_field)).
+    pub fn resolve_sheet_text(&self, sheet: usize, text: &str) -> String {
+        if sheet >= self.sheets.len() {
+            return text.to_owned();
+        }
+
+        let run = Run::new();
+        finalize(resolve_text_vars(text, 0, &run.budget, &|token, depth| {
+            self.sheet_var(&run, sheet, token, depth + 1)
+        }))
+    }
+
+    /// The name of the symbol use's unit, with the project's separator before it (KiCad's
+    /// `SCH_SYMBOL::SubReference`): `A` for unit 1 by default.
+    pub fn unit_name(&self, symbol: usize) -> String {
+        self.symbols.get(symbol).map_or_else(String::new, |use_| {
+            unit_name(use_.lib_symbol, use_.unit, &self.unit_naming, true)
+        })
+    }
+
+    /// The names of the project's template fields (`schematic.drawing.field_names`): fields
+    /// symbols are expected to have, which read as empty where a symbol lacks them.
+    pub fn template_field_names(&self) -> Vec<String> {
+        let names = self.project.file.json.pointer(&["schematic", "drawing", "field_names"]);
+
+        names
+            .and_then(|names| names.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry.get("name")?.as_str().map(str::to_owned))
+            .collect()
+    }
+
+    /// The symbol use's attributes in `variant`, with those of its sheets.
+    pub(crate) fn attributes_in(&self, symbol: usize, variant: Option<&str>) -> Attributes {
+        let Some(use_) = self.symbols.get(symbol) else { return Attributes::default() };
+
+        if variant == self.variant() {
+            return use_.attributes;
+        }
+
+        let data = self.variant_data(symbol, variant);
+        symbol_attributes(use_.symbol, data).or(self.sheet_attributes_in(use_.sheet, variant))
+    }
+
+    fn variant(&self) -> Option<&str> {
+        self.variant.as_deref()
+    }
+
+    /// The sheet use's attributes in `variant`, with those of the sheets containing it.
+    fn sheet_attributes_in(&self, sheet: usize, variant: Option<&str>) -> Attributes {
+        if variant == self.variant() {
+            return self.sheets.get(sheet).map(|s| s.attributes).unwrap_or_default();
+        }
+
+        let mut all = Attributes::default();
+        let mut at = Some(sheet);
+        let mut steps = 0;
+
+        while let Some(index) = at
+            && steps <= self.sheets.len()
+        {
+            let use_ = &self.sheets[index];
+
+            if let Some(box_) = use_.sheet {
+                all = all.or(sheet_attributes(box_, use_.instance, variant));
+            }
+
+            at = use_.parent;
+            steps += 1;
+        }
+
+        all
+    }
+
+    /// The symbol use's instance data for `variant`.
+    fn variant_data(&self, symbol: usize, variant: Option<&str>) -> Option<&Variant> {
+        let use_ = self.symbols.get(symbol)?;
+        variant.and_then(|name| use_.instance?.variants.get(name))
+    }
+
+    /// The definition `variant` replaces the symbol use's with, if any.
+    fn replacement(&self, symbol: usize, variant: Option<&str>) -> Option<&Symbol> {
+        let use_ = self.symbols.get(symbol)?;
+
+        if variant == self.variant() {
+            return use_.variant_lib_symbol;
+        }
+
+        let schematic = self.sheets.get(use_.sheet)?.schematic?;
+        variant_lib_symbol(
+            schematic,
+            use_.symbol,
+            use_.lib_symbol,
+            self.variant_data(symbol, variant),
+        )
+    }
+
+    /// A field's text, resolved (KiCad's `SCH_FIELD::GetShownText` on a symbol).
+    fn symbol_field_shown(
+        &self,
+        run: &Run,
+        symbol: usize,
+        index: usize,
+        variant: Option<&str>,
+        depth: usize,
+    ) -> String {
+        let use_ = &self.symbols[symbol];
+        let Some(property) = use_.symbol.properties.get(index) else { return String::new() };
+        let data = self.variant_data(symbol, variant);
+
+        // The field's own text is unescaped; a variant's is used as written.
+        let text = if property.name == "Reference" {
+            use_.unit_reference.clone()
+        } else if data.is_some_and(|data| data.fields.contains_key(&property.name))
+            || self.replacement(symbol, variant).is_some_and(|replacement| {
+                replacement.property(&property.name).is_some_and(|f| !f.value.is_empty())
+            })
+        {
+            field_text(property, &use_.base_reference, data, self.replacement(symbol, variant))
+        } else {
+            unescape(&property.value)
+        };
+
+        if !text.contains("${") && !text.contains("@{") {
+            return text;
+        }
+
+        resolve_text_vars(&text, depth, &run.budget, &|token, depth| {
+            self.symbol_var(run, symbol, variant, token, depth + 1)
+        })
+    }
+
+    /// A field's text in `variant` as written, by name (KiCad's `GetFieldText`).
+    fn symbol_field_text(&self, symbol: usize, name: &str, variant: Option<&str>) -> String {
+        let use_ = &self.symbols[symbol];
+        let Some(property) = use_.symbol.property(name) else { return String::new() };
+        field_text(
+            property,
+            &use_.base_reference,
+            self.variant_data(symbol, variant),
+            self.replacement(symbol, variant),
+        )
+    }
+
+    /// KiCad's `SCH_SYMBOL::ResolveTextVar`.
+    fn symbol_var(
+        &self,
+        run: &Run,
+        symbol: usize,
+        variant: Option<&str>,
+        token: &str,
+        depth: usize,
+    ) -> Option<String> {
+        let use_ = &self.symbols[symbol];
+
+        // Simulation results and connectivity are not available.
+        if is_operating_point(token) || NET_FUNCTIONS.iter().any(|f| token.starts_with(f)) {
+            return None;
+        }
+
+        if token.contains(':') {
+            return Some(self.cross_reference(run, token, depth + 1));
+        }
+
+        for (index, property) in use_.symbol.properties.iter().enumerate() {
+            // A field whose text is only a reference to itself stops resolution, leaving the
+            // token's name (as KiCad does).
+            let own: String = property.value.chars().filter(|c| *c != ' ').collect();
+
+            if own.eq_ignore_ascii_case(&format!("${{{}}}", property.name)) {
+                return Some(token.to_owned());
+            }
+
+            if token.eq_ignore_ascii_case(&property.name) {
+                return Some(if property.name == "Reference" {
+                    use_.unit_reference.clone()
+                } else {
+                    self.symbol_field_shown(run, symbol, index, variant, depth + 1)
+                });
+            }
+        }
+
+        if SIM_FIELDS.contains(&token) {
+            return Some(String::new());
+        }
+
+        if self
+            .template_field_names()
+            .iter()
+            .any(|name| token == name || token == name.to_uppercase())
+        {
+            return Some(String::new());
+        }
+
+        let flag = |on: bool, text: &str| Some(if on { text.to_owned() } else { String::new() });
+        let lib_id = &use_.symbol.lib_id;
+
+        match token {
+            "FOOTPRINT_LIBRARY" | "FOOTPRINT_NAME" => {
+                let footprint = use_
+                    .symbol
+                    .properties
+                    .iter()
+                    .position(|p| p.name == "Footprint")
+                    .map(|index| self.symbol_field_shown(run, symbol, index, variant, depth + 1))
+                    .unwrap_or_default();
+                let mut parts = footprint.split(':').filter(|_| !footprint.is_empty());
+                let library = parts.next().unwrap_or_default();
+                let name = parts.next().unwrap_or_default();
+                return Some(if token == "FOOTPRINT_LIBRARY" { library } else { name }.to_owned());
+            }
+            "UNIT" => return Some(unit_name(use_.lib_symbol, use_.unit, &self.unit_naming, true)),
+            "SHORT_REFERENCE" => return Some(use_.reference.clone()),
+            "SYMBOL_LIBRARY" => {
+                return Some(lib_id.split_once(':').map_or("", |(lib, _)| lib).to_owned());
+            }
+            "SYMBOL_NAME" => {
+                return Some(lib_id.split_once(':').map_or(lib_id.as_str(), |(_, n)| n).to_owned());
+            }
+            "SYMBOL_DESCRIPTION" => {
+                let description = use_.lib_symbol.and_then(Symbol::description);
+                return Some(description.map(unescape).unwrap_or_default());
+            }
+            "SYMBOL_KEYWORDS" => {
+                return Some(
+                    use_.lib_symbol.map(|lib| unescape(&lib.keywords)).unwrap_or_default(),
+                );
+            }
+            "SYMBOL_IS_POWER" => return flag(use_.is_power(), "Power Symbol"),
+            "SYMBOL_IS_LOCAL_POWER" => {
+                let local = use_
+                    .lib_symbol
+                    .is_some_and(|lib| lib.power == Some(kanga_kicad_symbol::Power::Local));
+                return flag(local, "Local Power Symbol");
+            }
+            "EXCLUDE_FROM_BOM" => {
+                return flag(
+                    self.attributes_in(symbol, variant).exclude_from_bom,
+                    "Excluded from BOM",
+                );
+            }
+            "EXCLUDE_FROM_BOARD" => {
+                let excluded = self.attributes_in(symbol, variant).exclude_from_board;
+                return flag(excluded, "Excluded from board");
+            }
+            "EXCLUDE_FROM_SIM" => {
+                let excluded = self.attributes_in(symbol, variant).exclude_from_sim;
+                return flag(excluded, "Excluded from simulation");
+            }
+            "DNP" => return flag(self.attributes_in(symbol, variant).dnp, "DNP"),
+            _ => {}
+        }
+
+        if PIN_FUNCTIONS.iter().any(|f| token.starts_with(f)) {
+            return self.pin_function(symbol, token);
+        }
+
+        // Object properties are not modelled.
+        if token.starts_with("PROPERTY.") {
+            return None;
+        }
+
+        self.sheet_var(run, use_.sheet, token, depth + 1)
+    }
+
+    /// The pin functions that do not need connectivity: `REFERENCE(n)`, `SHORT_REFERENCE(n)`,
+    /// `UNIT(n)`, `PIN_NAME(n)`, `PIN_BASE_NAME(n)`, and `PIN_ALT_LIST(n)`.
+    fn pin_function(&self, symbol: usize, token: &str) -> Option<String> {
+        let use_ = &self.symbols[symbol];
+        let number = token.split_once('(').map_or("", |(_, rest)| rest);
+        let number = number.rsplit_once(')').map_or(number, |(inside, _)| inside);
+        let lib = use_.lib_symbol?;
+        let is_net = NET_FUNCTIONS.iter().any(|f| token.starts_with(f));
+        let all_pins = || {
+            lib.units.iter().flat_map(|unit| {
+                unit.items.iter().filter_map(|item| item.as_pin()).map(move |pin| (unit, pin))
+            })
+        };
+        let alternates = |pin: &Pin| pin.alternates.keys().cloned().collect::<Vec<_>>().join(", ");
+
+        if ["REFERENCE(", "SHORT_REFERENCE(", "UNIT("].iter().any(|f| token.starts_with(f)) {
+            let (unit, _) = all_pins().find(|(_, pin)| pin.number == number)?;
+            let unit = i32::try_from(unit.unit).unwrap_or(0);
+
+            return Some(if token.starts_with("REFERENCE(") {
+                if unit == 0 {
+                    use_.reference.clone()
+                } else {
+                    let suffix = &self.sheets[use_.sheet].ref_suffix;
+                    let name = unit_name(use_.lib_symbol, unit, &self.unit_naming, false);
+                    format!("{}{name}{suffix}", use_.base_reference)
+                }
+            } else if token.starts_with("SHORT_REFERENCE(") {
+                use_.reference.clone()
+            } else if unit == 0 {
+                String::new()
+            } else {
+                unit_name(use_.lib_symbol, unit, &self.unit_naming, false)
+            });
+        }
+
+        // The pins of the unit and body style shown come first.
+        let shown = |unit: &kanga_kicad_symbol::Unit| {
+            (unit.unit == 0 || i64::from(unit.unit) == i64::from(use_.unit))
+                && (unit.body_style == 0
+                    || i64::from(unit.body_style) == i64::from(use_.symbol.body_style))
+        };
+
+        if let Some((_, pin)) = all_pins().find(|(unit, pin)| shown(unit) && pin.number == number) {
+            if is_net {
+                return None;
+            }
+
+            return Some(if token.starts_with("PIN_NAME(") {
+                selected_alternate(use_.symbol, &pin.number).unwrap_or_else(|| pin.name.clone())
+            } else if token.starts_with("PIN_BASE_NAME(") {
+                pin.name.clone()
+            } else {
+                alternates(pin)
+            });
+        }
+
+        let Some((unit, pin)) = all_pins().find(|(_, pin)| pin.number == number) else {
+            return Some(format!("<Unresolved: pin {number}>"));
+        };
+
+        if token.starts_with("PIN_BASE_NAME(") {
+            return Some(pin.name.clone());
+        } else if token.starts_with("PIN_ALT_LIST(") {
+            return Some(alternates(pin));
+        }
+
+        // Another unit's pin: find where that unit is placed.
+        let unit = i32::try_from(unit.unit).unwrap_or(0);
+        let placed = self
+            .symbols
+            .iter()
+            .find(|other| other.reference == use_.reference && other.unit == unit);
+
+        let Some(placed) = placed else {
+            let name = unit_name(use_.lib_symbol, unit, &self.unit_naming, false);
+            return Some(format!("<Unit {name} not placed>"));
+        };
+
+        if is_net {
+            return None;
+        }
+
+        Some(selected_alternate(placed.symbol, &pin.number).unwrap_or_else(|| pin.name.clone()))
+    }
+
+    /// KiCad's `SCH_SHEET::ResolveTextVar`, for the sheet use `sheet`.
+    fn sheet_var(&self, run: &Run, sheet: usize, token: &str, depth: usize) -> Option<String> {
+        let use_ = self.sheets.get(sheet)?;
+
+        if token.contains(':') {
+            return Some(self.cross_reference(run, token, depth + 1));
+        }
+
+        match use_.sheet {
+            Some(box_) => {
+                for property in &box_.properties {
+                    let name = match property.name.as_str() {
+                        SHEET_NAME_FIELD => "SHEETNAME",
+                        SHEET_FILE_FIELD => "SHEETFILE",
+                        name => name,
+                    };
+
+                    if token == name {
+                        return Some(self.sheet_field_shown(run, sheet, &property.name, depth + 1));
+                    }
+                }
+            }
+            None if token == "SHEETNAME" => return Some(use_.path.name.clone()),
+            None if token == "SHEETFILE" => return Some(use_.path.file.clone()),
+            None => {}
+        }
+
+        if let Some(value) =
+            use_.schematic.and_then(|s| self.title_block_var(&s.title_block, token))
+        {
+            return Some(value);
+        }
+
+        let flag = |on: bool, text: &str| Some(if on { text.to_owned() } else { String::new() });
+
+        match token {
+            "#" => return Some(use_.path.page.clone()),
+            "##" => return Some(self.sheets.len().to_string()),
+            "SHEETPATH" => return Some(self.sheet_path_text(run, sheet, depth + 1)),
+            "EXCLUDE_FROM_BOM" => {
+                return flag(use_.attributes.exclude_from_bom, "Excluded from BOM");
+            }
+            "EXCLUDE_FROM_BOARD" => {
+                return flag(use_.attributes.exclude_from_board, "Excluded from board");
+            }
+            "EXCLUDE_FROM_SIM" => {
+                return flag(use_.attributes.exclude_from_sim, "Excluded from simulation");
+            }
+            "DNP" => return flag(use_.attributes.dnp, "DNP"),
+            _ => {}
+        }
+
+        match use_.parent {
+            Some(parent) => self.sheet_var(run, parent, token, depth + 1),
+            None => self.schematic_var(sheet, token),
+        }
+    }
+
+    /// A sheet box's field, resolved (KiCad's `SCH_FIELD::GetShownText` on a sheet).
+    fn sheet_field_shown(&self, run: &Run, sheet: usize, name: &str, depth: usize) -> String {
+        let use_ = &self.sheets[sheet];
+        let Some(property) = use_.sheet.and_then(|b| b.properties.iter().find(|p| p.name == name))
+        else {
+            return String::new();
+        };
+
+        // The variant's text is used as written; the field's own is unescaped.
+        let overridden = (name != SHEET_REF_SUFFIX_FIELD)
+            .then(|| self.variant().and_then(|v| use_.instance?.variants.get(v)?.fields.get(name)))
+            .flatten();
+        let text = overridden.cloned().unwrap_or_else(|| unescape(&property.value));
+
+        if !text.contains("${") && !text.contains("@{") {
+            return text;
+        }
+
+        resolve_text_vars(&text, depth, &run.budget, &|token, depth| {
+            self.sheet_var(run, sheet, token, depth + 1)
+        })
+    }
+
+    /// KiCad's `SCH_SHEET_PATH::PathHumanReadable`: `/`, then the name of each sheet below the
+    /// top level (and the top-level sheet's, if the project has several), each followed by `/`.
+    fn sheet_path_text(&self, run: &Run, sheet: usize, depth: usize) -> String {
+        let mut chain = Vec::new();
+        let mut at = Some(sheet);
+
+        while let Some(index) = at
+            && chain.len() <= self.sheets.len()
+        {
+            chain.push(index);
+            at = self.sheets[index].parent;
+        }
+
+        chain.reverse();
+        let mut text = String::from("/");
+
+        for (position, &index) in chain.iter().enumerate() {
+            let use_ = &self.sheets[index];
+
+            if position == 0 {
+                if self.project.top_level.len() > 1 {
+                    text.push_str(&use_.path.name);
+                    text.push('/');
+                }
+
+                continue;
+            }
+
+            text.push_str(&finalize(self.sheet_field_shown(run, index, SHEET_NAME_FIELD, depth)));
+            text.push('/');
+        }
+
+        text
+    }
+
+    /// KiCad's `SCHEMATIC::ResolveTextVar`, for the top-level sheet use `sheet`.
+    fn schematic_var(&self, sheet: usize, token: &str) -> Option<String> {
+        let use_ = self.sheets.get(sheet)?;
+        let root_file = self.project.top_level.first().map(String::as_str).unwrap_or_default();
+
+        match token {
+            "#" => return Some(use_.path.page.clone()),
+            "##" => return Some(self.sheets.len().to_string()),
+            "SHEETPATH" => {
+                let run = Run::new();
+                return Some(self.sheet_path_text(&run, sheet, 0));
+            }
+            "SHEETNAME" => return Some(use_.path.name.clone()),
+            "FILENAME" => return Some(root_file.rsplit('/').next().unwrap_or_default().to_owned()),
+            "FILEPATH" => return Some(root_file.to_owned()),
+            "PROJECTNAME" => return Some(self.project.name.clone()),
+            "VARIANTNAME" | "VARIANT" => return Some(self.variant.clone().unwrap_or_default()),
+            _ => {}
+        }
+
+        if let Some(value) =
+            use_.schematic.and_then(|s| self.title_block_var(&s.title_block, token))
+        {
+            return Some(value);
+        }
+
+        self.project_var(token)
+    }
+
+    /// KiCad's `TITLE_BLOCK::TextVarResolver`: the title block's entries, with the project's
+    /// variables in them expanded.
+    fn title_block_var(&self, title_block: &TitleBlock, token: &str) -> Option<String> {
+        let value = match token {
+            "ISSUE_DATE" => title_block.date.clone(),
+            "CURRENT_DATE" => return self.current_date.clone(),
+            "CURRENT_TIME_HH_MM_SS" => return self.current_time.clone(),
+            "REVISION" => title_block.revision.clone(),
+            "TITLE" => title_block.title.clone(),
+            "COMPANY" => title_block.company.clone(),
+            _ => {
+                let index = token
+                    .strip_prefix("COMMENT")
+                    .filter(|n| n.len() == 1)
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .filter(|n| (1..=9).contains(n))?;
+                title_block.comments.get(index - 1)?.clone()
+            }
+        };
+
+        let value = expand_text_vars(&value, 0, &|token| self.project_var(token));
+        (value != format!("${{{token}}}")).then_some(value)
+    }
+
+    /// KiCad's `PROJECT::TextVarResolver`.
+    fn project_var(&self, token: &str) -> Option<String> {
+        match token {
+            "PROJECTNAME" => Some(self.project.name.clone()),
+            "CURRENT_DATE" => self.current_date.clone(),
+            "CURRENT_TIME_HH_MM_SS" => self.current_time.clone(),
+            _ => self.text_variables.get(token).cloned(),
+        }
+    }
+
+    /// KiCad's `SCHEMATIC::ResolveCrossReference`: `REF:FIELD` or `REF:FIELD:VARIANT`, where
+    /// `REF` is a symbol's or sheet's UUID (or path of UUIDs) or a symbol's reference.
+    fn cross_reference(&self, run: &Run, token: &str, depth: usize) -> String {
+        let (reference, remainder) = token.split_once(':').unwrap_or((token, ""));
+        let (field, variant) = match remainder.split_once(':') {
+            Some((field, variant)) => (field, Some(variant)),
+            None => (remainder, None),
+        };
+
+        let uuids: Option<Vec<Uuid>> =
+            reference.split('/').filter(|s| !s.is_empty()).map(|s| s.parse().ok()).collect();
+
+        if let Some(uuids) = uuids.filter(|uuids| !uuids.is_empty())
+            && let Some((&uuid, sheet_path)) = uuids.split_last()
+        {
+            let in_path = |path: &[Uuid]| sheet_path.is_empty() || path == sheet_path;
+            let symbol = self
+                .symbols
+                .iter()
+                .position(|s| s.symbol.uuid == uuid && in_path(&self.sheets[s.sheet].path.path.0))
+                .or_else(|| self.symbols.iter().position(|s| s.symbol.uuid == uuid));
+
+            if let Some(symbol) = symbol {
+                return self.resolve_on_symbol(run, symbol, field, variant, depth);
+            }
+
+            let sheet = self
+                .sheets
+                .iter()
+                .position(|s| s.sheet.is_some_and(|b| b.uuid == uuid) && in_path(parent_of(s)))
+                .or_else(|| {
+                    self.sheets.iter().position(|s| s.sheet.is_some_and(|b| b.uuid == uuid))
+                });
+
+            if let Some(sheet) = sheet {
+                return self.sheet_var(run, sheet, remainder, depth + 1).unwrap_or_else(|| {
+                    let name = &self.sheets[sheet].path.name;
+                    format!("<Unresolved: {name}:{remainder}>")
+                });
+            }
+        }
+
+        // A unit's reference (U1A) names that unit; a package's (U1), any of its units.
+        let parts = self
+            .symbols
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.lib_symbol.is_some() && !s.reference.starts_with('#'));
+        let mut found = None;
+
+        for (index, symbol) in parts {
+            if symbol.unit_reference == reference {
+                found = Some(index);
+                break;
+            }
+
+            if found.is_none() && symbol.reference == reference {
+                found = Some(index);
+            }
+        }
+
+        match found {
+            Some(symbol) => self.resolve_on_symbol(run, symbol, field, variant, depth),
+            None => format!("<Unresolved: {reference}>"),
+        }
+    }
+
+    /// Resolves `field` on the symbol use `symbol` in `variant` (none if not given), for a
+    /// cross-reference.
+    fn resolve_on_symbol(
+        &self,
+        run: &Run,
+        symbol: usize,
+        field: &str,
+        variant: Option<&str>,
+        depth: usize,
+    ) -> String {
+        self.symbol_var(run, symbol, variant, field, depth + 1)
+            .unwrap_or_else(|| format!("<Unresolved: {}:{field}>", self.symbols[symbol].reference))
+    }
+
+    /// The field `name`'s text as written in `variant` for a symbol use, unresolved. Used by
+    /// bills of materials, which resolve it themselves.
+    pub fn field_text_in(
+        &self,
+        symbol: usize,
+        name: &str,
+        variant: Option<&str>,
+    ) -> Option<String> {
+        let use_ = self.symbols.get(symbol)?;
+        use_.symbol.property(name)?;
+        Some(self.symbol_field_text(symbol, name, variant))
+    }
+}
+
+/// The path of the sheet containing a sheet use (the path its sheet box's instance is keyed by).
+fn parent_of<'s>(sheet: &'s crate::DesignSheet<'_>) -> &'s [Uuid] {
+    let path = &sheet.path.path.0;
+    &path[..path.len().saturating_sub(1)]
+}
+
+/// The alternate function selected for pin `number` of a placed symbol.
+fn selected_alternate(
+    symbol: &kanga_kicad_schematic::PlacedSymbol,
+    number: &str,
+) -> Option<String> {
+    symbol.pins.iter().find(|pin| pin.number == number)?.alternate.clone().filter(|a| !a.is_empty())
+}
+
+/// Whether `token` asks for a simulation result: `OP`, optionally with `:pin` and
+/// `.precision` and `range` (KiCad's `^OP(:[^.]*)?(.([0-9])?([a-zA-Z]*))?$`).
+fn is_operating_point(token: &str) -> bool {
+    let Some(rest) = token.strip_prefix("OP") else { return false };
+    let rest = match rest.strip_prefix(':') {
+        Some(pin) => pin.find('.').map_or("", |at| &pin[at..]),
+        None => rest,
+    };
+
+    if rest.is_empty() {
+        return true;
+    }
+
+    // `.` in KiCad's pattern matches any one character.
+    let mut chars = rest.chars();
+    chars.next();
+    let rest = chars.as_str();
+    let rest = rest.strip_prefix(|c: char| c.is_ascii_digit()).unwrap_or(rest);
+    rest.chars().all(|c| c.is_ascii_alphabetic())
+}
+
+/// The budget shared by everything one resolution does.
+struct Run {
+    budget: Cell<usize>,
+}
+
+impl Run {
+    fn new() -> Self {
+        Self { budget: Cell::new(MAX_EXPANSION) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn operating_points() {
+        // KiCad's pattern also takes `OPEN`, reading `E` as the separator.
+        for token in ["OP", "OP:1", "OP:out.3V", "OP.2mA", "OP:power", "OPx", "OPEN"] {
+            assert!(is_operating_point(token), "{token}");
+        }
+
+        for token in ["OP.2m3", "VALUE", "OP:1.2.3", "XOP"] {
+            assert!(!is_operating_point(token), "{token}");
+        }
+    }
+}
