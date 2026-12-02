@@ -46,8 +46,8 @@ const MANDATORY_FIELDS: [(&str, Layer, bool); 4] = [
 /// fields were hidden unless their effects said otherwise.
 const FIELDS_VERSION: u32 = 20230620;
 
-/// Up to this version, a margin or clearance of zero meant none was set.
-const LAST_ZERO_MEANS_UNSET: u32 = 20240201;
+/// Before this version, a margin or clearance of zero meant none was set.
+const ZERO_MEANS_UNSET_BEFORE: u32 = 20240202;
 
 /// From this version, footprint zones and points are written relative to the footprint, rather
 /// than where they are on the board.
@@ -416,7 +416,7 @@ fn margin<T: FromSexpr + Default + PartialEq>(
 ) -> Result<Option<T>, DecodeError> {
     let value: T = d.single(ctx)?;
     Ok(Some(value)
-        .filter(|value| !(ctx.version <= LAST_ZERO_MEANS_UNSET && *value == T::default())))
+        .filter(|value| !(ctx.is_before(ZERO_MEANS_UNSET_BEFORE) && *value == T::default())))
 }
 
 impl Footprint {
@@ -723,6 +723,8 @@ impl Footprint {
                     return Ok(());
                 }
 
+                // Only the outline moves; KiCad writes and reads the fill where it is on the
+                // board in every version.
                 if ctx.is_before(FOOTPRINT_FRAME_VERSION) {
                     let placement = self.placement();
 
@@ -892,17 +894,18 @@ impl Footprint {
             }
         }
 
-        self.resolve_groups();
+        // Items that are not written are dropped first, so that groups do not keep them.
         self.constraints.retain(|constraint| !constraint.members.is_empty());
-
-        if self.net_tie_pad_groups.iter().all(String::is_empty) {
-            self.net_tie_pad_groups.clear();
-        }
-
         self.models.retain(|model| !model.filename.is_empty());
 
         if self.body.as_ref().is_some_and(|body| body.height <= PcbCoord::ZERO) {
             self.body = None;
+        }
+
+        self.resolve_groups();
+
+        if self.net_tie_pad_groups.iter().all(String::is_empty) {
+            self.net_tie_pad_groups.clear();
         }
 
         // Variant fields that match the footprint's are not written.
@@ -1459,6 +1462,7 @@ mod tests {
             footprint.attributes.exclude_from_bom && footprint.attributes.exclude_from_pos_files
         );
         assert_eq!(footprint.solder_mask_margin, None);
+
         assert!(
             matches!(&footprint.drawings[..], [Drawing::Text(text)] if text.text == "${REFERENCE}")
         );
@@ -1486,6 +1490,11 @@ mod tests {
         let footprint =
             decode("(footprint \"R\" (at 1 0) (point (at 3 0) (size 1) (layer \"F.Fab\")))");
         assert_eq!(footprint.points[0].position, mm(3.0, 0.0));
+
+        // Without a version, zero is an explicit margin.
+        let value = parse("(footprint \"R\" (clearance 0))").unwrap();
+        let footprint = Footprint::from_sexpr(&value, &Context::default()).unwrap();
+        assert_eq!(footprint.clearance, Some(PcbCoord::ZERO));
     }
 
     #[test]
@@ -1510,6 +1519,15 @@ mod tests {
         assert!(footprint.models.is_empty() && footprint.body.is_none());
         assert!(footprint.variants[0].fields.is_empty());
         written(&footprint);
+
+        // A group of items that are not written goes with them.
+        let footprint = decode(&format!(
+            "(footprint \"R\" (model (type extruded) (uuid \"{UUID}\") (overall_height 0)) \
+             (constraint (type parallel) (uuid \"22222222-2222-2222-2222-222222222222\")) (group \"\" \
+             (uuid \"33333333-3333-3333-3333-333333333333\") (members \"{UUID}\" \
+             \"22222222-2222-2222-2222-222222222222\")))"
+        ));
+        assert!(footprint.groups.is_empty() && footprint.constraints.is_empty());
 
         // Embedded files of a footprint on a board are written without their data.
         let footprint = decode(
