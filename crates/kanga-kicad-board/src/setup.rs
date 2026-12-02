@@ -1,7 +1,7 @@
 //! The board's settings: `(setup (stackup ...) (pad_to_mask_clearance 0) ... (pcbplotparams ...))`.
 
 use {
-    crate::{plot::PlotParams, stackup::Stackup},
+    crate::{plot::PlotParams, stackup::Stackup, util::as_written},
     kanga_kicad_board_item::{FrontBack, decode_point},
     kanga_kicad_common::{PcbCoord, PcbPoint},
     kanga_kicad_layer::Layer,
@@ -467,7 +467,7 @@ impl Setup {
                 "solder_mask_min_width" => setup.solder_mask_min_width = child.single(ctx)?,
                 "pad_to_paste_clearance" => setup.pad_to_paste_clearance = child.single(ctx)?,
                 "pad_to_paste_clearance_ratio" => {
-                    setup.pad_to_paste_clearance_ratio = child.single(ctx)?;
+                    setup.pad_to_paste_clearance_ratio = as_written(child.single(ctx)?);
                 }
                 "allow_soldermask_bridges_in_footprints" => {
                     setup.allow_soldermask_bridges_in_footprints = child.single(ctx)?;
@@ -651,6 +651,18 @@ mod tests {
              (front yes) (back yes)) (covering (front no) (back no)) (plugging (front no) (back \
              no)) (capping no) (filling no) (pcbplotparams "
         ), "{text}");
+
+        // Numbers with more digits than KiCad writes are kept as written.
+        let setup = decode(
+            "(setup (pad_to_paste_clearance_ratio -0.123456789012) (stackup (layer \"dielectric 1\" \
+             (type \"core\") (material \"FR4\") (epsilon_r 4.123456789012))) (pcbplotparams \
+             (dashed_line_dash_ratio 12.00000000001)))",
+        )
+        .unwrap();
+        assert_eq!(setup.pad_to_paste_clearance_ratio, -0.1234567890);
+        assert_eq!(setup.plot_params.dashed_line_dash_ratio, 12.0);
+        written(&setup);
+
         assert!(decode("(setup (bogus 1))").is_err());
         assert!(decode("(setup (zone_defaults (property (hatch_position (xy 0 0)))))").is_err());
     }

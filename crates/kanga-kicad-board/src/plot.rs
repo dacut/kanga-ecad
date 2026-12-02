@@ -1,6 +1,7 @@
 //! Plot settings: `(pcbplotparams (layerselection 0x...) ...)` (KiCad's `PCB_PLOT_PARAMS`).
 
 use {
+    crate::util::as_written,
     kanga_kicad_layer::{Layer, LayerSet},
     kanga_kicad_sexpr::{
         Atom, AtomKind, Context, DecodeError, EncodeError, FromSexpr, List, ListDecoder, ToSexpr,
@@ -409,8 +410,12 @@ impl FromSexpr for PlotParams {
                     };
                 }
                 "scaleselection" => params.scale_selection = int(child, 0, 4)? as u8,
-                "dashed_line_dash_ratio" => params.dashed_line_dash_ratio = child.single(ctx)?,
-                "dashed_line_gap_ratio" => params.dashed_line_gap_ratio = child.single(ctx)?,
+                "dashed_line_dash_ratio" => {
+                    params.dashed_line_dash_ratio = as_written(child.single(ctx)?);
+                }
+                "dashed_line_gap_ratio" => {
+                    params.dashed_line_gap_ratio = as_written(child.single(ctx)?);
+                }
                 "outputdirectory" => params.output_directory = child.single(ctx)?,
                 // HPGL is no longer supported, and the DXF mode is not kept.
                 "mode" | "hpglpennumber" | "hpglpenspeed" | "hpglpenoverlay" => {

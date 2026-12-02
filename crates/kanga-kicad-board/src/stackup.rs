@@ -1,6 +1,7 @@
 //! The board's physical stackup: `(stackup (layer "F.SilkS" (type "Top Silk Screen")) ...)`.
 
 use {
+    crate::util::as_written,
     kanga_kicad_common::PcbCoord,
     kanga_kicad_layer::Layer,
     kanga_kicad_sexpr::{
@@ -291,9 +292,9 @@ fn decode_layer(mut d: ListDecoder<'_>, ctx: &Context) -> Result<StackupLayer, D
                 child.finish()?;
             }
             "material" => sublayer.material = Some(child.single(ctx)?),
-            "epsilon_r" => sublayer.epsilon_r = child.single(ctx)?,
-            "loss_tangent" => sublayer.loss_tangent = child.single(ctx)?,
-            "spec_frequency" => sublayer.spec_frequency = child.single(ctx)?,
+            "epsilon_r" => sublayer.epsilon_r = as_written(child.single(ctx)?),
+            "loss_tangent" => sublayer.loss_tangent = as_written(child.single(ctx)?),
+            "spec_frequency" => sublayer.spec_frequency = as_written(child.single(ctx)?),
             "dielectric_model" => {
                 sublayer.dielectric_model = match keyword(&mut child)? {
                     "constant" => DielectricModel::Constant,

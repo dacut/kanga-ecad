@@ -36,6 +36,7 @@ mod layers;
 mod plot;
 mod setup;
 mod stackup;
+mod util;
 
 pub use {
     board::{Board, BoardDrawing, BoardVariant, GENERATOR, NetChain, TrackItem},

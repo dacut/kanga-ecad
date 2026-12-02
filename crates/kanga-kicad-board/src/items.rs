@@ -1,6 +1,7 @@
 //! Items found only on boards: targets, grid items, drill maps, and generators.
 
 use {
+    crate::util::as_written_g10,
     kanga_kicad_board_item::{
         OutlinePoint, Via, decode_outline, decode_point, decode_uuid, encode_outline, point_list,
         push_flag, push_uuid,
@@ -175,9 +176,9 @@ fn unsigned(d: ListDecoder<'_>, ctx: &Context) -> Result<u32, DecodeError> {
     Ok(d.single::<i64>(ctx)? as i32 as u32)
 }
 
-/// An angle as a grid item keeps one: its magnitude, at least 0.001°.
+/// An angle as a grid item keeps one: its magnitude, at least 0.001°, as it is written.
 fn grid_angle(degrees: f64) -> Angle {
-    Angle(degrees.abs().max(0.001))
+    Angle(as_written_g10(degrees.abs().max(0.001)))
 }
 
 /// Reads `(grid_item ...)` as KiCad's `parsePCB_GRID_ITEM` does: the type comes before the extent
@@ -242,7 +243,7 @@ impl FromSexpr for GridItem {
                         PcbCoord(point.y.0.saturating_abs()),
                     );
                 }
-                "angle" => item.angle = child.single(ctx)?,
+                "angle" => item.angle = Angle(as_written_g10(child.single(ctx)?)),
                 "priority" => item.priority = unsigned(child, ctx)?.max(1),
                 "tick_interval" => item.tick_interval = unsigned(child, ctx)?,
                 "affects" => {
@@ -578,7 +579,9 @@ fn decode_property_value(
         Value::Atom(atom) => match (atom.kind(), atom.text()) {
             (AtomKind::Symbol, "yes") => GeneratorValue::Bool(true),
             (AtomKind::Symbol, "no") => GeneratorValue::Bool(false),
-            (AtomKind::Number, _) => GeneratorValue::Number(f64::from_sexpr(value, ctx)?),
+            (AtomKind::Number, _) => {
+                GeneratorValue::Number(as_written_g10(f64::from_sexpr(value, ctx)?))
+            }
             (AtomKind::String, text) => GeneratorValue::String(text.to_owned()),
             _ => return Err(DecodeError::expected("a number, string, yes, no, or a list", value)),
         },
