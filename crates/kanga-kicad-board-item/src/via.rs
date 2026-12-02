@@ -105,7 +105,8 @@ pub enum ViaPadstack {
 ///   their layers ordered front to back.
 /// - A drill of `-0.000001` (written for vias that took their drill from their net class) is no
 ///   drill.
-/// - Back drills and tertiary drills between layers that are not copper are dropped.
+/// - Back drills and tertiary drills between layers that are not copper are dropped, wherever they
+///   are written.
 /// - Sizes are not negative, and the sizes of a front, inner, and back padstack not given are
 ///   the front's.
 /// - Files before version `20250228` had no covering, plugging, filling, or capping, which are
@@ -225,18 +226,14 @@ impl Via {
     }
 
     /// Sets the layers as KiCad's `PCB_VIA::SetLayerPair` does: a through via joins front and back
-    /// copper, other vias are ordered front to back, and back drills between layers that are not
-    /// copper are dropped.
+    /// copper, and other vias are ordered front to back. As in KiCad, the via's type is the one
+    /// read so far, so a type written after the layers does not change them.
     fn set_layers(&mut self, top: Layer, bottom: Layer) {
         (self.top, self.bottom) =
             if self.kind == ViaType::Through { (Layer::F_CU, Layer::B_CU) } else { (top, bottom) };
 
         if !is_lower(self.bottom, self.top) {
             (self.top, self.bottom) = (self.bottom, self.top);
-        }
-
-        for drill in [&mut self.backdrill, &mut self.tertiary_drill] {
-            *drill = drill.filter(|drill| drill.start.is_copper() && drill.end.is_copper());
         }
     }
 
@@ -418,6 +415,13 @@ impl FromSexpr for Via {
             (via.top, via.bottom) = (Layer::F_CU, Layer::B_CU);
         } else if !is_lower(via.bottom, via.top) {
             (via.top, via.bottom) = (via.bottom, via.top);
+        }
+
+        // KiCad drops back drills between layers that are not copper when it sets the via's
+        // layers, which it writes after them; they are dropped wherever they are, so that what is
+        // written reads back the same.
+        for drill in [&mut via.backdrill, &mut via.tertiary_drill] {
+            *drill = drill.filter(|drill| drill.start.is_copper() && drill.end.is_copper());
         }
 
         via.padstack = match sizes {
@@ -674,6 +678,25 @@ mod tests {
         )
         .unwrap();
         assert_eq!(via.backdrill, None);
+
+        // Wherever they are written.
+        let via = decode(
+            "(via (layers \"F.Cu\" \"B.Cu\") (tertiary_drill (size 0.3) (layers \"F.Cu\" \
+             \"F.Mask\")))",
+        )
+        .unwrap();
+        assert_eq!(via.tertiary_drill, None);
+        assert_eq!(
+            decode("(via (backdrill (size 0.3) (layers \"B.Cu\" \"Edge.Cuts\")))")
+                .unwrap()
+                .backdrill,
+            None
+        );
+
+        // As in KiCad, a type after the layers leaves a through via's.
+        let via = decode("(via (layers \"In1.Cu\" \"In2.Cu\") blind)").unwrap();
+        assert_eq!((via.kind, via.top, via.bottom), (ViaType::Blind, Layer::F_CU, Layer::B_CU));
+        written(&via);
     }
 
     #[test]
