@@ -26,7 +26,8 @@ pub struct Target {
     /// The target's size. `(size 5)`.
     pub size: PcbCoord,
 
-    /// The line width, written when not zero; 0.2 mm if not given. `(width 0.2)`.
+    /// The line width; 0.2 mm if not given, or zero, as KiCad does not write a zero width.
+    /// `(width 0.2)`.
     pub width: PcbCoord,
 
     /// The layer. `Edge.Cuts` if not given.
@@ -68,7 +69,12 @@ impl FromSexpr for Target {
             match child.head() {
                 "at" => target.position = decode_point(child, ctx)?,
                 "size" => target.size = child.single(ctx)?,
-                "width" => target.width = child.single(ctx)?,
+                // KiCad does not write a zero width, which reads back as the default.
+                "width" => {
+                    target.width = Some(child.single::<PcbCoord>(ctx)?)
+                        .filter(|width| *width != PcbCoord::ZERO)
+                        .unwrap_or(PcbCoord::from_mm(0.2));
+                }
                 "layer" => target.layer = child.single(ctx)?,
                 "uuid" | "tstamp" => target.uuid = decode_uuid(child, ctx)?,
                 "custom_property" => target.custom_properties.decode_entry(child, ctx)?,
@@ -136,7 +142,8 @@ pub struct GridItem {
     /// The grid's rotation, written when not zero. `(angle a)`.
     pub angle: Angle,
 
-    /// Which grid wins where grids overlap: higher wins, and it is at least 1. `(priority 1)`.
+    /// Which grid wins where grids overlap: higher wins, and it is at least 1. `(priority 1)`. A
+    /// negative priority wraps around, as in KiCad.
     pub priority: u32,
 
     /// Every how many lines a major line is drawn, written when not zero. `(tick_interval n)`.
@@ -159,6 +166,13 @@ pub struct GridItem {
 
     /// User-defined key/value data.
     pub custom_properties: CustomProperties,
+}
+
+/// Reads an unsigned value as KiCad does (`static_cast<unsigned>( parseInt() )`): a negative
+/// number wraps around, and so does a number past the range of an `int`, so that what is written
+/// reads back the same.
+fn unsigned(d: ListDecoder<'_>, ctx: &Context) -> Result<u32, DecodeError> {
+    Ok(d.single::<i64>(ctx)? as i32 as u32)
 }
 
 /// An angle as a grid item keeps one: its magnitude, at least 0.001°.
@@ -229,8 +243,8 @@ impl FromSexpr for GridItem {
                     );
                 }
                 "angle" => item.angle = child.single(ctx)?,
-                "priority" => item.priority = (child.single::<i32>(ctx)? as u32).max(1),
-                "tick_interval" => item.tick_interval = child.single::<i32>(ctx)? as u32,
+                "priority" => item.priority = unsigned(child, ctx)?.max(1),
+                "tick_interval" => item.tick_interval = unsigned(child, ctx)?,
                 "affects" => {
                     item.affects_cursor = false;
                     item.affects_routing = false;
@@ -778,7 +792,8 @@ mod tests {
         round_trip::<Target>(&format!(
             "(target x (at 1 2) (size 3) (width 0.1) (layer \"Dwgs.User\") (uuid \"{UUID}\"))"
         ));
-        let target = Target::from_sexpr(&parse("(target (at 0 0))").unwrap(), &BOARD).unwrap();
+        let target =
+            Target::from_sexpr(&parse("(target (at 0 0) (width 0))").unwrap(), &BOARD).unwrap();
         assert_eq!(
             target.to_sexpr(&BOARD).unwrap().to_string(),
             "(target plus (at 0 0) (size 5) (width 0.2) (layer \"Edge.Cuts\"))"
@@ -797,6 +812,16 @@ mod tests {
              (cursor yes) (routing yes) (placement yes)))",
         );
         assert!(matches!(polar.geometry, GridGeometry::Polar { .. }));
+
+        // Negative values wrap around, as in KiCad, and read back the same.
+        let wrapped = GridItem::from_sexpr(
+            &parse("(grid_item xy (priority -1) (tick_interval -2))").unwrap(),
+            &BOARD,
+        )
+        .unwrap();
+        assert_eq!((wrapped.priority, wrapped.tick_interval), (u32::MAX, u32::MAX - 1));
+        let reread = GridItem::from_sexpr(&wrapped.to_sexpr(&BOARD).unwrap(), &BOARD).unwrap();
+        assert_eq!(reread, wrapped);
 
         let clamped = GridItem::from_sexpr(
             &parse("(grid_item polar (extent -3 0) (spacing 0 -5) (priority 0))").unwrap(),

@@ -51,6 +51,11 @@ impl LayerType {
         }
     }
 
+    /// Whether the type is one of copper layers: signal, power, mixed, or jumper.
+    pub const fn is_copper(self) -> bool {
+        matches!(self, Self::Signal | Self::Power | Self::Mixed | Self::Jumper)
+    }
+
     /// The type for `keyword`, as KiCad's `LAYER::ParseType` reads it: anything else is
     /// [`User`](Self::User).
     pub fn from_keyword(keyword: &str) -> Self {
@@ -177,8 +182,9 @@ fn decode_entry(value: &Value, ctx: &Context) -> Result<Entry, DecodeError> {
 /// Reads `(layers ...)` as KiCad's `parseLayers` does, giving the layers in the order KiCad
 /// writes them.
 ///
-/// The copper layers come first, up to the first layer whose type is not a copper type; the first
-/// is front copper, the last back copper, and those between are the inner layers they name (or, if
+/// The copper layers come first, up to the first layer whose type is not a copper type (KiCad
+/// stops only at `user`, so that it reads a user layer on the front or back that it writes there
+/// as copper, and then rejects the board); the first is front copper, the last back copper, and those between are the inner layers they name (or, if
 /// they name none, the inner layers in turn). There must be an even number of them, at least two.
 /// The other layers must have their own names.
 pub(crate) fn decode_layers(
@@ -191,10 +197,8 @@ pub(crate) fn decode_layers(
         entries.push(decode_entry(value, ctx)?);
     }
 
-    let copper_count = entries
-        .iter()
-        .position(|entry| entry.layer_type == LayerType::User)
-        .unwrap_or(entries.len());
+    let copper_count =
+        entries.iter().position(|entry| !entry.layer_type.is_copper()).unwrap_or(entries.len());
 
     if copper_count < 2 || copper_count % 2 != 0 {
         return Err(DecodeError::invalid(
@@ -250,7 +254,9 @@ pub(crate) fn encode_layers(layers: &[BoardLayer]) -> Result<List, EncodeError> 
     let mut list = List::named("layers")?;
 
     for layer in sorted {
-        let printed_type = if layer.layer.is_copper()
+        let printed_type = if layer.layer.is_copper() && !layer.layer_type.is_copper() {
+            LayerType::Signal
+        } else if layer.layer.is_copper()
             || (layer.layer.is_user()
                 && matches!(layer.layer_type, LayerType::Front | LayerType::Back))
         {
@@ -319,6 +325,13 @@ mod tests {
             "(layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal) (9 \"F.Adhes\" user) (25 \
              \"Edge.Cuts\" user) (41 \"User.2\" user))"
         );
+
+        // A user layer on a side ends the copper layers, as written without technical layers.
+        let src = "(layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal) (39 \"User.1\" front) (41 \
+                   \"User.2\" back))";
+        let layers = decode(src).unwrap();
+        assert_eq!(layers[2].layer_type, LayerType::Front);
+        assert_eq!(encode(&layers), src);
     }
 
     #[test]

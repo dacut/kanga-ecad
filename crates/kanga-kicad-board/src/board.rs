@@ -201,7 +201,8 @@ pub struct NetChain {
 /// - Nets given by number, in files before version `20251028`, are named from the board's net
 ///   list, which is not kept; KiCad writes nets by name.
 /// - Tracks not on a copper layer, and zones with no outline, are dropped, as KiCad drops them.
-/// - Zones are limited to the board's layers, with their fills on other layers dropped.
+/// - Zones, in footprints too, are limited to the board's layers, with their fills on other
+///   layers dropped.
 /// - Group and generator members the board does not have are dropped, and then groups left
 ///   empty, and tuning patterns and via stacks left empty. A generator whose member tracks and
 ///   vias are all on one layer is on that layer, unless it is a via stack.
@@ -218,8 +219,9 @@ pub struct NetChain {
 /// - Drill charts and stackup tables are kept as written.
 /// - KiCad writes the embedded files of footprints in the board's; here only the board's own are
 ///   written.
-/// - KiCad asks the user what to do with items on layers the board does not define; here they are
-///   an error, as when KiCad has no user to ask.
+/// - KiCad asks the user what to do with items on unknown layers (names that are not KiCad's
+///   layer names); here they are an error, as when KiCad has no user to ask. Items on KiCad's
+///   layers that the board does not have are kept, as in KiCad.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Board {
     /// The format version read from the file. Boards are always written in the current version,
@@ -483,7 +485,11 @@ impl Board {
 
         self.zones.retain(|zone| zone.outline.iter().any(|polygon| !polygon.is_empty()));
 
-        for zone in &mut self.zones {
+        // KiCad writes zones, in footprints too, on the board's layers only. With none left, it
+        // keeps the zone's own.
+        let footprint_zones = self.footprints.iter_mut().flat_map(|footprint| &mut footprint.zones);
+
+        for zone in self.zones.iter_mut().chain(footprint_zones) {
             let layers = zone.layers & enabled;
 
             if !layers.is_empty() {
@@ -1017,6 +1023,8 @@ mod tests {
              (zone (net \"\") (layers \"F.Cu\" \"In1.Cu\") (polygon (pts (xy 0 0) (xy 1 0) (xy 1 1))) \
              (filled_polygon (layer \"In1.Cu\") (pts (xy 0 0) (xy 1 0) (xy 1 1)))) \
              (zone (net \"\") (layer \"F.Cu\") (polygon (pts))) \
+             (footprint \"R\" (layer \"F.Cu\") (zone (net \"\") (layers \"*.Cu\") (polygon (pts \
+             (xy 0 0) (xy 1 0) (xy 1 1))))) \
              (gr_line (start 0 0) (end 1 0) (stroke (width 0.1) (type solid)) (layer \"Edge.Cuts\") \
              (uuid \"{UUID2}\")) \
              (group \"g\" (uuid \"33333333-3333-3333-3333-333333333333\") (members \"{UUID1}\")) \
@@ -1034,6 +1042,7 @@ mod tests {
         assert_eq!(board.zones.len(), 1);
         assert_eq!(board.zones[0].layers, LayerSet::of(&[Layer::F_CU]));
         assert!(board.zones[0].filled_polygons.is_empty());
+        assert_eq!(board.footprints[0].zones[0].layers, LayerSet::of(&[Layer::F_CU, Layer::B_CU]));
         assert_eq!(board.groups.len(), 1);
         assert_eq!(board.groups[0].members.len(), 1);
         assert_eq!(board.generators.len(), 1);
