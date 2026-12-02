@@ -8,7 +8,7 @@ use {
         matcher::Matcher,
         refs::{SplitReference, format_ranges, ref_des_prefix, split_reference},
     },
-    kanga_kicad_common::str_num_cmp,
+    kanga_kicad_common::{sort_leniently, str_num_cmp},
     kanga_kicad_design::Design,
     kanga_kicad_schematic::SYMBOL_FIELDS,
     std::{
@@ -345,7 +345,7 @@ impl<'d, 'a> Bom<'d, 'a> {
             .iter()
             .map(|row| {
                 let mut symbols = row.symbols.clone();
-                symbols.sort_by(|a, b| self.cmp_items(*a, *b));
+                sort_leniently(&mut symbols, |a, b| self.cmp_items(*a, *b));
                 symbols
             })
             .collect();
@@ -367,14 +367,17 @@ impl<'d, 'a> Bom<'d, 'a> {
             .collect();
         let mut order: Vec<usize> = (0..self.rows.len()).collect();
 
-        order.sort_by(|&a, &b| {
+        // KiCad's value comparison is not a total order (`1` equals `1V`, which equals `1x`, but
+        // `1` comes before `1x`), so the rows are sorted with a sort that tolerates that. Values
+        // it finds equal are ordered by reference, as identical ones are.
+        sort_leniently(&mut order, |&a, &b| {
             let (lhs, rhs) = (&self.rows[a], &self.rows[b]);
             let (first_a, first_b) = (lhs.symbols[0], rhs.symbols[0]);
 
             let ordering = if keys[a] == keys[b] || sort_column == "Reference" {
                 self.cmp_items(first_a, first_b)
             } else {
-                value_cmp(&keys[a], &keys[b])
+                value_cmp(&keys[a], &keys[b]).then_with(|| self.cmp_items(first_a, first_b))
             };
 
             if preset.sort_ascending { ordering } else { ordering.reverse() }
@@ -554,7 +557,7 @@ impl<'d, 'a> Bom<'d, 'a> {
         if name == "Reference" || name == QUANTITY || name == ITEM_NUMBER {
             // Other units of the same part count once.
             let mut parts: Vec<usize> = row.symbols.clone();
-            parts.sort_by(|a, b| self.cmp_items(*a, *b));
+            sort_leniently(&mut parts, |a, b| self.cmp_items(*a, *b));
             parts.dedup_by(|b, a| self.unit_match(*a, *b));
 
             return match name {

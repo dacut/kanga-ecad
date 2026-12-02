@@ -731,3 +731,25 @@ fn runaway_text_variables() {
     let value = design.shown_field(0, "Value").unwrap();
     assert!(value.len() <= 2 * text::MAX_EXPANSION, "{}", value.len());
 }
+
+#[test]
+fn runaway_title_block() {
+    // Each of the title's 1,024 references is to a 4 KiB variable.
+    let title = "${X}".repeat(1024);
+    let root = format!(
+        "(title_block (title \"{title}\")) {}{}",
+        symbol(
+            0x10,
+            "Device:R",
+            &[("Reference", "R1"), ("Value", "${TITLE}")],
+            "",
+            &[(&format!("/{}", u(1)), "R1", 1, "")]
+        ),
+        root_pages(),
+    );
+    let pro = format!(r#"{{"text_variables": {{"X": "{}"}}}}"#, "x".repeat(4096));
+    let project = project(&[("demo.kicad_pro", pro), ("demo.kicad_sch", schematic(1, &root))]);
+    let design = Design::new(&project, &DesignOptions::default());
+    let value = design.shown_field(0, "Value").unwrap();
+    assert!(value.len() <= 2 * text::MAX_EXPANSION, "{}", value.len());
+}

@@ -7,7 +7,7 @@ use {
         Attributes, Design,
         sheet::sheet_attributes,
         symbol::{field_text, symbol_attributes, unit_name, variant_lib_symbol},
-        text::{MAX_EXPANSION, expand_text_vars, finalize, resolve_text_vars},
+        text::{MAX_EXPANSION, charge, expand_text_vars, finalize, resolve_text_vars},
     },
     kanga_kicad_common::{TitleBlock, Uuid},
     kanga_kicad_schematic::{SHEET_FILE_FIELD, SHEET_NAME_FIELD, SHEET_REF_SUFFIX_FIELD, Variant},
@@ -450,7 +450,7 @@ impl Design<'_> {
         }
 
         if let Some(value) =
-            use_.schematic.and_then(|s| self.title_block_var(&s.title_block, token))
+            use_.schematic.and_then(|s| self.title_block_var(run, &s.title_block, token))
         {
             return Some(value);
         }
@@ -476,7 +476,7 @@ impl Design<'_> {
 
         match use_.parent {
             Some(parent) => self.sheet_var(run, parent, token, depth + 1),
-            None => self.schematic_var(sheet, token),
+            None => self.schematic_var(run, sheet, token),
         }
     }
 
@@ -541,17 +541,14 @@ impl Design<'_> {
     }
 
     /// KiCad's `SCHEMATIC::ResolveTextVar`, for the top-level sheet use `sheet`.
-    fn schematic_var(&self, sheet: usize, token: &str) -> Option<String> {
+    fn schematic_var(&self, run: &Run, sheet: usize, token: &str) -> Option<String> {
         let use_ = self.sheets.get(sheet)?;
         let root_file = self.project.top_level.first().map(String::as_str).unwrap_or_default();
 
         match token {
             "#" => return Some(use_.path.page.clone()),
             "##" => return Some(self.sheets.len().to_string()),
-            "SHEETPATH" => {
-                let run = Run::new();
-                return Some(self.sheet_path_text(&run, sheet, 0));
-            }
+            "SHEETPATH" => return Some(self.sheet_path_text(run, sheet, 0)),
             "SHEETNAME" => return Some(use_.path.name.clone()),
             "FILENAME" => return Some(root_file.rsplit('/').next().unwrap_or_default().to_owned()),
             "FILEPATH" => return Some(root_file.to_owned()),
@@ -561,7 +558,7 @@ impl Design<'_> {
         }
 
         if let Some(value) =
-            use_.schematic.and_then(|s| self.title_block_var(&s.title_block, token))
+            use_.schematic.and_then(|s| self.title_block_var(run, &s.title_block, token))
         {
             return Some(value);
         }
@@ -570,8 +567,8 @@ impl Design<'_> {
     }
 
     /// KiCad's `TITLE_BLOCK::TextVarResolver`: the title block's entries, with the project's
-    /// variables in them expanded.
-    fn title_block_var(&self, title_block: &TitleBlock, token: &str) -> Option<String> {
+    /// variables in them expanded (each charged to the run's budget).
+    fn title_block_var(&self, run: &Run, title_block: &TitleBlock, token: &str) -> Option<String> {
         let value = match token {
             "ISSUE_DATE" => title_block.date.clone(),
             "CURRENT_DATE" => return self.current_date.clone(),
@@ -589,7 +586,9 @@ impl Design<'_> {
             }
         };
 
-        let value = expand_text_vars(&value, 0, &|token| self.project_var(token));
+        let value = expand_text_vars(&value, 0, &|token| {
+            self.project_var(token).and_then(|value| charge(&run.budget, value))
+        });
         (value != format!("${{{token}}}")).then_some(value)
     }
 

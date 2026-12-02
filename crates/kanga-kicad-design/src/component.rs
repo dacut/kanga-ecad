@@ -2,7 +2,7 @@
 
 use {
     crate::{DesignSymbol, Field},
-    kanga_kicad_common::{Uuid, str_num_cmp},
+    kanga_kicad_common::{Uuid, sort_leniently, str_num_cmp},
     kanga_kicad_schematic::SYMBOL_FIELDS,
     std::collections::HashMap,
 };
@@ -94,7 +94,7 @@ pub(crate) fn group_components(symbols: &[DesignSymbol<'_>]) -> Vec<Component> {
         })
         .collect();
 
-    components.sort_by(|(sheet_a, a), (sheet_b, b)| {
+    sort_leniently(&mut components, |(sheet_a, a), (sheet_b, b)| {
         sheet_a.cmp(sheet_b).then_with(|| str_num_cmp(&a.reference, &b.reference, true))
     });
 

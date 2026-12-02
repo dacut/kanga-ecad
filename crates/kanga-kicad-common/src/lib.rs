@@ -43,6 +43,7 @@ mod fill;
 mod line_ending;
 mod paper;
 mod property;
+mod sort;
 mod strings;
 mod stroke;
 mod text;
@@ -59,6 +60,7 @@ pub use {
     line_ending::{LineEnding, LineEndingStyle},
     paper::{Paper, PaperSize},
     property::{CustomProperties, Property},
+    sort::sort_leniently,
     strings::str_num_cmp,
     stroke::{LineStyle, Stroke},
     text::{Font, HorizontalAlign, Justify, Margins, TextEffects, TextSize, VerticalAlign},

@@ -261,3 +261,29 @@ fn field_lists() {
         ]
     );
 }
+
+#[test]
+fn sorting_by_values_kicad_finds_equal() {
+    // `1` equals `1V` and `1V` equals `1x`, but `1` comes before `1x`: not a total order, so
+    // sorting must not depend on one. `10k` and `10K` are equal, so their references decide.
+    let parts: Vec<Part<'_>> = vec![
+        (1, "Device:R", "R3", 1, "10k", "R:0603", NONE, ""),
+        (2, "Device:R", "R2", 1, "10K", "R:0603", NONE, ""),
+        (3, "Device:R", "R1", 1, "10k", "R:0603", NONE, ""),
+        (4, "Device:C", "C3", 1, "1x", "C:0402", NONE, ""),
+        (5, "Device:C", "C2", 1, "1V", "C:0402", NONE, ""),
+        (6, "Device:C", "C1", 1, "1", "C:0402", NONE, ""),
+    ];
+    let project = project(&parts, "{}");
+    let design = Design::new(&project, &DesignOptions::default());
+    let preset = BomPreset {
+        sort_field: "Value".to_owned(),
+        ..FieldList::default().with_fields("Reference,Value", "").to_preset(&design)
+    };
+    let bom = Bom::new(&design, &preset);
+    let references: Vec<String> =
+        bom.cells(&BomFormat::default()).into_iter().map(|row| row[0].clone()).collect();
+
+    assert_eq!(references.len(), 6);
+    assert_eq!(&references[3..], ["R1", "R2", "R3"]);
+}
