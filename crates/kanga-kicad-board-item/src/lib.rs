@@ -1,5 +1,5 @@
-//! The items KiCad boards and footprints share: graphic shapes, text, zones, dimensions, and the
-//! rest (KiCad's `BOARD_ITEM`s).
+//! The items of KiCad boards and footprints: graphic shapes, text, zones, dimensions, tracks, vias,
+//! and the rest (KiCad's `BOARD_ITEM`s), with the settings pads and vias share.
 //!
 //! Each item reads and writes its S-expression form ([`FromSexpr`], [`ToSexpr`]) as KiCad's
 //! board parser (`PCB_IO_KICAD_SEXPR_PARSER`) and writer (`PCB_IO_KICAD_SEXPR`) do, including
@@ -46,15 +46,20 @@
 
 mod barcode;
 mod dimension;
+mod drill;
+mod front_back;
 mod geometry;
 mod group;
 mod image;
 mod net;
 mod shape;
 mod table;
+mod teardrop;
 mod text;
 mod text_box;
+mod track;
 mod util;
+mod via;
 mod zone;
 
 pub use {
@@ -63,15 +68,20 @@ pub use {
         Dimension, DimensionFormat, DimensionKind, DimensionStyle, DimensionUnits, Orientation,
         TextFrame, TextPosition, UnitsFormat,
     },
+    drill::{LayerDrill, PostMachining, PostMachiningMode},
+    front_back::FrontBack,
     geometry::{OutlinePoint, decode_outline, encode_outline},
     group::{Constraint, ConstraintAnchor, ConstraintMember, ConstraintType, Group},
     image::{BoardPoint, ReferenceImage},
     net::NetRef,
     shape::{DEFAULT_LINE_WIDTH, Shape, ShapeFill, ShapeGeometry},
     table::{Table, TableCell},
+    teardrop::TeardropParameters,
     text::{FootprintTextKind, RenderCache, Text},
     text_box::{TextBox, TextBoxShape},
+    track::{DEFAULT_TRACK_WIDTH, Track},
     util::{decode_point, decode_uuid, maybe_absent_bool, point_list, push_flag, push_uuid},
+    via::{Via, ViaPadstack, ViaType, ViaUnusedLayers},
     zone::{
         CornerSmoothing, FilledPolygon, HatchFill, HatchStyle, IslandRemoval, PadConnection,
         PlacementSource, RepeatLayout, RuleArea, TeardropType, Thieving, ThievingPattern, Zone,

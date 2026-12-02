@@ -1,7 +1,7 @@
 //! Teardrop settings: `(teardrops ...)` (KiCad's `TEARDROP_PARAMETERS`).
 
 use {
-    kanga_kicad_board_item::maybe_absent_bool,
+    crate::maybe_absent_bool,
     kanga_kicad_common::PcbCoord,
     kanga_kicad_sexpr::{
         Context, DecodeError, EncodeError, Entry, FromSexpr, List, ListDecoder, ToSexpr, Value,

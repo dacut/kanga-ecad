@@ -2,13 +2,13 @@
 
 use {
     crate::{
-        drill::{Drill, DrillShape, LayerDrill, PostMachining, encode_drill},
+        drill::{Drill, DrillShape, encode_drill},
         padstack::{LayerTarget, Padstack, PadstackLayer, PadstackReader},
         primitive::PadPrimitive,
-        teardrop::TeardropParameters,
     },
     kanga_kicad_board_item::{
-        NetRef, decode_point, decode_uuid, maybe_absent_bool, point_list, push_uuid,
+        FrontBack, LayerDrill, NetRef, PostMachining, TeardropParameters, decode_point,
+        decode_uuid, maybe_absent_bool, point_list, push_uuid,
     },
     kanga_kicad_common::{Angle, CustomProperties, PcbCoord, PcbPoint, Uuid},
     kanga_kicad_layer::{Layer, LayerSet},
@@ -423,68 +423,6 @@ pub(crate) fn decode_options(
     Ok((clearance, anchor))
 }
 
-/// Whether the solder mask covers a pad on each side: `(tenting (front yes) (back none))`.
-///
-/// `None` follows the board's setting.
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
-pub struct Tenting {
-    /// Whether the front is covered.
-    pub front: Option<bool>,
-
-    /// Whether the back is covered.
-    pub back: Option<bool>,
-}
-
-impl Tenting {
-    /// Reads `(tenting ...)` as KiCad's `parseFrontBackOptBool` does, including the legacy form
-    /// `(tenting front back)`, which names the covered sides (`none` for neither).
-    pub(crate) fn decode(mut d: ListDecoder<'_>) -> Result<Self, DecodeError> {
-        let mut tenting = Self::default();
-
-        while let Some(value) = d.next_value() {
-            match value {
-                Value::Atom(atom) => match atom.text() {
-                    "front" if atom.kind() == AtomKind::Symbol => tenting.front = Some(true),
-                    "back" if atom.kind() == AtomKind::Symbol => tenting.back = Some(true),
-                    "none" if atom.kind() == AtomKind::Symbol => tenting = Self::default(),
-                    _ => return Err(DecodeError::expected("front, back, or none", value)),
-                },
-                Value::List(_) => {
-                    let side = ListDecoder::any(value)?;
-                    let target = match side.head() {
-                        "front" => &mut tenting.front,
-                        "back" => &mut tenting.back,
-                        _ => return Err(side.unexpected()),
-                    };
-                    let setting = side.clone().single_value()?;
-                    *target = match setting.as_symbol() {
-                        Some("yes") => Some(true),
-                        Some("no") => Some(false),
-                        Some("none") => None,
-                        _ => return Err(DecodeError::expected("yes, no, or none", &setting)),
-                    };
-                }
-            }
-        }
-
-        Ok(tenting)
-    }
-
-    /// Builds `(tenting (front ...) (back ...))`.
-    fn encode(self) -> Result<List, EncodeError> {
-        let side = |name: &str, setting: Option<bool>| -> Result<List, EncodeError> {
-            let keyword = match setting {
-                Some(true) => "yes",
-                Some(false) => "no",
-                None => "none",
-            };
-            Ok(List::named(name)?.with(Atom::symbol(keyword)?))
-        };
-
-        Ok(List::named("tenting")?.with(side("front", self.front)?).with(side("back", self.back)?))
-    }
-}
-
 /// Which copper layers a through-hole pad keeps where nothing connects to it.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub enum UnusedLayers {
@@ -679,7 +617,7 @@ pub struct Pad {
     pub teardrops: TeardropParameters,
 
     /// Whether the solder mask covers the pad. `(tenting ...)`, written when either side is set.
-    pub tenting: Tenting,
+    pub tenting: FrontBack,
 
     /// The pad's UUID. KiCad gives a pad without one (or with one it cannot read) a random UUID
     /// when loading it.
@@ -735,7 +673,7 @@ impl Pad {
             anchor: AnchorShape::Circle,
             primitives: Vec::new(),
             teardrops: TeardropParameters::default(),
-            tenting: Tenting::default(),
+            tenting: FrontBack::default(),
             uuid: None,
             padstack: None,
             custom_properties: CustomProperties::default(),
@@ -1137,7 +1075,7 @@ impl FromSexpr for Pad {
                         UnusedLayers::RemoveAll
                     };
                 }
-                "tenting" => pad.tenting = Tenting::decode(child)?,
+                "tenting" => pad.tenting = FrontBack::decode(child, true)?,
                 "zone_layer_connections" => {
                     pad.zone_layer_connections = Some(decode_zone_layers(child, ctx)?)
                 }
@@ -1309,8 +1247,8 @@ impl ToSexpr for Pad {
             list.push(self.teardrops.to_sexpr(ctx)?);
         }
 
-        if self.tenting != Tenting::default() {
-            list.push(self.tenting.encode()?);
+        if self.tenting.is_set() {
+            list.push(self.tenting.encode("tenting")?);
         }
 
         push_uuid(&mut list, self.uuid, ctx)?;
@@ -1526,11 +1464,11 @@ mod tests {
         // Legacy tenting names the covered sides.
         assert_eq!(
             decode("(pad \"1\" smd rect (tenting front))").tenting,
-            Tenting { front: Some(true), back: None }
+            FrontBack { front: Some(true), back: None }
         );
         assert_eq!(
             decode("(pad \"1\" smd rect (tenting front back none))").tenting,
-            Tenting::default()
+            FrontBack::default()
         );
 
         // The last known property counts; unknown ones are skipped.
@@ -1565,7 +1503,7 @@ mod tests {
         );
         let stack = pad.padstack.as_ref().unwrap();
         assert_eq!(stack.layers.keys().copied().collect::<Vec<_>>(), [PadstackLayerId::Inner]);
-        assert_eq!(pad.tenting, Tenting { front: Some(false), back: Some(false) });
+        assert_eq!(pad.tenting, FrontBack::both(Some(false)));
 
         // A layer gets the pad's values for what its own shape uses, and drops the rest; a shape
         // given after chamfers wins.
