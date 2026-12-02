@@ -214,10 +214,10 @@ pub struct NetChain {
 ///   layers, and pads that remove unused layers always list them; a custom via padstack has a
 ///   size for each of the board's copper layers after the front, the front's where none is given.
 /// - Constraints without members are dropped.
-/// - The footprints' embedded files are listed with the board's, as KiCad writes them there: the
-///   board's file is kept where both have a name. Footprints on a board list their files without
-///   data, so the board's carry it; a footprint with data of its own, as from a library, has it
-///   written with the board's files.
+/// - The footprints' embedded files, with their data, are listed with the board's, as KiCad writes
+///   them there: the board's file is kept where both have a name. Footprints on a board list their
+///   files without data, so the board's carry it; a footprint added with data of its own, as from
+///   a library, has it written with the board's files.
 /// - Settings KiCad keeps in the project file, and the legacy net classes, are read and dropped.
 ///
 /// Items are kept in the order they are read, by kind; KiCad sorts each kind when writing, so
@@ -517,11 +517,6 @@ impl Board {
 
         self.normalize_copper_layers(enabled & LayerSet::ALL_COPPER);
 
-        // KiCad writes footprints' embedded files with the board's.
-        for footprint in &self.footprints {
-            self.embedded_files.merge(&footprint.embedded_files);
-        }
-
         self.constraints.retain(|constraint| !constraint.members.is_empty());
         self.resolve_groups();
         self.set_generator_layers();
@@ -786,6 +781,7 @@ impl FromSexpr for Board {
         board.layers.clear();
 
         let mut legacy_nets = HashMap::new();
+        let mut footprint_files = Vec::new();
         let mut net_chains = Vec::new();
 
         for entry in d.entries() {
@@ -862,6 +858,13 @@ impl FromSexpr for Board {
                 "net_class" => {}
                 "footprint" | "module" => {
                     board.footprints.push(Footprint::from_sexpr(child.value(), ctx)?);
+
+                    // A footprint's files lose their data when it is read for a board; the data
+                    // goes with the board's files.
+                    if let Some(files) = child.list().child("embedded_files") {
+                        let files = EmbeddedFiles::from_sexpr(&Value::List(files.clone()), ctx)?;
+                        footprint_files.push(files);
+                    }
                 }
                 "segment" | "arc" => {
                     board.tracks.push(TrackItem::Track(Track::from_sexpr(child.value(), ctx)?));
@@ -886,6 +889,12 @@ impl FromSexpr for Board {
 
         if board.layers.is_empty() {
             board.layers = Board::new().layers;
+        }
+
+        // KiCad writes the footprints' files with the board's, the board's first; a footprint's
+        // keeps its own data unless the board has a file of that name.
+        for files in &footprint_files {
+            board.embedded_files.merge(files);
         }
 
         board.finish_decoding(&legacy_nets);
@@ -1219,10 +1228,13 @@ mod tests {
         ))
         .unwrap();
 
-        // The footprint's file of another name is listed with the board's; data is the board's.
+        // The footprint's file of another name is listed with the board's, with the footprint's
+        // data; where both have a name, the board's data is kept.
         let names: Vec<_> = board.embedded_files.files.keys().map(String::as_str).collect();
         assert_eq!(names, ["a.step", "b.step"]);
         assert_eq!(board.embedded_files.files["a.step"].data, "KLUx");
+        assert_eq!(board.embedded_files.files["b.step"].data, "KLUw");
+        assert!(board.footprints[0].embedded_files.files["b.step"].data.is_empty());
         written(&board);
 
         // A footprint added with data of its own has it written with the board's files.
