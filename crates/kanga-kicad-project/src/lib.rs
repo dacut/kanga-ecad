@@ -43,7 +43,7 @@ use {
 
 pub use {
     files::{DirectoryFiles, FileError, FileSource, FileStore, MemoryFiles},
-    hierarchy::{SheetPath, compare_page_numbers},
+    hierarchy::{SheetPath, compare_page_numbers, strip_virtual_root},
     project_file::{ProjectFile, TopLevelSheet},
 };
 

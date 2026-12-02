@@ -254,6 +254,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "kanga-kicad-design"
+version = "0.1.0"
+dependencies = [
+ "kanga-kicad-common",
+ "kanga-kicad-project",
+ "kanga-kicad-schematic",
+ "kanga-kicad-sexpr",
+ "kanga-kicad-symbol",
+]
+
+[[package]]
 name = "kanga-kicad-footprint"
 version = "0.1.0"
 dependencies = [

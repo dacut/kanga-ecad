@@ -1,0 +1,21 @@
+[package]
+name = "kanga-kicad-design"
+description = "The resolved design of a KiCad project: every use of every symbol, with its references, unit, fields, and attributes"
+keywords = ["kicad", "eda", "schematic", "bom", "netlist"]
+categories = ["data-structures"]
+authors.workspace = true
+edition.workspace = true
+homepage.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[dependencies]
+kanga-kicad-common.workspace = true
+kanga-kicad-project.workspace = true
+kanga-kicad-schematic.workspace = true
+kanga-kicad-symbol.workspace = true
+
+[dev-dependencies]
+kanga-kicad-sexpr.workspace = true

@@ -50,6 +50,7 @@ use {
 };
 
 pub use {
+    escape::unescape,
     item::DrawItem,
     kanga_kicad_common::LineEndingStyle,
     pin::{Pin, PinAlternate, PinNumberDisplay, PinOrientation, PinShape, PinType},
