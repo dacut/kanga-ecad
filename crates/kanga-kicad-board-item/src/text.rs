@@ -5,7 +5,7 @@ use {
         geometry::{OutlinePoint, decode_outline, encode_outline},
         util::{Pt, decode_uuid, in_footprint, maybe_absent_bool, push_flag, push_uuid},
     },
-    kanga_kicad_common::{Angle, CustomProperties, PcbCoord, TextEffects, Uuid},
+    kanga_kicad_common::{Angle, CustomProperties, PcbCoord, TextEffects, TextSize, Uuid},
     kanga_kicad_layer::Layer,
     kanga_kicad_sexpr::{
         Atom, AtomKind, Context, DecodeError, EncodeError, Entry, FromSexpr, List, ListDecoder,
@@ -151,8 +151,13 @@ pub struct Text {
 }
 
 impl Text {
-    /// Visible text at the origin on `layer`, with default effects.
+    /// Visible text at the origin on `layer`, with default effects, as KiCad creates it: 50 mils
+    /// (1.27 mm) high. (Text read with effects that leave out the size is 60 mils high.)
     pub fn new(text: impl Into<String>, layer: Layer) -> Self {
+        let mut effects = TextEffects::default();
+        let size = PcbCoord::from_mils(50);
+        effects.font.size = TextSize { width: size, height: size };
+
         Self {
             text: text.into(),
             locked: false,
@@ -163,7 +168,7 @@ impl Text {
             knockout: false,
             hidden: false,
             uuid: None,
-            effects: TextEffects::default(),
+            effects,
             render_cache: None,
             custom_properties: CustomProperties::default(),
         }
