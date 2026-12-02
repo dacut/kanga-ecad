@@ -16,4 +16,5 @@ kanga-kicad-board-item.workspace = true
 kanga-kicad-common.workspace = true
 kanga-kicad-footprint.workspace = true
 kanga-kicad-layer.workspace = true
+kanga-kicad-pad.workspace = true
 kanga-kicad-sexpr.workspace = true

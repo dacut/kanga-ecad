@@ -8,13 +8,14 @@ use {
     },
     kanga_kicad_board_item::{
         Barcode, BoardPoint, Constraint, Dimension, Group, NetRef, ReferenceImage, Shape, Table,
-        Text, TextBox, Track, Via, Zone, maybe_absent_bool,
+        Text, TextBox, Track, Via, ViaPadstack, Zone, maybe_absent_bool,
     },
     kanga_kicad_common::{
         BOARD_VERSION, EmbeddedFiles, MIN_BOARD_VERSION, Paper, PcbCoord, TitleBlock, Uuid,
     },
     kanga_kicad_footprint::{Drawing as FootprintDrawing, Footprint},
     kanga_kicad_layer::{Layer, LayerSet},
+    kanga_kicad_pad::UnusedLayers,
     kanga_kicad_sexpr::{
         Atom, Context, DecodeError, EncodeError, Entry, FileFormat, FormatMode, FromSexpr, List,
         ListDecoder, ParseOptions, ReadError, ToSexpr, Value, from_str, pair,
@@ -206,6 +207,9 @@ pub struct NetChain {
 /// - Group and generator members the board does not have are dropped, and then groups left
 ///   empty, and tuning patterns and via stacks left empty. A generator whose member tracks and
 ///   vias are all on one layer is on that layer, unless it is a via stack.
+/// - Vias, in generator templates too, and pads connect to zones only on the board's copper
+///   layers, and pads that remove unused layers always list them; a custom via padstack has a
+///   size for each of the board's copper layers after the front, the front's where none is given.
 /// - Constraints without members are dropped.
 /// - Settings KiCad keeps in the project file, and the legacy net classes, are read and dropped.
 ///
@@ -504,6 +508,7 @@ impl Board {
             }
         }
 
+        self.normalize_copper_layers(enabled & LayerSet::ALL_COPPER);
         self.constraints.retain(|constraint| !constraint.members.is_empty());
         self.resolve_groups();
         self.set_generator_layers();
@@ -526,6 +531,41 @@ impl Board {
                     || !chain.terminal_pads.is_empty()
                     || !chain.name.is_empty())
         });
+    }
+
+    /// Limits what vias and pads have for each copper layer to the board's `copper` layers, as
+    /// KiCad writes them: zone connections only on those layers (and always for pads that remove
+    /// unused layers), and a custom via padstack's size for each of them after the front, the
+    /// front's size where none is given.
+    fn normalize_copper_layers(&mut self, copper: LayerSet) {
+        let via = |via: &mut Via| {
+            via.zone_layer_connections &= copper;
+
+            if let ViaPadstack::Custom(sizes) = &mut via.padstack {
+                *sizes = copper
+                    .iter()
+                    .filter(|&layer| layer != Layer::F_CU)
+                    .map(|layer| (layer, sizes.get(&layer).copied().unwrap_or(via.size)))
+                    .collect();
+            }
+        };
+
+        for track in &mut self.tracks {
+            if let TrackItem::Via(v) = track {
+                via(v);
+            }
+        }
+
+        for generator in &mut self.generators {
+            generator.templates.iter_mut().for_each(|(_, v)| via(v));
+        }
+
+        for pad in self.footprints.iter_mut().flat_map(|footprint| &mut footprint.pads) {
+            if pad.unused_layers != UnusedLayers::KeepAll {
+                pad.zone_layer_connections =
+                    Some(pad.zone_layer_connections.unwrap_or(LayerSet::EMPTY) & copper);
+            }
+        }
     }
 
     /// Drops group and generator members the board does not have, and then the groups and
@@ -1064,6 +1104,31 @@ mod tests {
         assert_eq!(board.groups[0].members.len(), 1);
         assert_eq!(board.generators.len(), 1);
         assert_eq!(board.generators[0].generator_type, "via_stitch");
+        written(&board);
+    }
+
+    #[test]
+    fn vias_and_pads_on_board_copper() {
+        let board = decode(&format!(
+            "(kicad_pcb (version {BOARD_VERSION}) (generator pcbnew) (layers (0 \"F.Cu\" signal) \
+             (4 \"In1.Cu\" signal) (6 \"In2.Cu\" signal) (2 \"B.Cu\" signal)) \
+             (footprint \"R\" (layer \"F.Cu\") (pad \"1\" thru_hole circle (at 0 0) (size 1 1) \
+             (drill 0.5) (layers \"*.Cu\") (remove_unused_layers yes))) \
+             (via (at 0 0) (size 0.6) (drill 0.3) (layers \"F.Cu\" \"B.Cu\") (remove_unused_layers \
+             yes) (zone_layer_connections \"In1.Cu\" \"In5.Cu\") (padstack (mode custom) (layer \
+             \"In1.Cu\" (size 0.5)) (layer \"In7.Cu\" (size 0.4))) (net \"\")))"
+        ))
+        .unwrap();
+        let TrackItem::Via(via) = &board.tracks[0] else { panic!("not a via") };
+        let in_ = |n| Layer::inner_copper(n).unwrap();
+        assert_eq!(via.zone_layer_connections, LayerSet::of(&[in_(1)]));
+        let ViaPadstack::Custom(sizes) = &via.padstack else { panic!("not custom") };
+        let mm = PcbCoord::from_mm;
+        assert_eq!(
+            sizes.iter().map(|(&l, &s)| (l, s)).collect::<Vec<_>>(),
+            [(Layer::B_CU, mm(0.6)), (in_(1), mm(0.5)), (in_(2), mm(0.6))]
+        );
+        assert_eq!(board.footprints[0].pads[0].zone_layer_connections, Some(LayerSet::EMPTY));
         written(&board);
     }
 

@@ -92,8 +92,8 @@ pub enum ViaPadstack {
     /// A size for each copper layer after the front. `(mode custom)`.
     ///
     /// KiCad writes a size for every copper layer of the board after the front, taking the front's
-    /// size for a layer without one; only the board knows its layers, so the layers are kept as
-    /// read and written as they are.
+    /// size for a layer without one. Only the board knows its layers, so here the layers are kept
+    /// as read and written as they are; a `kanga_kicad_board::Board` fills them in.
     Custom(BTreeMap<Layer, PcbCoord>),
 }
 
@@ -153,7 +153,8 @@ pub struct Via {
     pub unused_layers: ViaUnusedLayers,
 
     /// When unused layers are removed, the copper layers kept because a zone connects there:
-    /// `(zone_layer_connections "In1.Cu" ...)`. KiCad writes those of the board's copper layers.
+    /// `(zone_layer_connections "In1.Cu" ...)`. KiCad writes those of the board's copper layers,
+    /// which a `kanga_kicad_board::Board` limits them to.
     pub zone_layer_connections: LayerSet,
 
     /// Whether the via is locked. `(locked yes)`.

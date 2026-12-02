@@ -233,6 +233,7 @@ dependencies = [
  "kanga-kicad-common",
  "kanga-kicad-footprint",
  "kanga-kicad-layer",
+ "kanga-kicad-pad",
  "kanga-kicad-sexpr",
 ]
 
