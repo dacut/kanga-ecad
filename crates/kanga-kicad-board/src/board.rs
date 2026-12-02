@@ -860,9 +860,12 @@ impl FromSexpr for Board {
                     board.footprints.push(Footprint::from_sexpr(child.value(), ctx)?);
 
                     // A footprint's files lose their data when it is read for a board; the data
-                    // goes with the board's files.
-                    if let Some(files) = child.list().child("embedded_files") {
-                        let files = EmbeddedFiles::from_sexpr(&Value::List(files.clone()), ctx)?;
+                    // goes with the board's files. The footprint skips files it cannot read, as
+                    // KiCad does, and so does this.
+                    if let Some(files) = child.list().child("embedded_files")
+                        && let Ok(files) =
+                            EmbeddedFiles::from_sexpr(&Value::List(files.clone()), ctx)
+                    {
                         footprint_files.push(files);
                     }
                 }
@@ -1236,6 +1239,14 @@ mod tests {
         assert_eq!(board.embedded_files.files["b.step"].data, "KLUw");
         assert!(board.footprints[0].embedded_files.files["b.step"].data.is_empty());
         written(&board);
+
+        // A footprint whose files cannot be read still loads, without them.
+        let board = decode(&format!(
+            "(kicad_pcb (version {BOARD_VERSION}) (generator pcbnew) {LAYERS} (footprint \"R\" \
+             (layer \"F.Cu\") (embedded_files (file (type font)))))"
+        ))
+        .unwrap();
+        assert!(board.embedded_files.is_empty());
 
         // A footprint added with data of its own has it written with the board's files.
         let mut board = Board::new();
