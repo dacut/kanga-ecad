@@ -25,6 +25,7 @@ kanga-kicad-footprint = { path = "crates/kanga-kicad-footprint", version = "0.1.
 kanga-kicad-board = { path = "crates/kanga-kicad-board", version = "0.1.0" }
 kanga-kicad-design = { path = "crates/kanga-kicad-design", version = "0.1.0" }
 kanga-kicad-bom = { path = "crates/kanga-kicad-bom", version = "0.1.0" }
+kanga-kicad-annotate = { path = "crates/kanga-kicad-annotate", version = "0.1.0" }
 
 # Third-party crates.
 regex = { version = "1.13.2", default-features = false, features = ["std", "unicode"] }

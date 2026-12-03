@@ -90,6 +90,14 @@ impl Design<'_> {
         })
     }
 
+    /// The name of unit `unit` of the symbol use's symbol (KiCad's `SCH_SYMBOL::SubReference`),
+    /// with the project's separator before it if `with_separator` is set.
+    pub fn unit_name_of(&self, symbol: usize, unit: i32, with_separator: bool) -> String {
+        self.symbols.get(symbol).map_or_else(String::new, |use_| {
+            unit_name(use_.lib_symbol, unit, &self.unit_naming, with_separator)
+        })
+    }
+
     /// The names of the project's template fields (`schematic.drawing.field_names`): fields
     /// symbols are expected to have, which read as empty where a symbol lacks them.
     pub fn template_field_names(&self) -> Vec<String> {
