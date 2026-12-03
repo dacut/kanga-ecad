@@ -1,0 +1,22 @@
+[package]
+name = "kanga-kicad-connectivity"
+description = "The nets and buses of a KiCad design, worked out as KiCad's schematic connectivity engine does"
+keywords = ["kicad", "eda", "schematic", "netlist", "connectivity"]
+categories = ["data-structures"]
+authors.workspace = true
+edition.workspace = true
+homepage.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[dependencies]
+kanga-kicad-common.workspace = true
+kanga-kicad-design.workspace = true
+kanga-kicad-project.workspace = true
+kanga-kicad-schematic.workspace = true
+kanga-kicad-symbol.workspace = true
+
+[dev-dependencies]
+kanga-kicad-sexpr.workspace = true
