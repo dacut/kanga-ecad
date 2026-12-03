@@ -254,6 +254,7 @@ fn older_netlists() {
     }
 
     eprintln!("{compared} netlists compared, {matched} matched");
+    assert!(compared > 0, "no netlists to compare");
     let shown: Vec<_> = failures.iter().take(MAX_SHOWN).cloned().collect();
     assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), shown.join("\n"));
 }

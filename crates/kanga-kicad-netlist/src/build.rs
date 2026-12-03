@@ -868,6 +868,10 @@ fn groups(design: &Design<'_>, paths: &SheetPaths) -> Vec<Group> {
 }
 
 /// The nets with pins of listed symbols, by name (KiCad's `makeListOfNets`).
+///
+/// Pins are left out by the attributes in `design`, which for [`Flavor::Board`] is the design
+/// without variants: KiCad filters nodes by its export variant, which is empty for the board
+/// netlist, though it filters components by the selected variant.
 fn nets(design: &Design<'_>, connectivity: &Connectivity, flavor: Flavor) -> Vec<Net> {
     let mut named: Vec<(String, &kanga_kicad_connectivity::Net)> = connectivity
         .nets
@@ -906,7 +910,8 @@ fn nets(design: &Design<'_>, connectivity: &Connectivity, flavor: Flavor) -> Vec
         pins.dedup_by(|b, a| reference(a) == reference(b) && a.number == b.number);
 
         // Pins of one symbol at one place with one name are stacked; a net of only those is as
-        // good as a net of one pin.
+        // good as a net of one pin. As in KiCad, which compares the pins' parent objects, the
+        // symbol is the placed symbol, shared by every use of its sheet.
         let stacked = pins.windows(2).all(|pair| {
             let symbol = |pin: &NetPin| design.symbols.get(pin.symbol).map(|s| s.symbol);
             let same_symbol = match (symbol(pair[0]), symbol(pair[1])) {
