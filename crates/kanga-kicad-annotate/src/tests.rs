@@ -437,3 +437,62 @@ fn units_join_parts_inside_a_history_run() {
     let changes = annotate(&design, &AnnotateOptions::default()).unwrap().changes;
     assert_eq!(changes[0].new_display, "U5B");
 }
+
+#[test]
+fn suffixes_ending_in_a_question_mark_keep_units_locked() {
+    // U5's units are on a sheet whose suffix is `_?`, and stay together when reset.
+    let child = |uuid: &str, unit: u32, x: f64| {
+        format!(
+            "(symbol (lib_id \"{LM}\") (at {x} 10 0) (unit {unit}) (uuid \"{uuid}\")
+                (property \"Reference\" \"U5\") (property \"Value\" \"LM2903\")
+                (instances (project \"demo\" (path \"/{ROOT}/00000000-0000-0000-0000-0000000000aa\"
+                    (reference \"U5\") (unit {unit})))))\n"
+        )
+    };
+    let units = [
+        child("00000000-0000-0000-0000-000000000001", 1, 10.0),
+        child("00000000-0000-0000-0000-000000000002", 2, 90.0),
+    ]
+    .concat();
+    let other = [
+        child("00000000-0000-0000-0000-000000000003", 1, 50.0).replace("U5", "U6"),
+        child("00000000-0000-0000-0000-000000000004", 2, 30.0).replace("U5", "U6"),
+    ]
+    .concat();
+    let sheet = format!(
+        "(sheet (at 10 10) (size 20 20) (uuid \"00000000-0000-0000-0000-0000000000aa\")
+            (property \"Sheetname\" \"A\") (property \"Sheetfile\" \"child.kicad_sch\")
+            (property \"Sheet reference suffix\" \"_?\")
+            (instances (project \"demo\" (path \"/{ROOT}\" (page \"2\")))))"
+    );
+    let root = format!(
+        "(kicad_sch (version 20261123) (generator \"eeschema\") (uuid \"{ROOT}\") (paper \"A4\")
+            {LIB_SYMBOLS} {sheet} (sheet_instances (path \"/\" (page \"1\"))))"
+    );
+    let child_sheet = format!(
+        "(kicad_sch (version 20261123) (generator \"eeschema\")
+            (uuid \"00000000-0000-0000-0000-0000000000bb\") (paper \"A4\") {LIB_SYMBOLS} {units}{other})"
+    );
+
+    let mut files = MemoryFiles::new();
+    files.insert("demo.kicad_pro", "{}");
+    files.insert("demo.kicad_sch", root);
+    files.insert("child.kicad_sch", child_sheet);
+    let mut project = Project::load(&files, "demo.kicad_pro", &LoadOptions::default()).unwrap();
+    assert_eq!(project.problems, []);
+
+    let design = Design::new(&project, &DesignOptions::default());
+    annotate(&design, &AnnotateOptions::default().reset(true)).unwrap().apply(&mut project);
+
+    let design = Design::new(&project, &DesignOptions::default());
+    let by_uuid = |n: u32| {
+        let uuid = format!("00000000-0000-0000-0000-{n:012}");
+        let symbol = design.symbols.iter().find(|s| s.symbol.uuid.to_string() == uuid).unwrap();
+        symbol.base_reference.clone()
+    };
+
+    // Each package's units still share a number.
+    assert_eq!(by_uuid(1), by_uuid(2));
+    assert_eq!(by_uuid(3), by_uuid(4));
+    assert_ne!(by_uuid(1), by_uuid(3));
+}

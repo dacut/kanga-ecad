@@ -451,7 +451,11 @@ fn locked_units(design: &Design<'_>, symbols: &[usize]) -> BTreeMap<String, Vec<
     for &symbol in symbols {
         let use_ = &design.symbols[symbol];
 
-        if use_.unit_count() > 1 && !use_.reference.ends_with('?') && !use_.reference.is_empty() {
+        // Unannotated symbols are never locked; the base reference says which those are, as a
+        // sheet suffix may end in `?`. The group's key is the reference with the suffix.
+        let base = &use_.base_reference;
+
+        if use_.unit_count() > 1 && !base.ends_with('?') && !base.is_empty() {
             locked.entry(use_.reference.clone()).or_default().push(Reference::new(design, symbol));
         }
     }

@@ -145,6 +145,7 @@ pub fn check_annotation(design: &Design<'_>) -> Vec<Problem> {
             return;
         }
 
+        // KiCad names the second unit with the first symbol's definition, in both messages.
         if first.compare_value(second).is_ne() {
             let message = format!(
                 "Different values for {}{}{} ({}) and {}{}{} ({})",
