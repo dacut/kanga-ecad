@@ -130,30 +130,33 @@ pub(crate) fn sheet_islands(design: &Design<'_>, sheet: usize) -> SheetIslands {
     let mut symbols =
         design.symbols.iter().enumerate().filter(|(_, s)| s.sheet == sheet).map(|(i, _)| i);
 
-    // UUIDs made up for pins the file does not record.
+    // UUIDs made up for items the file does not record them for.
     let mut made_up = MadeUp::default();
     let mut items = Vec::new();
+    let base = schematic.uuid;
 
-    for item in &schematic.items {
+    for (at, item) in schematic.items.iter().enumerate() {
+        let mut id = |uuid: Uuid, part: usize| made_up.item(uuid, base, at, part);
+
         match item {
             Item::Symbol(placed) => {
                 if let Some(index) = symbols.next() {
-                    pin_items(design, index, placed, &mut made_up, &mut items);
+                    let placed_id = id(placed.uuid, 0);
+                    pin_items(design, index, placed, placed_id, &mut made_up, &mut items);
                 }
             }
             Item::Sheet(box_) => {
-                for pin in &box_.pins {
+                for (part, pin) in box_.pins.iter().enumerate() {
                     items.push(ItemFact {
                         ports: vec![(position(pin.position), Contact::Anchor)],
                         sheet: Some(box_.uuid),
                         text: pin.name.clone(),
                         output_shape: pin.shape == LabelShape::Output,
-                        ..fact(pin.uuid, Kind::SheetPin)
+                        ..fact(id(pin.uuid, part + 1), Kind::SheetPin)
                     });
                 }
             }
             Item::Line(line) => {
-                let id = line.uuid;
                 let (kind, contact) = match line.kind {
                     LineKind::Wire => (Kind::Wire, Contact::Wire),
                     LineKind::Bus => (Kind::Bus, Contact::Bus),
@@ -164,7 +167,7 @@ pub(crate) fn sheet_islands(design: &Design<'_>, sheet: usize) -> SheetIslands {
                 items.push(ItemFact {
                     ports: vec![(start, contact), (end, contact)],
                     segment: Some((start, end)),
-                    ..fact(id, kind)
+                    ..fact(id(line.uuid, 0), kind)
                 });
             }
             Item::BusEntry(entry) => {
@@ -173,21 +176,21 @@ pub(crate) fn sheet_islands(design: &Design<'_>, sheet: usize) -> SheetIslands {
 
                 items.push(ItemFact {
                     ports: vec![(start, Contact::Entry), (end, Contact::Entry)],
-                    ..fact(entry.uuid, Kind::BusEntry)
+                    ..fact(id(entry.uuid, 0), Kind::BusEntry)
                 });
             }
             Item::Junction(junction) => items.push(ItemFact {
                 ports: vec![(position(junction.position), Contact::Anchor)],
-                ..fact(junction.uuid, Kind::Junction)
+                ..fact(id(junction.uuid, 0), Kind::Junction)
             }),
             Item::NoConnect(mark) => items.push(ItemFact {
                 ports: vec![(position(mark.position), Contact::Anchor)],
-                ..fact(mark.uuid, Kind::NoConnect)
+                ..fact(id(mark.uuid, 0), Kind::NoConnect)
             }),
             Item::Label(label) => items.push(ItemFact {
                 ports: vec![(position(label.position), Contact::Anchor)],
                 text: label.text.clone(),
-                ..fact(label.uuid, Kind::Label(label.kind))
+                ..fact(id(label.uuid, 0), Kind::Label(label.kind))
             }),
             _ => {}
         }
@@ -255,6 +258,7 @@ fn pin_items(
     design: &Design<'_>,
     index: usize,
     placed: &PlacedSymbol,
+    placed_id: Uuid,
     made_up: &mut MadeUp,
     items: &mut Vec<ItemFact>,
 ) {
@@ -293,7 +297,7 @@ fn pin_items(
             .copied()
             .unwrap_or_default();
         *seen += 1;
-        let id = id.unwrap_or_else(|| made_up.pin(placed.uuid, &pin.number, *seen));
+        let id = id.unwrap_or_else(|| made_up.pin(placed_id, &pin.number, *seen));
         let place = place(placed, matrix, pin.position);
         let pin_type = effective_type(pin, alternate);
         let no_connect = pin_type == PinType::NoConnect;
@@ -377,7 +381,8 @@ pub(crate) fn library_pins(lib: &Symbol, body_style: i32) -> impl Iterator<Item 
         })
 }
 
-/// UUIDs made up for pins a schematic does not record (KiCad gives them random ones).
+/// UUIDs made up for items and pins a schematic does not record them for (KiCad gives them
+/// random ones).
 ///
 /// They are version 8 UUIDs, which KiCad never writes (its own are version 4, or legacy
 /// timestamps), so they cannot be mistaken for the file's; one already made up is increased until
@@ -390,10 +395,25 @@ struct MadeUp {
 impl MadeUp {
     /// A stable UUID for occurrence `occurrence` of pin `number` of the symbol `symbol`.
     fn pin(&mut self, symbol: Uuid, number: &str, occurrence: usize) -> Uuid {
-        let mut bytes = symbol.0;
+        self.derive(symbol, number.bytes().chain(occurrence.to_le_bytes()))
+    }
+
+    /// `uuid`, or, if it is not recorded ([`Uuid::NIL`]), a stable UUID for part `part` (0 for
+    /// the item itself) of item `index` of the schematic whose UUID is `schematic`.
+    fn item(&mut self, uuid: Uuid, schematic: Uuid, index: usize, part: usize) -> Uuid {
+        if uuid.is_nil() {
+            self.derive(schematic, index.to_le_bytes().into_iter().chain(part.to_le_bytes()))
+        } else {
+            uuid
+        }
+    }
+
+    /// A new version 8 UUID from `base` and a hash of `key`.
+    fn derive(&mut self, base: Uuid, key: impl IntoIterator<Item = u8>) -> Uuid {
+        let mut bytes = base.0;
         let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
 
-        for byte in number.bytes().chain(occurrence.to_le_bytes()) {
+        for byte in key {
             hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
         }
 

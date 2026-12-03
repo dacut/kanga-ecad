@@ -57,7 +57,8 @@
 //!
 //! Items are told apart by their UUIDs, which must be unique within each schematic, as
 //! [`Project::load`](kanga_kicad_project::Project::load) makes them (as KiCad does when it reads
-//! a file). Pins whose UUIDs the schematic does not record get made-up version 8 UUIDs.
+//! a file). Items and pins whose UUIDs the schematic does not record get made-up version 8
+//! UUIDs (KiCad gives them random ones).
 //!
 //! # Not yet handled
 //!
@@ -312,5 +313,31 @@ mod tests {
             let no_connect = pins.iter().filter(|pin| pin.pin_type == PinType::NoConnect).count();
             assert_eq!(no_connect, 2, "{records}");
         }
+    }
+
+    /// Items recorded without UUIDs each get their own.
+    #[test]
+    fn items_without_uuids() {
+        let source = r#"(kicad_sch (version 20261123) (generator "eeschema")
+            (uuid "5c0f6ac6-5e0c-4c8c-9a6b-2f8d3b3f6a7e") (paper "A4") (lib_symbols)
+            (wire (pts (xy 10 10) (xy 20 10)))
+            (label "A" (at 10 10 0))
+            (wire (pts (xy 10 30) (xy 20 30)))
+            (label "B" (at 10 30 0))
+            (sheet_instances (path "/" (page "1"))))"#;
+        let files: MemoryFiles =
+            [("demo.kicad_pro", "{}"), ("demo.kicad_sch", source)].into_iter().collect();
+        let project = Project::load(&files, "demo.kicad_pro", &LoadOptions::default()).unwrap();
+        let design = Design::new(&project, &DesignOptions::default());
+        let connectivity = Connectivity::new(&design);
+
+        let nets: Vec<(&str, usize)> =
+            connectivity.nets.iter().map(|net| (net.name.as_str(), net.items.len())).collect();
+        assert_eq!(nets, [("/A", 2), ("/B", 2)]);
+
+        let items: BTreeSet<NetItem> =
+            connectivity.nets.iter().flat_map(|net| net.items.iter().copied()).collect();
+        assert_eq!(items.len(), 4);
+        assert!(items.iter().all(|item| !item.uuid.is_nil()));
     }
 }
