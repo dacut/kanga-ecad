@@ -122,6 +122,37 @@ fn hierarchy_in_page_order() {
 }
 
 #[test]
+fn repeated_sheet_uuids_are_made_unique() {
+    // Both sheets were written with UUID 0xa; KiCad reads the second (B) as 0xb.
+    let root = format!(
+        "{}{}{}",
+        sheet(0xa, 40, "A", "sub/child.kicad_sch", &[("demo", &format!("/{}", u(1)), "3")]),
+        sheet(0xa, 10, "B", "sub/child.kicad_sch", &[("demo", &format!("/{}", u(1)), "2")]),
+        root_pages("1"),
+    );
+    let child = resistor(5, "R?", &[("demo", &format!("/{}/{}", u(1), u(0xa)), "R1", 1)]);
+
+    let mut files = MemoryFiles::new();
+    files.insert("demo.kicad_pro", r#"{"meta": {"filename": "demo.kicad_pro", "version": 3}}"#);
+    files.insert("demo.kicad_sch", schematic(1, &root));
+    files.insert("sub/child.kicad_sch", schematic(2, &child));
+    let project = load(&files);
+
+    let paths: Vec<(&str, InstancePath)> =
+        project.hierarchy.iter().map(|p| (p.name.as_str(), p.path.clone())).collect();
+    assert_eq!(paths, [("demo", path(&[1])), ("B", path(&[1, 0xb])), ("A", path(&[1, 0xa]))]);
+
+    // The resistor keeps its reference on A and gets one, copied from it, on B.
+    let instances: Vec<(InstancePath, String)> = symbols(&project, "sub/child.kicad_sch")[0]
+        .instances
+        .iter()
+        .flat_map(|project| &project.paths)
+        .map(|instance| (instance.path.clone(), instance.reference.clone()))
+        .collect();
+    assert_eq!(instances, [(path(&[1, 0xa]), "R1".to_owned()), (path(&[1, 0xb]), "R1".to_owned())]);
+}
+
+#[test]
 fn top_level_sheets_are_migrated() {
     // A project file without `top_level_sheets` gets KiCad's default entry.
     let project = load(&two_uses(""));

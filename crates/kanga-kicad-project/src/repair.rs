@@ -22,6 +22,10 @@ impl Project {
     /// `EESCHEMA_HELPERS::LoadSchematic` for the command line). [`load`](Self::load) does this;
     /// call it again after changing the hierarchy if KiCad's view of the result is wanted.
     ///
+    /// - A UUID repeated within a schematic is made unique, as KiCad's parser does
+    ///   ([`make_uuids_unique`](kanga_kicad_schematic::Schematic::make_uuids_unique)). A sheet
+    ///   whose UUID changes gets new instance paths, so its symbols and subsheets get instances
+    ///   as below.
     /// - In projects from before KiCad 7, the references and page numbers that each root
     ///   schematic lists for its whole hierarchy are moved to the symbols and sheets they belong
     ///   to.
@@ -35,6 +39,10 @@ impl Project {
     ///
     /// The hierarchy is then rebuilt.
     pub fn repair(&mut self) {
+        for schematic in self.schematics.values_mut() {
+            schematic.make_uuids_unique();
+        }
+
         self.migrate_legacy_instances();
         self.rebuild_hierarchy();
         self.add_missing_symbol_instances();

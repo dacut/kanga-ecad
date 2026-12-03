@@ -21,6 +21,18 @@ impl Uuid {
         *self == Self::NIL
     }
 
+    /// Advances to the next UUID, as KiCad's `KIID::Increment` does: the bytes, read as one
+    /// big-endian number, plus one (wrapping around after the largest).
+    pub fn increment(&mut self) {
+        for byte in self.0.iter_mut().rev() {
+            *byte = byte.wrapping_add(1);
+
+            if *byte != 0 {
+                break;
+            }
+        }
+    }
+
     /// The UUID KiCad derives from a legacy 32-bit timestamp ID: zeros, then the timestamp in
     /// the last four bytes.
     pub fn from_legacy_timestamp(timestamp: u32) -> Self {
@@ -132,6 +144,17 @@ mod tests {
     use {super::*, kanga_kicad_sexpr::parse};
 
     const TEXT: &str = "5c0f6ac6-5e0c-4c8c-9a6b-2f8d3b3f6a7e";
+
+    #[test]
+    fn increment() {
+        let mut uuid = Uuid::from_legacy_timestamp(0x1ff);
+        uuid.increment();
+        assert_eq!(uuid, Uuid::from_legacy_timestamp(0x200));
+
+        let mut last = Uuid([0xff; 16]);
+        last.increment();
+        assert_eq!(last, Uuid::NIL);
+    }
 
     #[test]
     fn parsing() {
