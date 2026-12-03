@@ -1,0 +1,28 @@
+[package]
+name = "kanga-kicad-bom"
+description = "Bills of materials from KiCad designs, as KiCad's symbol fields table and kicad-cli export them"
+keywords = ["kicad", "eda", "schematic", "bom", "csv"]
+categories = ["data-structures"]
+authors.workspace = true
+edition.workspace = true
+homepage.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[features]
+default = ["regex"]
+
+# Filters written as regular expressions (`/pattern/` or `^pattern$`), as KiCad accepts them.
+# Without this feature such filters match as plain text and wildcards.
+regex = ["dep:regex"]
+
+[dependencies]
+kanga-kicad-common.workspace = true
+kanga-kicad-design.workspace = true
+kanga-kicad-json.workspace = true
+kanga-kicad-project.workspace = true
+kanga-kicad-schematic.workspace = true
+kanga-kicad-symbol.workspace = true
+regex = { workspace = true, optional = true }

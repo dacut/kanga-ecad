@@ -2,7 +2,7 @@
 
 use {
     crate::{Attributes, DesignSheet, Field, UnitNaming},
-    kanga_kicad_common::Point,
+    kanga_kicad_common::{Point, Property},
     kanga_kicad_project::{Project, strip_virtual_root},
     kanga_kicad_schematic::{InstancePath, PlacedSymbol, Schematic, SymbolInstance, Variant},
     kanga_kicad_symbol::{PinType, Symbol},
@@ -58,7 +58,7 @@ pub struct DesignSymbol<'a> {
     /// The fields in this use, in the design's variant (KiCad's `SCH_SYMBOL::GetFieldText`):
     /// the variant's value, else the variant definition's (if it is not empty), else the
     /// symbol's own. `Reference` is the [base reference](Self::base_reference). Text variables
-    /// are not expanded.
+    /// are not expanded; [`Design::shown_field`](crate::Design::shown_field) expands them.
     pub fields: Vec<Field>,
 }
 
@@ -150,50 +150,16 @@ fn resolve_symbol<'a>(
     let lib_symbol = schematic.lib_symbol(lib_name.unwrap_or(&symbol.lib_id));
     let variant_data: Option<&Variant> = variant.and_then(|name| instance?.variants.get(name));
 
-    let variant_lib_symbol = variant_data
-        .and_then(|data| data.symbol_override.as_deref())
-        .filter(|id| *id != symbol.lib_id)
-        .and_then(|id| schematic.lib_symbol(id))
-        .filter(|candidate| lib_symbol.is_none_or(|base| is_compatible(base, candidate)));
-
+    let variant_lib_symbol = variant_lib_symbol(schematic, symbol, lib_symbol, variant_data);
     let base_reference = base_reference(symbol, instance, lib_symbol);
-    let own_attributes = match variant_data {
-        Some(data) => Attributes {
-            dnp: data.dnp,
-            exclude_from_bom: !data.in_bom,
-            exclude_from_board: !data.on_board,
-            exclude_from_pos_files: !data.in_pos_files,
-            exclude_from_sim: data.exclude_from_sim,
-        },
-        None => Attributes {
-            dnp: symbol.dnp,
-            exclude_from_bom: !symbol.in_bom,
-            exclude_from_board: !symbol.on_board,
-            exclude_from_pos_files: !symbol.in_pos_files,
-            exclude_from_sim: symbol.exclude_from_sim,
-        },
-    };
-
+    let own_attributes = symbol_attributes(symbol, variant_data);
     let fields = symbol
         .properties
         .iter()
-        .map(|property| {
-            let value = if property.name == "Reference" {
-                base_reference.clone()
-            } else {
-                variant_data
-                    .and_then(|data| data.fields.get(&property.name))
-                    .or_else(|| {
-                        variant_lib_symbol?
-                            .property(&property.name)
-                            .map(|field| &field.value)
-                            .filter(|value| !value.is_empty())
-                    })
-                    .unwrap_or(&property.value)
-                    .clone()
-            };
-
-            Field { name: property.name.clone(), value, private: property.private }
+        .map(|property| Field {
+            name: property.name.clone(),
+            value: field_text(property, &base_reference, variant_data, variant_lib_symbol),
+            private: property.private,
         })
         .collect();
 
@@ -217,8 +183,69 @@ fn resolve_symbol<'a>(
     }
 }
 
+/// The definition `variant` replaces `symbol`'s with, if it names one in `schematic`'s
+/// `lib_symbols` that is compatible with `lib_symbol` (KiCad's `GetVariantLibSymbol`).
+pub(crate) fn variant_lib_symbol<'a>(
+    schematic: &'a Schematic,
+    symbol: &PlacedSymbol,
+    lib_symbol: Option<&Symbol>,
+    variant: Option<&Variant>,
+) -> Option<&'a Symbol> {
+    variant
+        .and_then(|data| data.symbol_override.as_deref())
+        .filter(|id| *id != symbol.lib_id)
+        .and_then(|id| schematic.lib_symbol(id))
+        .filter(|candidate| lib_symbol.is_none_or(|base| is_compatible(base, candidate)))
+}
+
+/// A symbol's attributes in a variant (KiCad's `SCH_SYMBOL::GetDNP` and the like): the
+/// variant's, if the instance has it, else the symbol's own.
+pub(crate) fn symbol_attributes(symbol: &PlacedSymbol, variant: Option<&Variant>) -> Attributes {
+    match variant {
+        Some(data) => Attributes {
+            dnp: data.dnp,
+            exclude_from_bom: !data.in_bom,
+            exclude_from_board: !data.on_board,
+            exclude_from_pos_files: !data.in_pos_files,
+            exclude_from_sim: data.exclude_from_sim,
+        },
+        None => Attributes {
+            dnp: symbol.dnp,
+            exclude_from_bom: !symbol.in_bom,
+            exclude_from_board: !symbol.on_board,
+            exclude_from_pos_files: !symbol.in_pos_files,
+            exclude_from_sim: symbol.exclude_from_sim,
+        },
+    }
+}
+
+/// A field's text in a variant, as written (KiCad's `SCH_SYMBOL::GetFieldText`): the variant's
+/// value, else the replacement definition's if it is not empty, else the symbol's own.
+/// `Reference` is the base reference.
+pub(crate) fn field_text(
+    property: &Property,
+    base_reference: &str,
+    variant: Option<&Variant>,
+    replacement: Option<&Symbol>,
+) -> String {
+    if property.name == "Reference" {
+        return base_reference.to_owned();
+    }
+
+    variant
+        .and_then(|data| data.fields.get(&property.name))
+        .or_else(|| {
+            replacement?
+                .property(&property.name)
+                .map(|field| &field.value)
+                .filter(|value| !value.is_empty())
+        })
+        .unwrap_or(&property.value)
+        .clone()
+}
+
 /// The instance of `symbol` for the sheet use `path`, preferring the project's own.
-fn find_symbol_instance<'a>(
+pub(crate) fn find_symbol_instance<'a>(
     project: &Project,
     symbol: &'a PlacedSymbol,
     path: &InstancePath,
@@ -334,7 +361,11 @@ fn compose_references(
     };
 
     symbol.unit_reference = if multi_unit {
-        let unit = if on_path { unit_name(symbol, naming) } else { String::new() };
+        let unit = if on_path {
+            unit_name(symbol.lib_symbol, symbol.unit, naming, true)
+        } else {
+            String::new()
+        };
         format!("{}{unit}{own_suffix}", symbol.base_reference)
     } else {
         symbol.reference.clone()
@@ -344,23 +375,29 @@ fn compose_references(
 /// The name of the symbol's unit in its reference (KiCad's `SCH_SYMBOL::SubReference`): the
 /// unit's display name if the definition gives one (the last, if its body styles give several),
 /// else from the project's settings.
-fn unit_name(symbol: &DesignSymbol<'_>, naming: &UnitNaming) -> String {
+pub(crate) fn unit_name(
+    lib_symbol: Option<&Symbol>,
+    unit: i32,
+    naming: &UnitNaming,
+    with_separator: bool,
+) -> String {
     // KiCad keeps one name per unit, so a later body style's name replaces an earlier one's.
-    let display_name = symbol.lib_symbol.and_then(|lib| {
+    let display_name = lib_symbol.and_then(|lib| {
         lib.units
             .iter()
             .rev()
-            .filter(|unit| i64::from(unit.unit) == i64::from(symbol.unit))
-            .find_map(|unit| unit.display_name.as_deref())
+            .filter(|named| i64::from(named.unit) == i64::from(unit))
+            .find_map(|named| named.display_name.as_deref())
     });
 
     match display_name {
         Some(name) => {
-            let mut text: String = naming.separator.into_iter().collect();
+            let mut text: String =
+                naming.separator.filter(|_| with_separator).into_iter().collect();
             text.push_str(name);
             text
         }
-        None => naming.unit_name(symbol.unit, true),
+        None => naming.unit_name(unit, with_separator),
     }
 }
 
