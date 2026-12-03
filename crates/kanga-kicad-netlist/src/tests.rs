@@ -141,3 +141,32 @@ fn bom_netlists_leave_out_symbols_not_in_the_bom() {
     let bom = netlist(&project, None, Flavor::Bom);
     assert_eq!(references(&bom), ["R1"]);
 }
+
+#[test]
+fn title_blocks_resolve_project_variables() {
+    let schematic = format!(
+        r#"(kicad_sch (version 20261123) (generator "eeschema") (uuid "{ROOT}") (paper "A4")
+            (title_block (title "${{PROJECTNAME}} ${{REV}}") (date "${{CURRENT_DATE}}")
+                (comment 1 "${{UNKNOWN}}"))
+            (lib_symbols)
+            (sheet_instances (path "/" (page "1"))))"#
+    );
+    let files: MemoryFiles = [
+        ("demo.kicad_pro", r#"{"text_variables": {"REV": "B"}}"#),
+        ("demo.kicad_sch", schematic.as_str()),
+    ]
+    .into_iter()
+    .collect();
+    let project = Project::load(&files, "demo.kicad_pro", &LoadOptions::default()).unwrap();
+    let design = Design::new(&project, &DesignOptions::default().current_date("2026-12-02"));
+    let connectivity = Connectivity::new(&design);
+    let netlist = Netlist::new(&design, &connectivity, &NetlistOptions::default());
+
+    let block = &netlist.design.sheets[0].title_block;
+    assert_eq!((block.title.as_str(), block.date.as_str()), ("demo B", "2026-12-02"));
+    assert_eq!(block.comments[0], "${UNKNOWN}");
+    assert_eq!(
+        netlist.design.text_variables,
+        [NameValue { name: "REV".to_owned(), value: "B".to_owned() }]
+    );
+}

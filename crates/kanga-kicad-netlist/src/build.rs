@@ -731,7 +731,7 @@ fn lib_part((lib, part): PartKey, symbol: &Symbol) -> LibPart {
 /// The header: the source, the project's text variables, and the sheets.
 fn header(design: &Design<'_>, paths: &SheetPaths, options: &NetlistOptions) -> Header {
     let variables: &BTreeMap<String, String> = &design.text_variables;
-    let expand = |text: &str| expand_variables(text, variables);
+    let expand = |text: &str| design.resolve_project_text(text);
 
     let sheets = design
         .sheets
@@ -766,38 +766,6 @@ fn header(design: &Design<'_>, paths: &SheetPaths, options: &NetlistOptions) -> 
             .collect(),
         sheets,
     }
-}
-
-/// `text` with the project's text variables (`${NAME}`) replaced (KiCad's `ExpandTextVars` with
-/// only a project); others are kept as written.
-fn expand_variables(text: &str, variables: &BTreeMap<String, String>) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-
-    while let Some(start) = rest.find("${") {
-        out.push_str(&rest[..start]);
-        let after = &rest[start + 2..];
-
-        match after.find('}') {
-            Some(end) => {
-                let name = &after[..end];
-
-                match variables.get(name) {
-                    Some(value) => out.push_str(value),
-                    None => out.push_str(&rest[start..start + 3 + end]),
-                }
-
-                rest = &after[end + 1..];
-            }
-            None => {
-                out.push_str(&rest[start..]);
-                rest = "";
-            }
-        }
-    }
-
-    out.push_str(rest);
-    out
 }
 
 /// The file name of `path`, without directories.
