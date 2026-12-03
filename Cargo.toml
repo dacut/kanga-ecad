@@ -27,9 +27,12 @@ kanga-kicad-design = { path = "crates/kanga-kicad-design", version = "0.1.0" }
 kanga-kicad-bom = { path = "crates/kanga-kicad-bom", version = "0.1.0" }
 kanga-kicad-annotate = { path = "crates/kanga-kicad-annotate", version = "0.1.0" }
 kanga-kicad-connectivity = { path = "crates/kanga-kicad-connectivity", version = "0.1.0" }
+kanga-kicad-netlist = { path = "crates/kanga-kicad-netlist", version = "0.1.0" }
 
 # Third-party crates.
 regex = { version = "1.13.2", default-features = false, features = ["std", "unicode"] }
+serde = { version = "1.0.228", default-features = false, features = ["std", "derive"] }
+serde_json = { version = "1.0.145", default-features = false, features = ["std"] }
 time = { version = "0.3.47", default-features = false, features = ["std"] }
 zip = { version = "9.9.0", default-features = false, features = [
     "bzip2",

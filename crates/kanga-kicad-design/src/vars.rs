@@ -82,6 +82,17 @@ impl Design<'_> {
         }))
     }
 
+    /// `text` with the project's text variables in it resolved, as KiCad's `ExpandTextVars` with
+    /// only a project does (for title blocks in netlists, for example): the project's own
+    /// variables, `${PROJECTNAME}`, and the current date and time when the
+    /// [options](crate::DesignOptions) give them. Other variables are left as written.
+    pub fn resolve_project_text(&self, text: &str) -> String {
+        let run = Run::new();
+        expand_text_vars(text, 0, &|token| {
+            self.project_var(token).and_then(|value| charge(&run.budget, value))
+        })
+    }
+
     /// The name of the symbol use's unit, with the project's separator before it (KiCad's
     /// `SCH_SYMBOL::SubReference`): `A` for unit 1 by default.
     pub fn unit_name(&self, symbol: usize) -> String {

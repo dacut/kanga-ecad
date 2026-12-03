@@ -1,0 +1,29 @@
+[package]
+name = "kanga-kicad-netlist"
+description = "Netlists of KiCad designs, written in KiCad's S-expression and XML formats and as JSON"
+keywords = ["kicad", "eda", "schematic", "netlist"]
+categories = ["data-structures", "encoding"]
+authors.workspace = true
+edition.workspace = true
+homepage.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[features]
+default = []
+
+# Writes netlists as JSON (`Netlist::to_json`).
+json = ["dep:serde", "dep:serde_json"]
+
+[dependencies]
+kanga-kicad-common.workspace = true
+kanga-kicad-connectivity.workspace = true
+kanga-kicad-design.workspace = true
+kanga-kicad-project.workspace = true
+kanga-kicad-schematic.workspace = true
+kanga-kicad-sexpr.workspace = true
+kanga-kicad-symbol.workspace = true
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
