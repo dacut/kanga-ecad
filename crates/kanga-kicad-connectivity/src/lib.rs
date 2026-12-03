@@ -78,7 +78,7 @@ use {
     kanga_kicad_common::{Point, SchCoord, Uuid},
     kanga_kicad_design::Design,
     kanga_kicad_symbol::PinType,
-    std::collections::{BTreeMap, HashMap},
+    std::collections::HashMap,
 };
 
 /// A coordinate in internal units, saturated to the schematic's range.
@@ -164,20 +164,11 @@ pub struct Connectivity {
 impl Connectivity {
     /// Works out the nets and buses of `design` (in its variant).
     ///
-    /// Bus aliases are the project file's (`schematic.bus_aliases`), or, if it has none, those of
-    /// the schematics.
+    /// Bus aliases are the project's ([`Project::bus_aliases`]).
+    ///
+    /// [`Project::bus_aliases`]: kanga_kicad_project::Project::bus_aliases
     pub fn new(design: &Design<'_>) -> Self {
-        let project = design.project;
-        let aliases: BTreeMap<String, Vec<String>> =
-            project.file.bus_aliases().unwrap_or_else(|| {
-                project
-                    .schematics
-                    .values()
-                    .flat_map(|schematic| &schematic.bus_aliases)
-                    .map(|alias| (alias.name.clone(), alias.members.clone()))
-                    .collect()
-            });
-
+        let aliases = design.project.bus_aliases();
         let graph = graph::build(design, &aliases);
         let mut named: Vec<(String, usize)> = graph
             .components

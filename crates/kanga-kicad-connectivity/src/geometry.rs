@@ -5,7 +5,7 @@ use {
     kanga_kicad_common::{Point, Uuid},
     kanga_kicad_design::Design,
     kanga_kicad_schematic::{Item, LabelKind, LabelShape, LineKind, Mirror, PlacedSymbol},
-    kanga_kicad_symbol::{PinType, Symbol},
+    kanga_kicad_symbol::{Pin, PinType, Symbol},
     std::collections::{BTreeMap, BTreeSet, HashMap},
 };
 
@@ -139,12 +139,13 @@ pub(crate) fn sheet_islands(design: &Design<'_>, sheet: usize) -> SheetIslands {
     for item in &schematic.items {
         match item {
             Item::Symbol(placed) => {
-                identities.fresh(placed.uuid);
+                let symbol_id = identities.fresh(placed.uuid);
                 let pin_ids: Vec<Uuid> =
                     placed.pins.iter().map(|pin| identities.fresh(pin.uuid)).collect();
 
                 if let Some(index) = symbols.next() {
-                    pin_items(design, index, placed, &pin_ids, &mut items);
+                    let placed = PlacedUse { symbol: placed, id: symbol_id, pin_ids: &pin_ids };
+                    pin_items(design, index, &placed, &mut identities, &mut items);
                 }
             }
             Item::Sheet(box_) => {
@@ -284,20 +285,27 @@ pub(crate) fn place(symbol: &PlacedSymbol, matrix: [i64; 4], point: Point) -> Po
 fn pin_items(
     design: &Design<'_>,
     index: usize,
-    placed: &PlacedSymbol,
-    pin_ids: &[Uuid],
+    placed: &PlacedUse<'_>,
+    identities: &mut Identities,
     items: &mut Vec<ItemFact>,
 ) {
+    let PlacedUse { symbol: placed, id: symbol_id, pin_ids } = *placed;
     let use_ = &design.symbols[index];
     let Some(lib) = use_.lib_symbol else { return };
     let matrix = transform(placed);
     let unit = use_.unit;
 
-    // Placed pins' UUIDs by number, in file order, for library pins in turn.
+    // Placed pins' UUIDs by number, in file order, for library pins in turn, and the alternate
+    // each selects.
     let mut uuids: HashMap<&str, Vec<Uuid>> = HashMap::new();
+    let mut alternates: HashMap<Uuid, &str> = HashMap::new();
 
     for (pin, id) in placed.pins.iter().zip(pin_ids) {
         uuids.entry(pin.number.as_str()).or_default().push(*id);
+
+        if let Some(alternate) = pin.alternate.as_deref().filter(|a| !a.is_empty()) {
+            alternates.insert(*id, alternate);
+        }
     }
 
     let mut taken: HashMap<&str, usize> = HashMap::new();
@@ -315,26 +323,21 @@ fn pin_items(
         let seen = taken.entry(pin.number.as_str()).or_default();
         let id = uuids.get(pin.number.as_str()).and_then(|ids| ids.get(*seen)).copied();
         *seen += 1;
-        let id = id.unwrap_or_else(|| synthetic_pin_uuid(placed.uuid, &pin.number, *seen));
+        let id = id
+            .unwrap_or_else(|| identities.fresh(synthetic_pin_uuid(symbol_id, &pin.number, *seen)));
         let place = place(placed, matrix, pin.position);
-        let no_connect = pin.electrical_type == PinType::NoConnect;
+        let alternate = alternates.get(&id).copied();
+        let pin_type = effective_type(pin, alternate);
+        let no_connect = pin_type == PinType::NoConnect;
         let key = (pin.number.clone(), if join_apart { (0, 0) } else { place });
-
-        let alternate = placed
-            .pins
-            .iter()
-            .zip(pin_ids)
-            .find(|(_, pin_id)| **pin_id == id)
-            .and_then(|(p, _)| p.alternate.clone())
-            .filter(|a| !a.is_empty());
 
         let member = PinFact {
             id,
             position: place,
-            pin_type: pin.electrical_type,
+            pin_type,
             name: pin.name.clone(),
             number: pin.number.clone(),
-            alternate,
+            alternate: alternate.map(str::to_owned),
             hidden: pin.hidden,
         };
 
@@ -385,12 +388,25 @@ fn pin_items(
     }
 }
 
+/// A symbol as placed in a file, with the UUIDs it and its pins are read with.
+#[derive(Clone, Copy)]
+struct PlacedUse<'a> {
+    symbol: &'a PlacedSymbol,
+    id: Uuid,
+    pin_ids: &'a [Uuid],
+}
+
+/// A library pin's electrical type, or that of the alternate function `alternate` selects (KiCad's
+/// `SCH_PIN::GetType`).
+pub(crate) fn effective_type(pin: &Pin, alternate: Option<&str>) -> PinType {
+    alternate
+        .and_then(|alternate| pin.alternates.get(alternate))
+        .map_or(pin.electrical_type, |alternate| alternate.electrical_type)
+}
+
 /// A symbol's pins for body style `body_style` (and those common to all), in file order, with
 /// their units (KiCad's `GetGraphicalPins( ALL_UNITS, bodyStyle )`).
-pub(crate) fn library_pins(
-    lib: &Symbol,
-    body_style: i32,
-) -> impl Iterator<Item = (u32, &kanga_kicad_symbol::Pin)> {
+pub(crate) fn library_pins(lib: &Symbol, body_style: i32) -> impl Iterator<Item = (u32, &Pin)> {
     lib.units
         .iter()
         .filter(move |unit| {
@@ -494,7 +510,8 @@ fn build_islands(items: &[ItemFact]) -> Vec<Island> {
         }
     }
 
-    // Segments, by their leftmost x, to find the points inside them.
+    // Segments, by their leftmost x, to find the points inside them. Points are visited from left
+    // to right; segments are active from their leftmost x to their rightmost.
     let mut segments: Vec<(i64, i64, usize)> = items
         .iter()
         .enumerate()
@@ -506,14 +523,22 @@ fn build_islands(items: &[ItemFact]) -> Vec<Island> {
     segments.sort_unstable();
 
     let mut sets = UnionFind::new(items.len());
+    let (mut next, mut active): (usize, Vec<(i64, usize)>) = (0, Vec::new());
 
     for (&position, ports) in &mut points {
-        let end = segments.partition_point(|(min_x, _, _)| *min_x <= position.0);
+        while let Some(&(min_x, max_x, index)) = segments.get(next)
+            && min_x <= position.0
+        {
+            active.push((max_x, index));
+            next += 1;
+        }
 
-        for &(_, max_x, index) in &segments[..end] {
+        active.retain(|(max_x, _)| *max_x >= position.0);
+
+        for &(_, index) in &active {
             let Some((a, b)) = items[index].segment else { continue };
 
-            if max_x >= position.0 && position != a && position != b && on_segment(a, b, position) {
+            if position != a && position != b && on_segment(a, b, position) {
                 let contact =
                     if items[index].kind == Kind::Bus { Contact::Bus } else { Contact::Wire };
                 ports.push(Port { item: index, contact });

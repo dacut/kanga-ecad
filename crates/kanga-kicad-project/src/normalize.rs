@@ -35,6 +35,31 @@ impl Context {
 }
 
 impl Project {
+    /// The project's bus aliases, as KiCad uses them: the project file's
+    /// (`schematic.bus_aliases`), or, if it defines none, those of the schematics, where the
+    /// first definition of a name in page order wins (as KiCad imports them).
+    pub fn bus_aliases(&self) -> BTreeMap<String, Vec<String>> {
+        self.file.bus_aliases().unwrap_or_else(|| self.schematic_bus_aliases())
+    }
+
+    /// The bus aliases defined in the schematics; the first definition of a name, in page order
+    /// (then by file name, for schematics not in the hierarchy), wins.
+    fn schematic_bus_aliases(&self) -> BTreeMap<String, Vec<String>> {
+        let mut seen = BTreeSet::new();
+        let order = self.hierarchy.iter().map(|path| &path.file).chain(self.schematics.keys());
+        let mut aliases: BTreeMap<String, Vec<String>> = BTreeMap::new();
+
+        for file in order.filter(|file| seen.insert(file.as_str())) {
+            let Some(schematic) = self.schematics.get(file) else { continue };
+
+            for alias in &schematic.bus_aliases {
+                aliases.entry(alias.name.clone()).or_insert_with(|| alias.members.clone());
+            }
+        }
+
+        aliases
+    }
+
     /// Applies the parts of KiCad's save that depend on the whole project, so that
     /// [`to_kicad_files`](Self::to_kicad_files) writes what KiCad would:
     ///
@@ -167,17 +192,7 @@ impl Project {
     /// became project-wide. The first definition of a name, in page order, wins.
     fn move_bus_aliases(&mut self) {
         if self.file.bus_aliases().is_none() {
-            let mut seen = BTreeSet::new();
-            let order = self.hierarchy.iter().map(|path| &path.file).chain(self.schematics.keys());
-            let mut aliases: BTreeMap<String, Vec<String>> = BTreeMap::new();
-
-            for file in order.filter(|file| seen.insert(file.as_str())) {
-                let Some(schematic) = self.schematics.get(file) else { continue };
-
-                for alias in &schematic.bus_aliases {
-                    aliases.entry(alias.name.clone()).or_insert_with(|| alias.members.clone());
-                }
-            }
+            let aliases = self.schematic_bus_aliases();
 
             if !aliases.is_empty() {
                 self.file.set_bus_aliases(&aliases);

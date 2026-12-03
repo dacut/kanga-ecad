@@ -347,26 +347,17 @@ pub(crate) fn build(design: &Design<'_>, aliases: &BusAliases) -> Graph {
 
         for item in &islands.items {
             let Some(symbol) = item.symbol else { continue };
-            let lib = design.symbols[symbol].lib_symbol;
 
             for pin in &item.pins {
-                // An alternate function's name, and its type if the library defines it.
+                // An alternate function's name; its type is already the alternate's.
                 let name = pin.alternate.clone().unwrap_or_else(|| pin.name.clone());
-                let pin_type = pin
-                    .alternate
-                    .as_ref()
-                    .and_then(|alternate| {
-                        let lib_pin = lib?.pins().find(|p| p.number == pin.number)?;
-                        Some(lib_pin.alternates.get(alternate)?.electrical_type)
-                    })
-                    .unwrap_or(pin.pin_type);
                 pins.insert(
                     ItemKey { uuid: pin.id, sheet },
                     PinInfo {
                         symbol,
                         number: pin.number.clone(),
                         name,
-                        pin_type,
+                        pin_type: pin.pin_type,
                         position: pin.position,
                     },
                 );
@@ -484,6 +475,34 @@ fn sheet_path_text(design: &Design<'_>, sheet: usize) -> String {
     text
 }
 
+/// The pin numbers of symbol use `index` by the name each shows (its alternate's, if one is
+/// selected), leaving out no-connect pins.
+fn shown_pin_names<'d>(design: &Design<'d>, index: usize) -> HashMap<String, BTreeSet<&'d str>> {
+    let use_ = &design.symbols[index];
+    let mut by_name: HashMap<String, BTreeSet<&'d str>> = HashMap::new();
+    let Some(lib) = use_.lib_symbol else { return by_name };
+    let mut alternates: HashMap<&str, &str> = HashMap::new();
+
+    for pin in &use_.symbol.pins {
+        if let Some(alternate) = pin.alternate.as_deref().filter(|a| !a.is_empty()) {
+            alternates.entry(pin.number.as_str()).or_insert(alternate);
+        }
+    }
+
+    for (unit, pin) in crate::geometry::library_pins(lib, use_.symbol.body_style) {
+        let alternate = alternates.get(pin.number.as_str()).copied();
+
+        if (unit == 0 || use_.unit == 0 || i64::from(unit) == i64::from(use_.unit))
+            && crate::geometry::effective_type(pin, alternate) != PinType::NoConnect
+        {
+            let shown = alternate.map_or_else(|| pin.name.clone(), str::to_owned);
+            by_name.entry(shown).or_default().insert(&pin.number);
+        }
+    }
+
+    by_name
+}
+
 /// What each item of a sheet use claims (KiCad's `ExtractInstanceFacts` and
 /// `PrepareInstanceClaims`).
 #[allow(clippy::too_many_arguments)]
@@ -528,31 +547,17 @@ fn sheet_sources(
         }
     };
 
+    // Each symbol use's pin numbers by shown name, worked out once per symbol.
+    let mut names_of: HashMap<usize, HashMap<String, BTreeSet<&str>>> = HashMap::new();
+
     for item in &islands.items {
         match item.kind {
             Kind::Pin => {
                 let Some(index) = item.symbol else { continue };
                 let use_ = &design.symbols[index];
                 let Some(lib) = use_.lib_symbol else { continue };
-
-                // Pins sharing a shown name (other than no-connect pins).
-                let mut by_name: HashMap<String, BTreeSet<&str>> = HashMap::new();
-
-                for (unit, pin) in crate::geometry::library_pins(lib, use_.symbol.body_style) {
-                    if (unit == 0 || use_.unit == 0 || i64::from(unit) == i64::from(use_.unit))
-                        && pin.electrical_type != PinType::NoConnect
-                    {
-                        let shown = use_
-                            .symbol
-                            .pins
-                            .iter()
-                            .find(|p| p.number == pin.number)
-                            .and_then(|p| p.alternate.clone())
-                            .filter(|a| !a.is_empty())
-                            .unwrap_or_else(|| pin.name.clone());
-                        by_name.entry(shown).or_default().insert(&pin.number);
-                    }
-                }
+                let by_name =
+                    names_of.entry(index).or_insert_with(|| shown_pin_names(design, index));
 
                 let has_instance = use_.instance.is_some();
                 let reference = if has_instance { use_.reference.as_str() } else { "" };

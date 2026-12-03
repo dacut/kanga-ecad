@@ -8,9 +8,17 @@ use {
     std::collections::{BTreeMap, BTreeSet},
 };
 
-/// The most members a vector bus may have. KiCad has no limit, but a range such as
-/// `D[0..2000000000]` would exhaust memory; such text is not taken as a bus.
+/// The most members a bus may have, in all. KiCad has no limit, but a range such as
+/// `D[0..2000000000]`, or aliases that each repeat the one before, would exhaust memory; such
+/// text is not taken as a bus.
 pub(crate) const MAX_MEMBERS: usize = 1 << 16;
+
+/// The most aliases and members a bus's text may be expanded through, counting aliases that
+/// stand for nothing.
+const MAX_STEPS: usize = 4 * MAX_MEMBERS;
+
+/// The deepest aliases may nest.
+const MAX_DEPTH: usize = 64;
 
 /// Bus aliases: a name and the members it stands for.
 pub(crate) type BusAliases = BTreeMap<String, Vec<String>>;
@@ -60,6 +68,7 @@ impl BusSchema {
         let mut parser = Parser {
             aliases: aliases.iter().map(|(k, v)| (k.trim().to_owned(), v)).collect(),
             active: BTreeSet::new(),
+            steps: 0,
             schema: BusSchema {
                 shape: Shape::Group,
                 prefix: String::new(),
@@ -123,6 +132,7 @@ pub(crate) fn align(left: &BusSchema, right: &BusSchema) -> (Vec<(usize, usize)>
 struct Parser<'a> {
     aliases: BTreeMap<String, &'a Vec<String>>,
     active: BTreeSet<String>,
+    steps: usize,
     schema: BusSchema,
 }
 
@@ -136,11 +146,7 @@ impl Parser<'_> {
                 self.schema.prefix = escape_net_name(&vector_prefix);
             }
 
-            for member in members {
-                self.add_leaf(&member, prefix, path);
-            }
-
-            return true;
+            return members.iter().all(|member| self.add_leaf(member, prefix, path));
         }
 
         if let Some((group_prefix, members, prefix_end)) = parse_group(&plain) {
@@ -177,8 +183,7 @@ impl Parser<'_> {
             return false;
         }
 
-        self.add_leaf(&plain.replace("\\ ", " "), prefix, path);
-        true
+        self.add_leaf(&plain.replace("\\ ", " "), prefix, path)
     }
 
     fn expand_member(&mut self, text: &str, prefix: &str, path: &[String]) -> bool {
@@ -188,7 +193,7 @@ impl Parser<'_> {
             return self.expand(text, prefix, path, false);
         };
 
-        if !self.active.insert(key.clone()) {
+        if !self.step() || self.active.len() >= MAX_DEPTH || !self.active.insert(key.clone()) {
             return false;
         }
 
@@ -204,12 +209,25 @@ impl Parser<'_> {
         true
     }
 
-    fn add_leaf(&mut self, local: &str, prefix: &str, path: &[String]) {
+    /// Adds a member, or returns `false` if the bus would have too many.
+    fn add_leaf(&mut self, local: &str, prefix: &str, path: &[String]) -> bool {
+        if self.schema.leaves.len() >= MAX_MEMBERS || !self.step() {
+            return false;
+        }
+
         self.schema.leaves.push(Leaf {
             name: escape_net_name(&format!("{prefix}{local}")),
             local_name: escape_net_name(local),
             group_path: path.to_vec(),
         });
+
+        true
+    }
+
+    /// Counts one step of expansion, or returns `false` if there have been too many.
+    fn step(&mut self) -> bool {
+        self.steps += 1;
+        self.steps <= MAX_STEPS
     }
 }
 
@@ -589,5 +607,34 @@ mod tests {
         let ab = BusSchema::parse("{B A}", &aliases).unwrap();
         assert!(a.strictly_contains(&ab) && !ab.strictly_contains(&a));
         assert_eq!(align(&ab, &a), (vec![(0, 1), (1, 0)], vec![]));
+    }
+
+    #[test]
+    fn limits() {
+        let mut aliases = BusAliases::new();
+
+        // Too many members in all, though each vector is within the limit.
+        assert!(BusSchema::parse("{A[0..40000] B[0..40000]}", &aliases).is_none());
+
+        // Aliases that each repeat the one before.
+        aliases.insert("E0".to_owned(), vec!["X".to_owned(), "X".to_owned()]);
+
+        for level in 1..40 {
+            let before = format!("E{}", level - 1);
+            aliases.insert(format!("E{level}"), vec![before.clone(), before]);
+        }
+
+        assert!(BusSchema::parse("{E39}", &aliases).is_none());
+        assert_eq!(BusSchema::parse("{E3}", &aliases).map(|s| s.leaves.len()), Some(16));
+
+        // Aliases nested too deeply.
+        aliases.clear();
+
+        for level in 0..100 {
+            aliases.insert(format!("N{level}"), vec![format!("N{}", level + 1)]);
+        }
+
+        assert!(BusSchema::parse("{N0}", &aliases).is_none());
+        assert!(BusSchema::parse("{N50}", &aliases).is_some());
     }
 }
