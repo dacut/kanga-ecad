@@ -170,3 +170,37 @@ fn title_blocks_resolve_project_variables() {
         [NameValue { name: "REV".to_owned(), value: "B".to_owned() }]
     );
 }
+
+#[test]
+fn unit_names_and_part_pins() {
+    let schematic = format!(
+        r#"(kicad_sch (version 20261123) (generator "eeschema") (uuid "{ROOT}") (paper "A4")
+            (lib_symbols
+                (symbol "Amp:Named" (body_styles demorgan) (property "Reference" "U")
+                    (property "Value" "Named")
+                    (symbol "Named_1_1" (unit_name "Left")
+                        (pin input line (at 0 0 0) (length 1.27) (name "A") (number "1"))
+                        (pin input line (at 0 2.54 0) (length 1.27) (name "B") (number "01")))
+                    (symbol "Named_1_2" (unit_name "Right")
+                        (pin input line (at 0 0 0) (length 1.27) (name "A") (number "1")))))
+            (symbol (lib_id "Amp:Named") (at 50 50 0) (unit 1)
+                (uuid "00000000-0000-0000-0000-000000000001")
+                (property "Reference" "U1") (property "Value" "Named")
+                (instances (project "demo" (path "/{ROOT}" (reference "U1") (unit 1)))))
+            (sheet_instances (path "/" (page "1"))))"#
+    );
+    let files: MemoryFiles =
+        [("demo.kicad_pro", "{}"), ("demo.kicad_sch", schematic.as_str())].into_iter().collect();
+    let project = Project::load(&files, "demo.kicad_pro", &LoadOptions::default()).unwrap();
+    let netlist = netlist(&project, None, Flavor::Board);
+
+    // The last body style's name for the unit, as KiCad keeps it.
+    let units = &netlist.components[0].units;
+    assert_eq!(
+        units,
+        &[UnitPins { name: "Right".to_owned(), pins: vec!["01".to_owned(), "1".to_owned()] }]
+    );
+
+    let pins: Vec<&str> = netlist.lib_parts[0].pins.iter().map(|pin| pin.num.as_str()).collect();
+    assert_eq!(pins, ["1", "01"]);
+}

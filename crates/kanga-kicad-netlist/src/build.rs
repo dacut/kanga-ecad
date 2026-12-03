@@ -646,11 +646,13 @@ fn unit_pins(lib: &Symbol) -> Vec<UnitPins> {
 
     (1..=count)
         .map(|unit| {
+            // KiCad keeps one name per unit, so a later body style's name replaces an earlier one's.
             let name = lib
                 .units
                 .iter()
-                .find(|u| u.unit == unit && u.display_name.is_some())
-                .and_then(|u| u.display_name.clone())
+                .rev()
+                .filter(|u| u.unit == unit)
+                .find_map(|u| u.display_name.clone())
                 .unwrap_or_else(|| letter_sub_reference(unit));
 
             let mut pins: Vec<(i64, i64, &str)> = lib
@@ -708,7 +710,11 @@ fn lib_part((lib, part): PartKey, symbol: &Symbol) -> LibPart {
 
     let mut pins: Vec<&kanga_kicad_symbol::Pin> = symbol.pins().collect();
     sort_leniently(&mut pins, |a, b| str_num_cmp(&a.number, &b.number, true));
-    pins.dedup_by(|b, a| a.number == b.number);
+
+    // Each number once. KiCad drops neighbors with the same number, but numbers that sort
+    // alike (`1` and `01`) need not leave the same ones next to each other.
+    let mut seen = HashSet::new();
+    pins.retain(|pin| seen.insert(pin.number.as_str()));
 
     LibPart {
         lib,
