@@ -412,3 +412,28 @@ fn units_of_symbols_without_instances() {
     let design = Design::new(&project, &DesignOptions::default());
     assert_eq!(design.symbols[0].unit_reference, "U1B");
 }
+
+#[test]
+fn huge_start_numbers() {
+    let project = load_project(&[resistor(1, "R?", 10.0, 10.0)], "{}");
+    let design = Design::new(&project, &DesignOptions::default());
+    let options = AnnotateOptions::default().numbering(Numbering::FirstFree { start: i64::MAX });
+    assert_eq!(
+        annotate(&design, &options),
+        Err(AnnotateError::NumbersExhausted { prefix: "R".to_owned() })
+    );
+}
+
+#[test]
+fn units_join_parts_inside_a_history_run() {
+    // U5 is in use within the run of handed-out numbers; its unit B is free.
+    let pro = r#"{"schematic": {"reuse_designators": false, "used_designators": "U1-10"}}"#;
+    let symbols = [
+        ("00000000-0000-0000-0000-000000000005", LM, "U5", 1, "LM2903", 40.0, 10.0),
+        ("00000000-0000-0000-0000-000000000006", LM, "U?", 2, "LM2903", 50.0, 10.0),
+    ];
+    let project = load_project(&symbols, pro);
+    let design = Design::new(&project, &DesignOptions::default());
+    let changes = annotate(&design, &AnnotateOptions::default()).unwrap().changes;
+    assert_eq!(changes[0].new_display, "U5B");
+}

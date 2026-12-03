@@ -564,7 +564,7 @@ impl Run<'_> {
             if use_sheet_number {
                 r.sheet_number.saturating_mul(step).saturating_add(1)
             } else {
-                start + 1
+                start.saturating_add(1)
             }
         };
 
@@ -700,10 +700,13 @@ impl Run<'_> {
                         return Ok(candidate);
                     }
 
-                    // Skip all of a run of numbers handed out before at once.
+                    // Skip a run of numbers handed out before at once, as far as the next number
+                    // in use (whose part a unit might join).
                     match self.used.used_through(&prefix, number) {
                         Some(last) => {
-                            candidate = i64::from(last) + 1;
+                            let next_in_use = taken.range(candidate + 1..).next().map(|(n, _)| *n);
+                            let past_run = i64::from(last) + 1;
+                            candidate = next_in_use.map_or(past_run, |n| n.min(past_run));
                             continue;
                         }
                         None => {
