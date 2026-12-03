@@ -263,17 +263,15 @@ fn pin_items(
     let matrix = transform(placed);
     let unit = use_.unit;
 
-    // Placed pins' UUIDs by number, in file order, for library pins in turn, and the alternate
-    // each selects.
-    let mut uuids: HashMap<&str, Vec<Uuid>> = HashMap::new();
-    let mut alternates: HashMap<Uuid, &str> = HashMap::new();
+    // Placed pins' records by number, in file order, for library pins in turn: the UUID, if one
+    // is recorded, and the alternate selected.
+    type Record<'a> = (Option<Uuid>, Option<&'a str>);
+    let mut records: HashMap<&str, Vec<Record<'_>>> = HashMap::new();
 
     for pin in &placed.pins {
-        uuids.entry(pin.number.as_str()).or_default().push(pin.uuid);
-
-        if let Some(alternate) = pin.alternate.as_deref().filter(|a| !a.is_empty()) {
-            alternates.insert(pin.uuid, alternate);
-        }
+        let id = Some(pin.uuid).filter(|id| !id.is_nil());
+        let alternate = pin.alternate.as_deref().filter(|a| !a.is_empty());
+        records.entry(pin.number.as_str()).or_default().push((id, alternate));
     }
 
     let mut taken: HashMap<&str, usize> = HashMap::new();
@@ -289,11 +287,14 @@ fn pin_items(
         }
 
         let seen = taken.entry(pin.number.as_str()).or_default();
-        let id = uuids.get(pin.number.as_str()).and_then(|ids| ids.get(*seen)).copied();
+        let (id, alternate) = records
+            .get(pin.number.as_str())
+            .and_then(|r| r.get(*seen))
+            .copied()
+            .unwrap_or_default();
         *seen += 1;
         let id = id.unwrap_or_else(|| made_up.pin(placed.uuid, &pin.number, *seen));
         let place = place(placed, matrix, pin.position);
-        let alternate = alternates.get(&id).copied();
         let pin_type = effective_type(pin, alternate);
         let no_connect = pin_type == PinType::NoConnect;
         let key = (pin.number.clone(), if join_apart { (0, 0) } else { place });

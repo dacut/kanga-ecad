@@ -140,7 +140,10 @@ impl Parser<'_> {
     fn expand(&mut self, text: &str, prefix: &str, path: &[String], root: bool) -> bool {
         let plain = unescape(text);
 
-        if let Some((vector_prefix, members)) = parse_vector(&plain) {
+        if let Some(vector) = parse_vector(&plain) {
+            // A range too long to expand makes the whole bus invalid, rather than a plain member.
+            let Ok((vector_prefix, members)) = vector else { return false };
+
             if root {
                 self.schema.shape = Shape::Vector;
                 self.schema.prefix = escape_net_name(&vector_prefix);
@@ -259,8 +262,13 @@ fn is_escaped(chars: &[char], at: usize) -> bool {
     chars[..at].iter().rev().take_while(|c| **c == '\\').count() % 2 == 1
 }
 
-/// KiCad's `NET_SETTINGS::ParseBusVector`: the prefix and members of `PREFIX[FIRST..LAST]`.
-pub(crate) fn parse_vector(bus: &str) -> Option<(String, Vec<String>)> {
+/// A vector bus whose range has more than [`MAX_MEMBERS`] members.
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) struct TooManyMembers;
+
+/// KiCad's `NET_SETTINGS::ParseBusVector`: the prefix and members of `PREFIX[FIRST..LAST]`, or
+/// `None` if `bus` is not a vector bus.
+pub(crate) fn parse_vector(bus: &str) -> Option<Result<(String, Vec<String>), TooManyMembers>> {
     let chars: Vec<char> = bus.chars().collect();
     let len = chars.len();
     let mut i = 0;
@@ -410,7 +418,7 @@ pub(crate) fn parse_vector(bus: &str) -> Option<(String, Vec<String>)> {
     let (begin, end) = (begin.min(end), begin.max(end));
 
     if usize::try_from(end - begin).map_or(true, |count| count >= MAX_MEMBERS) {
-        return None;
+        return Some(Err(TooManyMembers));
     }
 
     let prefix: String = prefix.into_iter().collect();
@@ -422,7 +430,7 @@ pub(crate) fn parse_vector(bus: &str) -> Option<(String, Vec<String>)> {
         })
         .collect();
 
-    Some((prefix, members))
+    Some(Ok((prefix, members)))
 }
 
 /// KiCad's `NET_SETTINGS::ParseBusGroup`: the prefix, members (escaped for nets, with spaces as
@@ -615,6 +623,13 @@ mod tests {
 
         // Too many members in all, though each vector is within the limit.
         assert!(BusSchema::parse("{A[0..40000] B[0..40000]}", &aliases).is_none());
+
+        // A vector too long to expand makes a group invalid, rather than a plain member.
+        assert!(BusSchema::parse("{D[0..65536]}", &aliases).is_none());
+        assert_eq!(
+            BusSchema::parse("{D[0..65535]}", &aliases).map(|s| s.leaves.len()),
+            Some(65536)
+        );
 
         // Aliases that each repeat the one before.
         aliases.insert("E0".to_owned(), vec!["X".to_owned(), "X".to_owned()]);

@@ -6,10 +6,6 @@ use {
     std::collections::HashSet,
 };
 
-/// Before this version, KiCad wrote the symbol's UUID for each of its pins, so it ignores pin
-/// UUIDs from older files.
-const PIN_UUIDS: u32 = 20210126;
-
 impl Schematic {
     /// Makes the UUIDs in this schematic unique, as KiCad's parser does (`parseKIID`): in file
     /// order, a UUID already read is increased ([`Uuid::increment`]) until it is one not yet read.
@@ -22,17 +18,14 @@ impl Schematic {
     pub fn make_uuids_unique(&mut self) -> bool {
         let mut seen = Seen::default();
         seen.take(&mut self.uuid);
-        let pin_uuids = self.version >= PIN_UUIDS;
 
         for item in &mut self.items {
             match item {
                 Item::Symbol(symbol) => {
                     seen.take(&mut symbol.uuid);
 
-                    if pin_uuids {
-                        for pin in &mut symbol.pins {
-                            seen.take(&mut pin.uuid);
-                        }
+                    for pin in &mut symbol.pins {
+                        seen.take(&mut pin.uuid);
                     }
                 }
                 Item::Sheet(sheet) => {

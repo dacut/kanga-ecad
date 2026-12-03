@@ -238,3 +238,79 @@ impl Connectivity {
         self.nets.iter().find(|net| net.name == name)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use {
+        super::*,
+        kanga_kicad_design::DesignOptions,
+        kanga_kicad_project::{LoadOptions, MemoryFiles, Project},
+        std::collections::BTreeSet,
+    };
+
+    /// Pins recorded without UUIDs, or with nil ones, each get their own, and keep their
+    /// alternates.
+    #[test]
+    fn pins_without_uuids() {
+        let resistor = |uuid: &str, x: u32, reference: &str, pins: &str| {
+            format!(
+                r#"(symbol (lib_id "Device:R") (at {x} 50 90) (unit 1) (uuid "{uuid}")
+                    (property "Reference" "{reference}") (property "Value" "10k") {pins})"#
+            )
+        };
+        let schematic = |pins: &str| {
+            format!(
+                r#"(kicad_sch (version 20261123) (generator "eeschema")
+                    (uuid "5c0f6ac6-5e0c-4c8c-9a6b-2f8d3b3f6a7e") (paper "A4")
+                    (lib_symbols (symbol "Device:R" (property "Reference" "R") (property "Value" "R")
+                        (symbol "R_1_1"
+                            (pin passive line (at 0 3.81 270) (length 1.27) (name "") (number "1")
+                                (alternate "NC" no_connect line))
+                            (pin passive line (at 0 -3.81 90) (length 1.27) (name "") (number "2")))))
+                    {} {}
+                    (wire (pts (xy 53.81 50) (xy 66.19 50)) (uuid "00000000-0000-0000-0000-0000000000a1"))
+                    (sheet_instances (path "/" (page "1"))))"#,
+                resistor("00000000-0000-0000-0000-000000000001", 50, "R1", pins),
+                resistor("00000000-0000-0000-0000-000000000002", 70, "R2", pins),
+            )
+        };
+
+        let cases = [
+            r#"(pin "1" (alternate "NC")) (pin "2")"#,
+            r#"(pin "1" (uuid "00000000-0000-0000-0000-000000000000") (alternate "NC"))
+               (pin "2" (uuid "00000000-0000-0000-0000-000000000000"))"#,
+        ];
+
+        for records in cases {
+            let source = schematic(records);
+            let files: MemoryFiles =
+                [("demo.kicad_pro", "{}"), ("demo.kicad_sch", source.as_str())]
+                    .into_iter()
+                    .collect();
+            let project = Project::load(&files, "demo.kicad_pro", &LoadOptions::default()).unwrap();
+            let design = Design::new(&project, &DesignOptions::default());
+            let connectivity = Connectivity::new(&design);
+
+            let names: Vec<&str> = connectivity.nets.iter().map(|net| net.name.as_str()).collect();
+            // R2's pin 1, a no-connect pin by its alternate, does not join the wire.
+            assert_eq!(
+                names,
+                [
+                    "unconnected-(R1-Pad1)",
+                    "unconnected-(R1-Pad2)",
+                    "unconnected-(R2-Pad1)",
+                    "unconnected-(R2-Pad2)"
+                ],
+                "{records}"
+            );
+
+            let pins: Vec<&NetPin> = connectivity.nets.iter().flat_map(|net| &net.pins).collect();
+            let uuids: BTreeSet<Uuid> = pins.iter().map(|pin| pin.uuid).collect();
+            assert_eq!((pins.len(), uuids.len()), (4, 4), "{records}");
+
+            // Pin 1 of each resistor is switched to its no-connect alternate.
+            let no_connect = pins.iter().filter(|pin| pin.pin_type == PinType::NoConnect).count();
+            assert_eq!(no_connect, 2, "{records}");
+        }
+    }
+}
