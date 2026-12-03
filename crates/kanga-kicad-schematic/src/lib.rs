@@ -42,6 +42,7 @@ mod shape;
 mod sheet;
 mod symbol;
 mod text;
+mod unique;
 mod util;
 
 use {

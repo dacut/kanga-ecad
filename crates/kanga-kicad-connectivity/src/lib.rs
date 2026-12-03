@@ -55,9 +55,9 @@
 //! assert_eq!(pins, [("R1", "2"), ("R2", "1")]);
 //! ```
 //!
-//! A UUID repeated within one file is made unique as KiCad does when it reads the file: each
-//! later use is increased until it is one not yet read. Items in [`NetItem`] and [`NetPin`] carry
-//! these unique UUIDs.
+//! Items are told apart by their UUIDs, which must be unique within each schematic, as
+//! [`Project::load`](kanga_kicad_project::Project::load) makes them (as KiCad does when it reads
+//! a file). Pins whose UUIDs the schematic does not record get made-up version 8 UUIDs.
 //!
 //! # Not yet handled
 //!

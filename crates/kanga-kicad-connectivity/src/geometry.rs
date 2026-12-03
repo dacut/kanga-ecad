@@ -6,7 +6,7 @@ use {
     kanga_kicad_design::Design,
     kanga_kicad_schematic::{Item, LabelKind, LabelShape, LineKind, Mirror, PlacedSymbol},
     kanga_kicad_symbol::{Pin, PinType, Symbol},
-    std::collections::{BTreeMap, BTreeSet, HashMap},
+    std::collections::{BTreeMap, BTreeSet, HashMap, HashSet},
 };
 
 /// A position in KiCad's internal units.
@@ -130,39 +130,30 @@ pub(crate) fn sheet_islands(design: &Design<'_>, sheet: usize) -> SheetIslands {
     let mut symbols =
         design.symbols.iter().enumerate().filter(|(_, s)| s.sheet == sheet).map(|(i, _)| i);
 
-    // UUIDs as KiCad reads them: one repeated in the file is increased until it is unique.
-    let mut identities = Identities::default();
-    identities.fresh(schematic.uuid);
-
+    // UUIDs made up for pins the file does not record.
+    let mut made_up = MadeUp::default();
     let mut items = Vec::new();
 
     for item in &schematic.items {
         match item {
             Item::Symbol(placed) => {
-                let symbol_id = identities.fresh(placed.uuid);
-                let pin_ids: Vec<Uuid> =
-                    placed.pins.iter().map(|pin| identities.fresh(pin.uuid)).collect();
-
                 if let Some(index) = symbols.next() {
-                    let placed = PlacedUse { symbol: placed, id: symbol_id, pin_ids: &pin_ids };
-                    pin_items(design, index, &placed, &mut identities, &mut items);
+                    pin_items(design, index, placed, &mut made_up, &mut items);
                 }
             }
             Item::Sheet(box_) => {
-                identities.fresh(box_.uuid);
-
                 for pin in &box_.pins {
                     items.push(ItemFact {
                         ports: vec![(position(pin.position), Contact::Anchor)],
                         sheet: Some(box_.uuid),
                         text: pin.name.clone(),
                         output_shape: pin.shape == LabelShape::Output,
-                        ..fact(identities.fresh(pin.uuid), Kind::SheetPin)
+                        ..fact(pin.uuid, Kind::SheetPin)
                     });
                 }
             }
             Item::Line(line) => {
-                let id = identities.fresh(line.uuid);
+                let id = line.uuid;
                 let (kind, contact) = match line.kind {
                     LineKind::Wire => (Kind::Wire, Contact::Wire),
                     LineKind::Bus => (Kind::Bus, Contact::Bus),
@@ -182,44 +173,22 @@ pub(crate) fn sheet_islands(design: &Design<'_>, sheet: usize) -> SheetIslands {
 
                 items.push(ItemFact {
                     ports: vec![(start, Contact::Entry), (end, Contact::Entry)],
-                    ..fact(identities.fresh(entry.uuid), Kind::BusEntry)
+                    ..fact(entry.uuid, Kind::BusEntry)
                 });
             }
             Item::Junction(junction) => items.push(ItemFact {
                 ports: vec![(position(junction.position), Contact::Anchor)],
-                ..fact(identities.fresh(junction.uuid), Kind::Junction)
+                ..fact(junction.uuid, Kind::Junction)
             }),
             Item::NoConnect(mark) => items.push(ItemFact {
                 ports: vec![(position(mark.position), Contact::Anchor)],
-                ..fact(identities.fresh(mark.uuid), Kind::NoConnect)
+                ..fact(mark.uuid, Kind::NoConnect)
             }),
             Item::Label(label) => items.push(ItemFact {
                 ports: vec![(position(label.position), Contact::Anchor)],
                 text: label.text.clone(),
-                ..fact(identities.fresh(label.uuid), Kind::Label(label.kind))
+                ..fact(label.uuid, Kind::Label(label.kind))
             }),
-            Item::Shape(shape) => {
-                identities.fresh(shape.uuid);
-            }
-            Item::Text(text) => {
-                identities.fresh(text.uuid);
-            }
-            Item::TextBox(text) => {
-                identities.fresh(text.uuid);
-            }
-            Item::Image(image) => {
-                identities.fresh(image.uuid);
-            }
-            Item::RuleArea(area) => {
-                identities.fresh(area.uuid);
-            }
-            Item::Table(table) => {
-                for cell in &table.cells {
-                    identities.fresh(cell.content.uuid);
-                }
-
-                identities.fresh(table.uuid);
-            }
             _ => {}
         }
     }
@@ -285,11 +254,10 @@ pub(crate) fn place(symbol: &PlacedSymbol, matrix: [i64; 4], point: Point) -> Po
 fn pin_items(
     design: &Design<'_>,
     index: usize,
-    placed: &PlacedUse<'_>,
-    identities: &mut Identities,
+    placed: &PlacedSymbol,
+    made_up: &mut MadeUp,
     items: &mut Vec<ItemFact>,
 ) {
-    let PlacedUse { symbol: placed, id: symbol_id, pin_ids } = *placed;
     let use_ = &design.symbols[index];
     let Some(lib) = use_.lib_symbol else { return };
     let matrix = transform(placed);
@@ -300,11 +268,11 @@ fn pin_items(
     let mut uuids: HashMap<&str, Vec<Uuid>> = HashMap::new();
     let mut alternates: HashMap<Uuid, &str> = HashMap::new();
 
-    for (pin, id) in placed.pins.iter().zip(pin_ids) {
-        uuids.entry(pin.number.as_str()).or_default().push(*id);
+    for pin in &placed.pins {
+        uuids.entry(pin.number.as_str()).or_default().push(pin.uuid);
 
         if let Some(alternate) = pin.alternate.as_deref().filter(|a| !a.is_empty()) {
-            alternates.insert(*id, alternate);
+            alternates.insert(pin.uuid, alternate);
         }
     }
 
@@ -323,8 +291,7 @@ fn pin_items(
         let seen = taken.entry(pin.number.as_str()).or_default();
         let id = uuids.get(pin.number.as_str()).and_then(|ids| ids.get(*seen)).copied();
         *seen += 1;
-        let id = id
-            .unwrap_or_else(|| identities.fresh(synthetic_pin_uuid(symbol_id, &pin.number, *seen)));
+        let id = id.unwrap_or_else(|| made_up.pin(placed.uuid, &pin.number, *seen));
         let place = place(placed, matrix, pin.position);
         let alternate = alternates.get(&id).copied();
         let pin_type = effective_type(pin, alternate);
@@ -388,14 +355,6 @@ fn pin_items(
     }
 }
 
-/// A symbol as placed in a file, with the UUIDs it and its pins are read with.
-#[derive(Clone, Copy)]
-struct PlacedUse<'a> {
-    symbol: &'a PlacedSymbol,
-    id: Uuid,
-    pin_ids: &'a [Uuid],
-}
-
 /// A library pin's electrical type, or that of the alternate function `alternate` selects (KiCad's
 /// `SCH_PIN::GetType`).
 pub(crate) fn effective_type(pin: &Pin, alternate: Option<&str>) -> PinType {
@@ -417,46 +376,46 @@ pub(crate) fn library_pins(lib: &Symbol, body_style: i32) -> impl Iterator<Item 
         })
 }
 
-/// A stable UUID for a pin the schematic does not record one for.
-fn synthetic_pin_uuid(symbol: Uuid, number: &str, occurrence: usize) -> Uuid {
-    let mut bytes = symbol.0;
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-
-    for byte in number.bytes().chain(occurrence.to_le_bytes()) {
-        hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
-    }
-
-    for (slot, byte) in bytes[8..].iter_mut().zip(hash.to_le_bytes()) {
-        *slot ^= byte;
-    }
-
-    Uuid(bytes)
-}
-
-/// The UUIDs read from one file, made unique as KiCad's parser makes them (`parseKIID`).
+/// UUIDs made up for pins a schematic does not record (KiCad gives them random ones).
+///
+/// They are version 8 UUIDs, which KiCad never writes (its own are version 4, or legacy
+/// timestamps), so they cannot be mistaken for the file's; one already made up is increased until
+/// it is new.
 #[derive(Default)]
-struct Identities {
-    seen: std::collections::HashSet<Uuid>,
+struct MadeUp {
+    seen: HashSet<Uuid>,
 }
 
-impl Identities {
-    /// `uuid`, or, if it was read before, the next one not yet read (KiCad's `KIID::Increment`).
-    fn fresh(&mut self, uuid: Uuid) -> Uuid {
-        let mut id = uuid;
+impl MadeUp {
+    /// A stable UUID for occurrence `occurrence` of pin `number` of the symbol `symbol`.
+    fn pin(&mut self, symbol: Uuid, number: &str, occurrence: usize) -> Uuid {
+        let mut bytes = symbol.0;
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
 
-        while self.seen.contains(&id) {
-            for byte in id.0.iter_mut().rev() {
-                *byte = byte.wrapping_add(1);
-
-                if *byte != 0 {
-                    break;
-                }
-            }
+        for byte in number.bytes().chain(occurrence.to_le_bytes()) {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
         }
 
-        self.seen.insert(id);
+        for (slot, byte) in bytes[8..].iter_mut().zip(hash.to_le_bytes()) {
+            *slot ^= byte;
+        }
+
+        let mut id = version_8(Uuid(bytes));
+
+        while !self.seen.insert(id) {
+            id.increment();
+            id = version_8(id);
+        }
+
         id
     }
+}
+
+/// `uuid` marked as a version 8 (custom) UUID.
+fn version_8(mut uuid: Uuid) -> Uuid {
+    uuid.0[6] = (uuid.0[6] & 0x0f) | 0x80;
+    uuid.0[8] = (uuid.0[8] & 0x3f) | 0x80;
+    uuid
 }
 
 /// Whether `point` lies on the segment `a`–`b` (KiCad's `SEG::Contains`: within a squared
@@ -650,19 +609,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn repeated_uuids() {
-        let mut identities = Identities::default();
-        let mut last = [0u8; 16];
-        last[15] = 0xff;
-        let mut carried = last;
-        carried[14] = 1;
-        carried[15] = 0;
+    fn made_up_pin_uuids() {
+        let mut made_up = MadeUp::default();
+        let symbol = Uuid([0x11; 16]);
+        let first = made_up.pin(symbol, "1", 1);
 
-        assert_eq!(identities.fresh(Uuid(last)), Uuid(last));
-        assert_eq!(identities.fresh(Uuid(last)), Uuid(carried));
-        let mut next = carried;
-        next[15] = 1;
-        assert_eq!(identities.fresh(Uuid(last)), Uuid(next));
+        assert_eq!((first.0[6] >> 4, first.0[8] >> 6), (8, 0b10));
+        assert_ne!(made_up.pin(symbol, "2", 1), first);
+
+        // The same pin of a symbol with the same UUID gets a new one.
+        let again = made_up.pin(symbol, "1", 1);
+        assert_ne!(again, first);
+        assert_eq!((again.0[6] >> 4, again.0[8] >> 6), (8, 0b10));
     }
 
     #[test]
