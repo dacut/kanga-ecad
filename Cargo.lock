@@ -235,6 +235,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "kanga-kicad-annotate"
+version = "0.1.0"
+dependencies = [
+ "kanga-kicad-common",
+ "kanga-kicad-design",
+ "kanga-kicad-json",
+ "kanga-kicad-project",
+ "kanga-kicad-schematic",
+]
+
+[[package]]
 name = "kanga-kicad-board"
 version = "0.1.0"
 dependencies = [

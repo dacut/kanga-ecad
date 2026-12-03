@@ -1,0 +1,19 @@
+[package]
+name = "kanga-kicad-annotate"
+description = "Annotating KiCad schematics (giving symbols their references) and checking annotation, as KiCad does"
+keywords = ["kicad", "eda", "schematic", "annotation"]
+categories = ["data-structures"]
+authors.workspace = true
+edition.workspace = true
+homepage.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[dependencies]
+kanga-kicad-common.workspace = true
+kanga-kicad-design.workspace = true
+kanga-kicad-json.workspace = true
+kanga-kicad-project.workspace = true
+kanga-kicad-schematic.workspace = true
