@@ -30,6 +30,7 @@
 
 mod files;
 mod hierarchy;
+mod loader;
 mod normalize;
 mod project_file;
 mod repair;
@@ -42,8 +43,9 @@ use {
 };
 
 pub use {
-    files::{DirectoryFiles, FileError, FileSource, FileStore, MemoryFiles},
+    files::{DirectoryFiles, FileError, FileErrorKind, FileSource, FileStore, MemoryFiles},
     hierarchy::{SheetPath, compare_page_numbers, strip_virtual_root},
+    loader::ProjectLoader,
     project_file::{ProjectFile, TopLevelSheet},
 };
 
@@ -115,7 +117,8 @@ impl fmt::Display for Problem {
             Self::Recursion { file, referenced_by } => {
                 write!(f, "{file} (used by {referenced_by}) is already one of its ancestors")
             }
-            Self::Unreadable { file, error } => write!(f, "{file}: {error}"),
+            // The error names the file.
+            Self::Unreadable { error, .. } => error.fmt(f),
             Self::Invalid { file, error } => write!(f, "{file}: {error}"),
         }
     }
@@ -130,6 +133,9 @@ pub enum LoadError {
 
     /// The project file is not valid JSON.
     InvalidProjectFile(kanga_kicad_json::ParseError),
+
+    /// A [`ProjectLoader`] was finished without these files it wanted.
+    Incomplete(Vec<String>),
 }
 
 impl fmt::Display for LoadError {
@@ -137,6 +143,7 @@ impl fmt::Display for LoadError {
         match self {
             Self::Unreadable(e) => write!(f, "cannot read the project file: {e}"),
             Self::InvalidProjectFile(e) => write!(f, "invalid project file: {e}"),
+            Self::Incomplete(files) => write!(f, "files not supplied: {}", files.join(", ")),
         }
     }
 }
@@ -204,97 +211,23 @@ impl Project {
     /// `<name>.kicad_sch` beside the project file. A missing project file is reported as a
     /// [`Problem`] and treated as empty. KiCad's repairs on opening a project are applied (see
     /// [`repair`](Self::repair)).
+    ///
+    /// Each file is read once. To read files some other way (without blocking, or several at a
+    /// time), use [`ProjectLoader`].
     pub fn load(
         files: &dyn FileSource,
         project_path: &str,
         options: &LoadOptions,
     ) -> Result<Self, LoadError> {
-        let project_path = files::normalize(project_path);
-        let file_name = project_path.rsplit('/').next().unwrap_or(&project_path);
-        // The extension is matched ignoring case, as packages and directories accept it.
-        let name = file_name
-            .len()
-            .checked_sub(".kicad_pro".len())
-            .filter(|&at| {
-                file_name.is_char_boundary(at) && file_name[at..].eq_ignore_ascii_case(".kicad_pro")
-            })
-            .map_or(file_name, |at| &file_name[..at])
-            .to_owned();
-        let directory = files::parent(&project_path).to_owned();
+        let mut loader = ProjectLoader::new(project_path, options);
 
-        let mut project = Self {
-            name,
-            file_path: project_path.clone(),
-            file: ProjectFile::default(),
-            top_level: Vec::new(),
-            schematics: BTreeMap::new(),
-            hierarchy: Vec::new(),
-            problems: Vec::new(),
-        };
-
-        match files.read(&project_path).map_err(LoadError::Unreadable)? {
-            Some(text) => {
-                project.file = ProjectFile::parse(&text).map_err(LoadError::InvalidProjectFile)?
-            }
-            None => project
-                .problems
-                .push(Problem::MissingFile { file: project_path, referenced_by: None }),
-        }
-
-        project.migrate_top_level_sheets(files);
-
-        let top_level: Vec<String> = project
-            .file
-            .top_level_sheets()
-            .iter()
-            .map(|sheet| files::resolve(&directory, &sheet.filename))
-            .collect();
-
-        let variables = project.file.text_variables();
-        let mut loader = Loader { files, options, variables: &variables, project: &mut project };
-
-        for file in &top_level {
-            loader.load(file, None, &mut Vec::new());
-        }
-
-        project.top_level = top_level;
-        project.repair();
-        Ok(project)
-    }
-
-    /// As KiCad's `PROJECT_FILE::LoadFromFile`: a project file without `top_level_sheets` gets
-    /// the default entry for `<name>.kicad_sch`, and an entry whose file does not exist is
-    /// pointed at `<name>.kicad_sch` if that does.
-    fn migrate_top_level_sheets(&mut self, files: &dyn FileSource) {
-        let directory = files::parent(&self.file_path).to_owned();
-        let default_file = format!("{}.kicad_sch", self.name);
-        // Only a file that is not there counts as missing; one that cannot be read is left for
-        // loading to report.
-        let read = |file: &str| files.read(&files::resolve(&directory, file));
-        let missing = |file: &str| matches!(read(file), Ok(None));
-        let exists = |file: &str| matches!(read(file), Ok(Some(_)));
-        let mut sheets = self.file.top_level_sheets();
-
-        if sheets.is_empty() {
-            let sheet =
-                TopLevelSheet { uuid: Uuid::NIL, name: self.name.clone(), filename: default_file };
-            self.file.set_top_level_sheets(&[sheet]);
-            return;
-        }
-
-        let mut changed = false;
-
-        for sheet in &mut sheets {
-            if sheet.filename != default_file && missing(&sheet.filename) && exists(&default_file) {
-                sheet.filename = default_file.clone();
-                sheet.name = self.name.clone();
-                changed = true;
+        while !loader.wanted().is_empty() {
+            for path in loader.wanted().to_vec() {
+                loader.supply(&path, files.read(&path));
             }
         }
 
-        if changed {
-            self.file.set_top_level_sheets(&sheets);
-        }
+        loader.finish()
     }
 
     /// The top-level sheets that loaded: each root schematic's file (relative to the file
@@ -451,7 +384,7 @@ impl Project {
             self.formatted_files().map_err(|(file, error)| SaveError::Encode { file, error })?;
 
         for (path, contents) in &files {
-            store.write(path, contents).map_err(SaveError::Write)?;
+            store.write(path, contents.as_bytes()).map_err(SaveError::Write)?;
         }
 
         Ok(())
@@ -489,80 +422,6 @@ fn sorted_sheets(schematic: &Schematic) -> Vec<&Sheet> {
             .then(a.uuid.cmp(&b.uuid))
     });
     sheets
-}
-
-/// Loads schematics, following sheets.
-struct Loader<'a> {
-    files: &'a dyn FileSource,
-    options: &'a LoadOptions,
-    variables: &'a BTreeMap<String, String>,
-    project: &'a mut Project,
-}
-
-impl Loader<'_> {
-    fn load(&mut self, file: &str, referenced_by: Option<&str>, ancestors: &mut Vec<String>) {
-        if !self.project.schematics.contains_key(file) {
-            let text = match self.files.read(file) {
-                Ok(Some(text)) => text,
-                Ok(None) => {
-                    let problem = Problem::MissingFile {
-                        file: file.to_owned(),
-                        referenced_by: referenced_by.map(str::to_owned),
-                    };
-                    self.project.problems.push(problem);
-                    return;
-                }
-                Err(error) => {
-                    self.project
-                        .problems
-                        .push(Problem::Unreadable { file: file.to_owned(), error });
-                    return;
-                }
-            };
-
-            let parsed = if self.options.lenient {
-                Schematic::parse_lenient(&text)
-            } else {
-                Schematic::parse(&text)
-            };
-
-            match parsed {
-                Ok(schematic) => {
-                    self.project.schematics.insert(file.to_owned(), schematic);
-                }
-                Err(error) => {
-                    self.project.problems.push(Problem::Invalid { file: file.to_owned(), error });
-                    return;
-                }
-            }
-        } else if !ancestors.is_empty() {
-            // Already loaded through another sheet; its subsheets have been followed.
-            return;
-        }
-
-        let Some(schematic) = self.project.schematics.get(file) else { return };
-        let children: Vec<String> = schematic
-            .sheets()
-            .filter_map(Sheet::file_name)
-            .map(|child| {
-                files::resolve(files::parent(file), &files::expand_variables(child, self.variables))
-            })
-            .collect();
-
-        ancestors.push(file.to_owned());
-
-        for child in children {
-            if ancestors.contains(&child) {
-                self.project
-                    .problems
-                    .push(Problem::Recursion { file: child, referenced_by: file.to_owned() });
-            } else {
-                self.load(&child, Some(file), ancestors);
-            }
-        }
-
-        ancestors.pop();
-    }
 }
 
 #[cfg(test)]

@@ -62,7 +62,7 @@ mod paths;
 
 use {
     kanga_kicad_project::{
-        FileError, FileSource, FileStore, LoadError, LoadOptions, Project, SaveError,
+        FileError, FileErrorKind, FileSource, FileStore, LoadError, LoadOptions, Project, SaveError,
     },
     manifest::Manifest,
     paths::{MANIFEST, MIMETYPE},
@@ -596,18 +596,34 @@ impl Package {
 
 /// Files outside the package (paths with `..` steps, or absolute) do not exist.
 impl FileSource for Package {
-    fn read(&self, path: &str) -> Result<Option<String>, FileError> {
-        let Some(data) = Package::read(self, path).map_err(|e| FileError(e.to_string()))? else {
-            return Ok(None);
-        };
-        String::from_utf8(data).map(Some).map_err(|_| FileError(format!("{path}: not UTF-8 text")))
+    fn read(&self, path: &str) -> Result<Option<Vec<u8>>, FileError> {
+        Package::read(self, path).map_err(|e| file_error(path, &e))
     }
 }
 
 impl FileStore for Package {
-    fn write(&mut self, path: &str, contents: &str) -> Result<(), FileError> {
-        Package::write(self, path, contents.as_bytes()).map_err(|e| FileError(e.to_string()))
+    fn write(&mut self, path: &str, contents: &[u8]) -> Result<(), FileError> {
+        Package::write(self, path, contents).map_err(|e| file_error(path, &e))
     }
+
+    fn remove(&mut self, path: &str) -> Result<bool, FileError> {
+        Ok(Package::remove(self, path))
+    }
+}
+
+fn file_error(path: &str, error: &PackageError) -> FileError {
+    let kind = match error {
+        PackageError::InvalidPath(_) | PackageError::Reserved(_) => FileErrorKind::InvalidPath,
+        _ => FileErrorKind::Other,
+    };
+
+    // A file error names its file already.
+    let message = match error {
+        PackageError::Corrupt { error, .. } => error.clone(),
+        error => error.to_string(),
+    };
+
+    FileError::new(path, kind, message)
 }
 
 /// Something wrong with a package that did not stop it opening.

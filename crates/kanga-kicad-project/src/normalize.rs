@@ -212,16 +212,7 @@ fn normalize_schematic(schematic: &mut Schematic, ordinal: Option<&InstancePath>
         .items
         .iter()
         .filter_map(|item| match item {
-            Item::Invalid(invalid) => invalid
-                .value
-                .as_list()?
-                .child("uuid")?
-                .args()
-                .first()?
-                .as_atom()?
-                .text()
-                .parse()
-                .ok(),
+            Item::Invalid(invalid) => invalid.uuid(),
             item => item.uuid().copied(),
         })
         .collect();

@@ -1,0 +1,372 @@
+//! Loading a project from files someone else reads.
+
+use {
+    crate::{
+        FileError, LoadError, LoadOptions, Problem, Project, ProjectFile, TopLevelSheet, files,
+    },
+    kanga_kicad_common::Uuid,
+    kanga_kicad_schematic::{Schematic, Sheet},
+    kanga_kicad_sexpr::ReadError,
+    std::collections::BTreeMap,
+};
+
+/// Loads a project without reading files itself: it says which files it wants, and its caller
+/// supplies them.
+///
+/// This suits callers that cannot use a [`FileSource`](crate::FileSource) because reading has to
+/// wait, such as a server that reads from object storage. All the [`wanted`](Self::wanted) files
+/// can be read at the same time and supplied in any order; the project loaded is the same.
+///
+/// ```
+/// use kanga_kicad_project::{LoadOptions, ProjectLoader};
+///
+/// let mut loader = ProjectLoader::new("demo.kicad_pro", &LoadOptions::default());
+/// assert_eq!(loader.wanted(), ["demo.kicad_pro"]);
+///
+/// // Which schematics are wanted depends on the project file.
+/// loader.supply("demo.kicad_pro", Ok(Some(b"{}".to_vec())));
+/// assert_eq!(loader.wanted(), ["demo.kicad_sch"]);
+///
+/// // There is no such file.
+/// loader.supply("demo.kicad_sch", Ok(None));
+/// assert!(loader.wanted().is_empty());
+///
+/// let project = loader.finish().unwrap();
+/// assert_eq!(project.problems[0].to_string(), "demo.kicad_sch does not exist");
+/// ```
+#[derive(Clone, Debug)]
+pub struct ProjectLoader {
+    options: LoadOptions,
+
+    /// The project file's path, normalized.
+    file_path: String,
+
+    /// The project file, once supplied.
+    file: Option<Result<SuppliedProjectFile, LoadError>>,
+
+    /// The schematics supplied, by path.
+    schematics: BTreeMap<String, Supplied>,
+
+    /// The files wanted, in the order they were found to be.
+    wanted: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+struct SuppliedProjectFile {
+    file: ProjectFile,
+    missing: bool,
+    variables: BTreeMap<String, String>,
+}
+
+/// What came of a schematic.
+#[derive(Clone, Debug)]
+enum Supplied {
+    Missing,
+    Unreadable(FileError),
+    Invalid(ReadError),
+    Read(Box<Schematic>),
+}
+
+impl ProjectLoader {
+    /// Starts loading the project whose project file is at `project_path`.
+    pub fn new(project_path: &str, options: &LoadOptions) -> Self {
+        let file_path = files::normalize(project_path);
+
+        Self {
+            options: *options,
+            wanted: vec![file_path.clone()],
+            file_path,
+            file: None,
+            schematics: BTreeMap::new(),
+        }
+    }
+
+    /// The files to [`supply`](Self::supply) next, by path as for
+    /// [`FileSource`](crate::FileSource). Supplying one can add others. When there are none, the
+    /// project can be [`finish`](Self::finish)ed.
+    pub fn wanted(&self) -> &[String] {
+        &self.wanted
+    }
+
+    /// Supplies the result of reading the file at `path`, one of those [`wanted`](Self::wanted):
+    /// its contents, `Ok(None)` if there is no such file, or why it could not be read. A file
+    /// that is not wanted is ignored.
+    ///
+    /// Schematics are parsed here.
+    pub fn supply(&mut self, path: &str, contents: Result<Option<Vec<u8>>, FileError>) {
+        let Some(index) = self.wanted.iter().position(|wanted| wanted == path) else { return };
+        self.wanted.remove(index);
+
+        let text = match contents {
+            Ok(Some(contents)) => files::into_text(path, contents).map(Some),
+            Ok(None) => Ok(None),
+            Err(error) => Err(error),
+        };
+
+        if self.file.is_none() {
+            self.supply_project_file(text);
+        } else {
+            self.supply_schematic(path, text);
+        }
+    }
+
+    fn supply_project_file(&mut self, text: Result<Option<String>, FileError>) {
+        let missing = matches!(text, Ok(None));
+        let file = match text {
+            Ok(Some(text)) => ProjectFile::parse(&text).map_err(LoadError::InvalidProjectFile),
+            Ok(None) => Ok(ProjectFile::default()),
+            Err(error) => Err(LoadError::Unreadable(error)),
+        };
+
+        self.file = Some(file.map(|file| {
+            let variables = file.text_variables();
+            SuppliedProjectFile { file, missing, variables }
+        }));
+
+        let roots = self.recorded_roots();
+
+        if roots.is_empty() {
+            self.want(self.in_project(&self.default_root()));
+        }
+
+        for root in roots {
+            self.want(self.in_project(&root.filename));
+        }
+    }
+
+    fn supply_schematic(&mut self, path: &str, text: Result<Option<String>, FileError>) {
+        let supplied = match text {
+            Ok(Some(text)) => {
+                let parsed = if self.options.lenient {
+                    Schematic::parse_lenient(&text)
+                } else {
+                    Schematic::parse(&text)
+                };
+
+                match parsed {
+                    Ok(schematic) => Supplied::Read(Box::new(schematic)),
+                    Err(error) => Supplied::Invalid(error),
+                }
+            }
+            Ok(None) => Supplied::Missing,
+            Err(error) => Supplied::Unreadable(error),
+        };
+
+        let more = match &supplied {
+            Supplied::Read(schematic) => match &self.file {
+                Some(Ok(file)) => children(path, schematic, &file.variables),
+                _ => Vec::new(),
+            },
+            // The default root may stand in for it.
+            Supplied::Missing => {
+                let default = self.default_root();
+                let is_root = self.recorded_roots().iter().any(|root| {
+                    root.filename != default && self.in_project(&root.filename) == path
+                });
+
+                if is_root { vec![self.in_project(&default)] } else { Vec::new() }
+            }
+            Supplied::Unreadable(_) | Supplied::Invalid(_) => Vec::new(),
+        };
+
+        // Recorded first, so that a sheet that contains itself is not wanted again.
+        self.schematics.insert(path.to_owned(), supplied);
+        more.into_iter().for_each(|file| self.want(file));
+    }
+
+    /// Finishes loading. Fails if the project file could not be read, or if files are still
+    /// [`wanted`](Self::wanted); see [`Project::load`] for what becomes of other problems.
+    pub fn finish(mut self) -> Result<Project, LoadError> {
+        let Some(file) = self.file.take() else { return Err(LoadError::Incomplete(self.wanted)) };
+        let SuppliedProjectFile { mut file, missing, variables } = file?;
+
+        if !self.wanted.is_empty() {
+            return Err(LoadError::Incomplete(self.wanted));
+        }
+
+        self.migrate_top_level_sheets(&mut file);
+
+        let top_level: Vec<String> =
+            file.top_level_sheets().iter().map(|sheet| self.in_project(&sheet.filename)).collect();
+
+        let mut project = Project {
+            name: self.name().to_owned(),
+            file_path: self.file_path.clone(),
+            file,
+            top_level: Vec::new(),
+            schematics: BTreeMap::new(),
+            hierarchy: Vec::new(),
+            problems: Vec::new(),
+        };
+
+        if missing {
+            project
+                .problems
+                .push(Problem::MissingFile { file: self.file_path, referenced_by: None });
+        }
+
+        let mut assembler =
+            Assembler { files: self.schematics, variables: &variables, project: &mut project };
+
+        for file in &top_level {
+            assembler.load(file, None, &mut Vec::new());
+        }
+
+        project.top_level = top_level;
+        project.repair();
+        Ok(project)
+    }
+
+    /// As KiCad's `PROJECT_FILE::LoadFromFile`: a project file without `top_level_sheets` gets
+    /// the default entry for `<name>.kicad_sch`, and an entry whose file does not exist is
+    /// pointed at `<name>.kicad_sch` if that does.
+    fn migrate_top_level_sheets(&self, file: &mut ProjectFile) {
+        let default = self.default_root();
+        let mut sheets = file.top_level_sheets();
+
+        if sheets.is_empty() {
+            let name = self.name().to_owned();
+            file.set_top_level_sheets(&[TopLevelSheet {
+                uuid: Uuid::NIL,
+                name,
+                filename: default,
+            }]);
+            return;
+        }
+
+        // Only a file that is not there counts as missing; one that cannot be read is left to be
+        // reported.
+        let supplied = |file: &str| self.schematics.get(&self.in_project(file));
+        let default_exists =
+            matches!(supplied(&default), Some(Supplied::Read(_) | Supplied::Invalid(_)));
+        let mut changed = false;
+
+        for sheet in &mut sheets {
+            if default_exists
+                && sheet.filename != default
+                && matches!(supplied(&sheet.filename), Some(Supplied::Missing))
+            {
+                sheet.filename = default.clone();
+                sheet.name = self.name().to_owned();
+                changed = true;
+            }
+        }
+
+        if changed {
+            file.set_top_level_sheets(&sheets);
+        }
+    }
+
+    /// The project's name: the project file's name without its extension, which is matched
+    /// ignoring case, as packages and directories accept it.
+    fn name(&self) -> &str {
+        let file_name = self.file_path.rsplit('/').next().unwrap_or(&self.file_path);
+
+        file_name
+            .len()
+            .checked_sub(".kicad_pro".len())
+            .filter(|&at| {
+                file_name.is_char_boundary(at) && file_name[at..].eq_ignore_ascii_case(".kicad_pro")
+            })
+            .map_or(file_name, |at| &file_name[..at])
+    }
+
+    /// The root schematic of a project that does not list any, relative to the project file.
+    fn default_root(&self) -> String {
+        format!("{}.kicad_sch", self.name())
+    }
+
+    /// The root schematics the project file lists.
+    fn recorded_roots(&self) -> Vec<TopLevelSheet> {
+        match &self.file {
+            Some(Ok(file)) => file.file.top_level_sheets(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Resolves `path`, relative to the project file.
+    fn in_project(&self, path: &str) -> String {
+        files::resolve(files::parent(&self.file_path), path)
+    }
+
+    fn want(&mut self, path: String) {
+        if !self.schematics.contains_key(&path) && !self.wanted.contains(&path) {
+            self.wanted.push(path);
+        }
+    }
+}
+
+/// The files of the sheets in `schematic`, which is at `file`.
+fn children(
+    file: &str,
+    schematic: &Schematic,
+    variables: &BTreeMap<String, String>,
+) -> Vec<String> {
+    schematic
+        .sheets()
+        .filter_map(Sheet::file_name)
+        .map(|child| {
+            files::resolve(files::parent(file), &files::expand_variables(child, variables))
+        })
+        .collect()
+}
+
+/// Puts the schematics supplied into a project, following sheets depth first, so that the result
+/// does not depend on the order they were supplied in.
+struct Assembler<'a> {
+    files: BTreeMap<String, Supplied>,
+    variables: &'a BTreeMap<String, String>,
+    project: &'a mut Project,
+}
+
+impl Assembler<'_> {
+    fn load(&mut self, file: &str, referenced_by: Option<&str>, ancestors: &mut Vec<String>) {
+        if !self.project.schematics.contains_key(file) {
+            let owned = file.to_owned();
+
+            // Problems stay, to be reported for each sheet that uses the file.
+            let problem = match self.files.get(file) {
+                Some(Supplied::Read(_)) => None,
+                Some(Supplied::Unreadable(error)) => {
+                    Some(Problem::Unreadable { file: owned, error: error.clone() })
+                }
+                Some(Supplied::Invalid(error)) => {
+                    Some(Problem::Invalid { file: owned, error: error.clone() })
+                }
+                Some(Supplied::Missing) | None => Some(Problem::MissingFile {
+                    file: owned,
+                    referenced_by: referenced_by.map(str::to_owned),
+                }),
+            };
+
+            if let Some(problem) = problem {
+                self.project.problems.push(problem);
+                return;
+            }
+
+            if let Some(Supplied::Read(schematic)) = self.files.remove(file) {
+                self.project.schematics.insert(file.to_owned(), *schematic);
+            }
+        } else if !ancestors.is_empty() {
+            // Already loaded through another sheet; its subsheets have been followed.
+            return;
+        }
+
+        let Some(schematic) = self.project.schematics.get(file) else { return };
+        let children = children(file, schematic, self.variables);
+
+        ancestors.push(file.to_owned());
+
+        for child in children {
+            if ancestors.contains(&child) {
+                self.project
+                    .problems
+                    .push(Problem::Recursion { file: child, referenced_by: file.to_owned() });
+            } else {
+                self.load(&child, Some(file), ancestors);
+            }
+        }
+
+        ancestors.pop();
+    }
+}

@@ -15,7 +15,7 @@ env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
 
-# The three jobs have no dependencies on each other, so they run in parallel.
+# The jobs have no dependencies on each other, so they run in parallel.
 #
 # Clippy and the tests use the oldest supported Rust, the `rust-version` in Cargo.toml, so that
 # raising it is the only change needed here, and code needing anything newer fails.
@@ -69,3 +69,27 @@ jobs:
       # Unit, integration, and doc tests. Tests against KiCad's own files skip themselves
       # (with a message) since there is no KiCad checkout here.
       - run: cargo test --workspace --all-features
+
+  # Everything has to build for the browser, even though the server does the work for now (see
+  # docs/architecture.md). This catches dependencies and code that do not; it does not catch uses
+  # of threads or the clock, which build but fail when they run.
+  wasm:
+    name: WebAssembly
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - id: rust-version
+        run: echo "version=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.rust-version.outputs.version }}
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+
+      # Zstandard, in kanga-kicad-package, is C, which Clang compiles for WebAssembly.
+      - run: cargo build --workspace --all-features --target wasm32-unknown-unknown
+        env:
+          CC_wasm32_unknown_unknown: clang

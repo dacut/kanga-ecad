@@ -1,0 +1,62 @@
+//! Items that could not be read.
+
+use {
+    crate::Uuid,
+    kanga_kicad_sexpr::{DecodeError, Location, Value},
+};
+
+/// An item of a schematic or board that lenient parsing could not read, kept as written and
+/// written back unchanged.
+#[derive(Clone, Debug, PartialEq)]
+pub struct InvalidItem {
+    /// Why it could not be read.
+    pub error: DecodeError,
+
+    /// Where in the source the problem is, if known.
+    pub location: Option<Location>,
+
+    /// The item's S-expression, as read.
+    pub value: Value,
+}
+
+impl InvalidItem {
+    /// Records `value`, which failed to decode with `error`. The location is left for
+    /// [`locate`](Self::locate), as decoding does not have the source.
+    pub fn new(value: &Value, error: DecodeError) -> Self {
+        Self { error, location: None, value: value.clone() }
+    }
+
+    /// Sets the location from `source`, the text the item was parsed from.
+    pub fn locate(&mut self, source: &str) {
+        self.location = self.error.span().map(|span| span.location(source));
+    }
+
+    /// The item's UUID, if that much can be read, so that what refers to the item (such as a
+    /// group) can be kept.
+    pub fn uuid(&self) -> Option<Uuid> {
+        self.value.as_list()?.child("uuid")?.args().first()?.as_atom()?.text().parse().ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use {super::*, kanga_kicad_sexpr::parse};
+
+    fn invalid(source: &str) -> InvalidItem {
+        let value = parse(source).unwrap();
+        let mut item = InvalidItem::new(&value, DecodeError::invalid("bad", &value));
+        item.locate(source);
+        item
+    }
+
+    #[test]
+    fn uuids_and_locations() {
+        let item = invalid("\n (x (uuid \"00000000-0000-0000-0000-000000000001\") (bogus))");
+        assert_eq!(item.uuid().unwrap().to_string(), "00000000-0000-0000-0000-000000000001");
+        assert_eq!(item.location.unwrap().to_string(), "2:2");
+
+        for source in ["(x)", "(x (uuid))", "(x (uuid \"zz\"))", "(x (uuid (y)))"] {
+            assert_eq!(invalid(source).uuid(), None, "{source}");
+        }
+    }
+}

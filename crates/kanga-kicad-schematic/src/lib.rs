@@ -59,7 +59,8 @@ use {
 pub use {
     connect::{BusEntry, Junction, Line, LineKind, NoConnect},
     instance::{InstancePath, PinMapMode, PinMapOverride, ProjectInstances, Variant, VariantBase},
-    item::{InvalidItem, Item},
+    item::Item,
+    kanga_kicad_common::InvalidItem,
     misc::{BusAlias, Group, LegacySymbolInstance, NetChain, PageInstance},
     shape::{Image, RuleArea, RuleAreaInstance, Shape, ShapeKind},
     sheet::{
@@ -180,7 +181,7 @@ impl Schematic {
 
         for item in &mut schematic.items {
             if let Item::Invalid(invalid) = item {
-                invalid.location = invalid.error.span().map(|span| span.location(source));
+                invalid.locate(source);
             }
         }
 
@@ -363,11 +364,7 @@ impl Schematic {
                 head if Item::is_item_head(head) || lenient => match child.decode(&ctx) {
                     Ok(item) => schematic.items.push(item),
                     Err(error) if lenient => {
-                        schematic.items.push(Item::Invalid(InvalidItem {
-                            error,
-                            location: None,
-                            value: child.value().clone(),
-                        }));
+                        schematic.items.push(Item::Invalid(InvalidItem::new(child.value(), error)));
                     }
                     Err(error) => return Err(error),
                 },

@@ -5,25 +5,11 @@ use {
         BusEntry, Group, Image, Junction, Label, LabelKind, Line, LineKind, NoConnect,
         PlacedSymbol, RuleArea, Shape, ShapeKind, Sheet, Table, Text, TextBox,
     },
-    kanga_kicad_common::Uuid,
+    kanga_kicad_common::{InvalidItem, Uuid},
     kanga_kicad_sexpr::{
-        Context, DecodeError, EncodeError, FromSexpr, ListDecoder, Location, ToSexpr, Value,
+        Context, DecodeError, EncodeError, FromSexpr, ListDecoder, ToSexpr, Value,
     },
 };
-
-/// An item that [`Schematic::parse_lenient`](crate::Schematic::parse_lenient) could not read,
-/// kept as written and written back unchanged.
-#[derive(Clone, Debug, PartialEq)]
-pub struct InvalidItem {
-    /// Why it could not be read.
-    pub error: DecodeError,
-
-    /// Where in the source the problem is, if known.
-    pub location: Option<Location>,
-
-    /// The item's S-expression, as read.
-    pub value: Value,
-}
 
 /// One item on a sheet.
 #[derive(Clone, Debug, PartialEq)]

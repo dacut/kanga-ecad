@@ -40,6 +40,7 @@ mod angle;
 mod color;
 mod embedded_files;
 mod fill;
+mod invalid_item;
 mod line_ending;
 mod paper;
 mod property;
@@ -57,6 +58,7 @@ pub use {
     color::Color,
     embedded_files::{EmbeddedFile, EmbeddedFileType, EmbeddedFiles},
     fill::{Fill, FillType},
+    invalid_item::InvalidItem,
     line_ending::{LineEnding, LineEndingStyle},
     paper::{Paper, PaperSize},
     property::{CustomProperties, Property},
