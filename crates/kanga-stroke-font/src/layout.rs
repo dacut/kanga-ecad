@@ -152,7 +152,9 @@ impl TextBox {
 /// Measures text as KiCad does (`EDA_TEXT::GetTextBox`), for selecting it and drawing around it.
 ///
 /// This is an estimate with some room around the text, but parts of tall or deep characters can
-/// still be outside it.
+/// still be outside it. So can the last line, if the first is empty: KiCad takes the height of a
+/// line from the first one. KiCad also places the fields of symbols by the center of this box, so
+/// changing it would move them.
 pub fn text_box(text: &str, position: (i32, i32), style: &TextStyle) -> TextBox {
     let first = lines(text).next().unwrap_or("");
     let line_count = lines(text).count().max(1) as i64;
@@ -587,6 +589,9 @@ mod tests {
 
         let two = text_box("I\nIII", (100, 100), &left);
         assert_eq!((two.width(), two.height()), (26, one.height() + 34));
+
+        // As in KiCad, an empty first line has no height.
+        assert_eq!(text_box("\nI", (100, 100), &left).height(), 34);
 
         let right = style(HorizontalAlign::Right, VerticalAlign::Bottom);
         let moved = text_box("II", (100, 100), &right);

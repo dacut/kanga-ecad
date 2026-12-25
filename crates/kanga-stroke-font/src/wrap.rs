@@ -18,7 +18,7 @@ use crate::{
 /// - Each word is measured on its own, so tabs are only as wide as they would be at the start of a
 ///   line, and those at the end of a word do not count.
 pub fn wrap_text(text: &str, column_width: i64, style: &TextStyle) -> String {
-    let limit = column_width - i64::from(style.stroke_width);
+    let limit = column_width.saturating_sub(style.stroke_width.into());
     let space_width = advance(" ", style, false);
     let mut out = String::with_capacity(text.len());
 
@@ -143,6 +143,7 @@ mod tests {
     fn long_words_are_not_broken() {
         assert_eq!(wrap("IIIIII II", 20), "IIIIII\nII");
         assert_eq!(wrap("IIIIII", 20), "IIIIII");
+        assert_eq!(wrap_text("I I", i64::MIN, &TextStyle::new(21, 21, 1)), "I\nI");
     }
 
     #[test]
