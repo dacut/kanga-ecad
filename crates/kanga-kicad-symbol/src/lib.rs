@@ -37,6 +37,7 @@ mod escape;
 mod item;
 mod pin;
 mod shape;
+mod stacked;
 mod symbol;
 mod text;
 
@@ -55,6 +56,7 @@ pub use {
     kanga_kicad_common::LineEndingStyle,
     pin::{Pin, PinAlternate, PinNumberDisplay, PinOrientation, PinShape, PinType},
     shape::{Arc, Bezier, Circle, Ellipse, Polyline, Rectangle, ShapeStyle},
+    stacked::{StackedSummary, stacked_items},
     symbol::{AssociatedFootprint, BodyStyles, MANDATORY_FIELDS, PinMap, Power, Symbol, Unit},
     text::{Text, TextBox},
 };
@@ -217,6 +219,21 @@ impl SymbolLib {
     /// The first symbol named `name`, mutably.
     pub fn symbol_mut(&mut self, name: &str) -> Option<&mut Symbol> {
         self.symbols.iter_mut().find(|s| s.name == name)
+    }
+
+    /// The symbol whose drawings `symbol` has: the end of its line of parents, or `symbol` itself if
+    /// it is not derived. `None` if a parent is missing from the library or is its own ancestor.
+    pub fn root<'a>(&'a self, symbol: &'a Symbol) -> Option<&'a Symbol> {
+        let mut root = symbol;
+
+        for _ in 0..=self.symbols.len() {
+            match &root.extends {
+                None => return Some(root),
+                Some(parent) => root = self.symbol(parent)?,
+            }
+        }
+
+        None
     }
 
     /// Sorts the symbols as KiCad does when saving: parents before the symbols derived from
@@ -794,5 +811,28 @@ mod tests {
             p.hidden = false;
             p
         });
+    }
+
+    #[test]
+    fn unit_names() {
+        let source = r#"(kicad_symbol_lib (version 20251024) (generator "test")
+            (symbol "S" (body_styles "One" "Two") (symbol "S_1_1") (symbol "S_2_1" (unit_name "first"))
+                (symbol "S_2_2" (unit_name "second"))))"#;
+        let lib = SymbolLib::parse(source).unwrap();
+        let symbol = lib.symbol("S").unwrap();
+        let names = [1, 2, 26, 27, 52, 53, 702, 703].map(|unit| symbol.unit_name(unit));
+        assert_eq!(names, ["A", "second", "Z", "AA", "AZ", "BA", "ZZ", "AAA"]);
+    }
+
+    #[test]
+    fn roots() {
+        let source = r#"(kicad_symbol_lib (version 20251024) (generator "test")
+            (symbol "A") (symbol "B" (extends "A")) (symbol "C" (extends "B"))
+            (symbol "Lost" (extends "Nothing"))
+            (symbol "X" (extends "Y")) (symbol "Y" (extends "X")))"#;
+        let lib = SymbolLib::parse(source).unwrap();
+        let root = |name: &str| lib.root(lib.symbol(name).unwrap()).map(|root| &root.name[..]);
+        assert_eq!(["A", "B", "C"].map(root), [Some("A"); 3]);
+        assert_eq!(["Lost", "X", "Y"].map(root), [None; 3]);
     }
 }

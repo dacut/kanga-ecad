@@ -50,7 +50,7 @@ mod wrap;
 
 pub use {
     glyph::{Glyph, UNITS_PER_EM, glyph},
-    layout::{TextBox, TextStyle, draw_text, interline, text_box},
+    layout::{TextBox, TextStyle, draw_text, interline, line_size, text_box},
     pen::{clamp_stroke_width, stroke_width},
     wrap::wrap_text,
 };

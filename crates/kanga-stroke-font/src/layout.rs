@@ -261,8 +261,11 @@ fn line_end(text: &str, start: (i64, i64), style: &TextStyle) -> i64 {
     end
 }
 
-/// The width and height of a single line (KiCad's `StringBoundaryLimits`).
-fn line_size(text: &str, style: &TextStyle) -> (i64, i64) {
+/// The width and height of a single line of text, with a margin for the pen (KiCad's
+/// `StringBoundaryLimits`).
+///
+/// Unlike [`text_box`], this has no allowance for overbars and what reaches below the line.
+pub fn line_size(text: &str, style: &TextStyle) -> (i64, i64) {
     let mut end = 0;
     let mut bounds: Option<[i64; 4]> = None;
 

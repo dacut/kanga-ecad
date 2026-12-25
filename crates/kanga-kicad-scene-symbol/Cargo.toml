@@ -1,0 +1,18 @@
+[package]
+name = "kanga-kicad-scene-symbol"
+description = "Drawing KiCad library symbols"
+keywords = ["kicad", "eda", "schematic", "symbol"]
+categories = ["graphics"]
+authors.workspace = true
+edition.workspace = true
+homepage.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[dependencies]
+kanga-kicad-common.workspace = true
+kanga-kicad-symbol.workspace = true
+kanga-scene.workspace = true
+kanga-stroke-font.workspace = true
