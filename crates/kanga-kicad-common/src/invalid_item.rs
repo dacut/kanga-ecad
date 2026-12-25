@@ -2,7 +2,7 @@
 
 use {
     crate::Uuid,
-    kanga_kicad_sexpr::{DecodeError, Location, Value},
+    kanga_kicad_sexpr::{DecodeError, Location, Locator, Value},
 };
 
 /// An item of a schematic or board that lenient parsing could not read, kept as written and
@@ -26,9 +26,9 @@ impl InvalidItem {
         Self { error, location: None, value: value.clone() }
     }
 
-    /// Sets the location from `source`, the text the item was parsed from.
-    pub fn locate(&mut self, source: &str) {
-        self.location = self.error.span().map(|span| span.location(source));
+    /// Sets the location, using a locator for the text the item was parsed from.
+    pub fn locate(&mut self, locator: &mut Locator<'_>) {
+        self.location = self.error.span().map(|span| locator.locate(span.start));
     }
 
     /// The item's UUID, if that much can be read, so that what refers to the item (such as a
@@ -57,7 +57,7 @@ mod tests {
     fn invalid(source: &str) -> InvalidItem {
         let value = parse(source).unwrap();
         let mut item = InvalidItem::new(&value, DecodeError::invalid("bad", &value));
-        item.locate(source);
+        item.locate(&mut Locator::new(source));
         item
     }
 

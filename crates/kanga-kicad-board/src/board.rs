@@ -19,7 +19,7 @@ use {
     kanga_kicad_pad::UnusedLayers,
     kanga_kicad_sexpr::{
         Atom, Context, DecodeError, EncodeError, Entry, FileFormat, FormatMode, FromSexpr, List,
-        ListDecoder, ParseOptions, ReadError, ToSexpr, Value, from_str, pair, parse_with,
+        ListDecoder, Locator, ParseOptions, ReadError, ToSexpr, Value, from_str, pair, parse_with,
     },
     std::{
         borrow::Cow,
@@ -403,7 +403,8 @@ impl Board {
             ReadError::Decode { error, location }
         })?;
 
-        board.invalid_items.iter_mut().for_each(|item| item.locate(source));
+        let mut locator = Locator::new(source);
+        board.invalid_items.iter_mut().for_each(|item| item.locate(&mut locator));
         Ok(board)
     }
 

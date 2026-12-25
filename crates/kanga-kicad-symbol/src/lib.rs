@@ -44,7 +44,7 @@ use {
     kanga_kicad_common::{MIN_SCHEMATIC_VERSION, SCHEMATIC_VERSION},
     kanga_kicad_sexpr::{
         Context, DecodeError, EncodeError, FileFormat, FormatMode, FromSexpr, List, ListDecoder,
-        Location, ParseOptions, ReadError, ToSexpr, Value, from_str, pair, parse_with,
+        Location, Locator, ParseOptions, ReadError, ToSexpr, Value, from_str, pair, parse_with,
     },
     std::collections::HashMap,
 };
@@ -194,8 +194,10 @@ impl SymbolLib {
             ReadError::Decode { error, location }
         })?;
 
+        let mut locator = Locator::new(source);
+
         for invalid in &mut lib.invalid {
-            invalid.location = invalid.error.span().map(|span| span.location(source));
+            invalid.location = invalid.error.span().map(|span| locator.locate(span.start));
         }
 
         Ok(lib)

@@ -51,7 +51,7 @@ use {
     },
     kanga_kicad_sexpr::{
         Context, DecodeError, EncodeError, FileFormat, FormatMode, FromSexpr, List, ListDecoder,
-        ParseOptions, ReadError, ToSexpr, Value, from_str, pair, parse_with,
+        Locator, ParseOptions, ReadError, ToSexpr, Value, from_str, pair, parse_with,
     },
     kanga_kicad_symbol::{InvalidSymbol, SYMBOLS_UNCHANGED_SINCE, Symbol, encode_symbols},
 };
@@ -175,13 +175,15 @@ impl Schematic {
             ReadError::Decode { error, location }
         })?;
 
+        let mut locator = Locator::new(source);
+
         for symbol in &mut schematic.invalid_lib_symbols {
-            symbol.location = symbol.error.span().map(|span| span.location(source));
+            symbol.location = symbol.error.span().map(|span| locator.locate(span.start));
         }
 
         for item in &mut schematic.items {
             if let Item::Invalid(invalid) = item {
-                invalid.locate(source);
+                invalid.locate(&mut locator);
             }
         }
 
