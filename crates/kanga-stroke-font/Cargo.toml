@@ -1,0 +1,19 @@
+[package]
+name = "kanga-stroke-font"
+description = "KiCad's stroke font: glyphs, text layout, and measurements"
+keywords = ["kicad", "eda", "font", "text"]
+categories = ["graphics"]
+authors.workspace = true
+edition.workspace = true
+homepage.workspace = true
+# The code is under the MIT license. The glyphs in data/ are under CC0; see data/README.md.
+license = "MIT AND CC0-1.0"
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[dependencies]
+kanga-kicad-common.workspace = true
+
+[dev-dependencies]
+kanga-kicad-symbol.workspace = true

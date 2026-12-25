@@ -73,8 +73,13 @@ UUIDs from their caller, so that the same input always gives the same result.
 | `web/` | The TypeScript UI, including an embeddable viewer |
 
 KiCad's `newstroke_font.cpp` is under the GPL and this repository is under the MIT license, so that
-file must not be copied or translated. KiCad's font conversion script labels its output CC0; confirm
-the license of the glyph sources before generating our font from them.
+file must not be copied or translated. The sources it is made from are under other licenses:
+
+- The Newstroke font, with kana and full-width forms, is under CC0. `kanga-stroke-font` has its own
+  program that generates our glyphs from these sources.
+- Chinese ideographs come from a font under the SIL Open Font License, which does not allow
+  changing them to the MIT license. For now they are drawn as boxes of the right width. A separate
+  crate under that license can add them later.
 
 ## Collaboration
 
