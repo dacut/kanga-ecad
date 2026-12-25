@@ -7,7 +7,7 @@ use {
     kanga_kicad_common::{
         Angle, Font, HorizontalAlign, Justify, SchCoord, TextEffects, TextSize, VerticalAlign,
     },
-    kanga_stroke_font::{TextStyle, draw_text},
+    kanga_stroke_font::{TextStyle, draw_text, wrap_text},
     std::{
         env,
         fmt::Write as _,
@@ -148,11 +148,28 @@ fn schematic(cases: &[Case]) -> String {
     out + "(sheet_instances (path \"/\" (page \"1\"))))\n"
 }
 
-fn kicad_segments(cli: &Path, cases: &[Case]) -> Vec<Segment> {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("text");
+fn kicad_cli() -> Option<PathBuf> {
+    let cli = env::var_os("KICAD_CLI").map_or_else(|| PathBuf::from(MACOS_CLI), PathBuf::from);
+    if cli.is_file() {
+        Some(cli)
+    } else {
+        eprintln!("skipping: no kicad-cli at {} (set KICAD_CLI)", cli.display());
+        None
+    }
+}
+
+/// Text that KiCad drew.
+struct DrawnText {
+    text: String,
+    segments: Vec<Segment>,
+}
+
+/// Has KiCad draw a schematic. Tests run at the same time, so each needs its own `name`.
+fn export(cli: &Path, name: &str, schematic: &str) -> Vec<DrawnText> {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
     fs::create_dir_all(&dir).unwrap();
     let source = dir.join("text.kicad_sch");
-    fs::write(&source, schematic(cases)).unwrap();
+    fs::write(&source, schematic).unwrap();
 
     let output = Command::new(cli)
         .args(["sch", "export", "svg", "--exclude-drawing-sheet", "--no-background-color", "-o"])
@@ -162,23 +179,27 @@ fn kicad_segments(cli: &Path, cases: &[Case]) -> Vec<Segment> {
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
 
     let svg = fs::read_to_string(dir.join("text.svg")).unwrap();
+    svg.split("<g class=\"stroked-text\">").skip(1).map(drawn_text).collect()
+}
+
+fn drawn_text(group: &str) -> DrawnText {
+    let (group, _) = group.split_once("</g>").unwrap();
+    let (_, text) = group.split_once("<desc>").unwrap();
+    let (text, _) = text.split_once("</desc>").unwrap();
     let mut segments = Vec::new();
 
-    for group in svg.split("<g class=\"stroked-text\">").skip(1) {
-        let (group, _) = group.split_once("</g>").unwrap();
-        for path in group.split("<path d=\"").skip(1) {
-            let (path, _) = path.split_once('"').unwrap();
-            let numbers: Vec<f64> = path
-                .split(|c: char| c == 'M' || c == 'L' || c.is_whitespace())
-                .filter(|word| !word.is_empty())
-                .map(|word| word.parse().unwrap())
-                .collect();
-            let points: Vec<&[f64]> = numbers.chunks(2).collect();
-            segments.extend(points.windows(2).map(|p| [p[0][0], p[0][1], p[1][0], p[1][1]]));
-        }
+    for path in group.split("<path d=\"").skip(1) {
+        let (path, _) = path.split_once('"').unwrap();
+        let numbers: Vec<f64> = path
+            .split(|c: char| c == 'M' || c == 'L' || c.is_whitespace())
+            .filter(|word| !word.is_empty())
+            .map(|word| word.parse().unwrap())
+            .collect();
+        let points: Vec<&[f64]> = numbers.chunks(2).collect();
+        segments.extend(points.windows(2).map(|p| [p[0][0], p[0][1], p[1][0], p[1][1]]));
     }
 
-    segments
+    DrawnText { text: text.to_owned(), segments }
 }
 
 fn our_segments(index: usize, case: &Case) -> Vec<Segment> {
@@ -204,14 +225,10 @@ fn our_segments(index: usize, case: &Case) -> Vec<Segment> {
 
 #[test]
 fn text_matches_kicad() {
-    let cli = env::var_os("KICAD_CLI").map_or_else(|| PathBuf::from(MACOS_CLI), PathBuf::from);
-    if !cli.is_file() {
-        eprintln!("skipping: no kicad-cli at {} (set KICAD_CLI)", cli.display());
-        return;
-    }
-
+    let Some(cli) = kicad_cli() else { return };
     let cases = cases();
-    let mut theirs = kicad_segments(&cli, &cases);
+    let drawn = export(&cli, "text", &schematic(&cases));
+    let mut theirs: Vec<Segment> = drawn.into_iter().flat_map(|drawn| drawn.segments).collect();
     let mut wrong = Vec::new();
 
     for (index, case) in cases.iter().enumerate() {
@@ -241,4 +258,62 @@ fn text_matches_kicad() {
 
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     assert!(theirs.is_empty(), "KiCad also draws {theirs:?}");
+}
+
+/// Compares the lines of text boxes of many widths.
+///
+/// There are no spaces just after other spaces or marks, which KiCad 9 measured differently.
+#[test]
+fn wrapping_matches_kicad() {
+    const TEXTS: [&str; 5] = [
+        "II II II \\tI",
+        "I\\t I\\tI",
+        "The quick brown fox jumps over the lazy dog",
+        "V_{CC sub}s x^{2}y ~{A_{0} B}C end",
+        "Two lines\\nof text here",
+    ];
+    // In units of 0.1 mm, which is one font unit at the size below. Boxes are 100 mm apart.
+    const WIDTHS: [i32; 12] = [15, 40, 55, 70, 90, 120, 160, 200, 221, 260, 400, 700];
+    const SPACING: i32 = 100;
+
+    let Some(cli) = kicad_cli() else { return };
+    let mut source = String::from(
+        "(kicad_sch (version 20250114) (generator \"kanga\")\n\
+         (uuid \"00000000-0000-4000-8000-000000000000\") (paper \"User\" 1300 600) (lib_symbols)\n",
+    );
+
+    for (row, text) in TEXTS.iter().enumerate() {
+        for (column, width) in WIDTHS.iter().enumerate() {
+            writeln!(
+                source,
+                "(text_box \"{text}\" (exclude_from_sim no) (at {} {} 0) (size {} 90) \
+                 (margins 0 0 0 0) (stroke (width -0.0001) (type solid)) (fill (type none)) \
+                 (effects (font (size 2.1 2.1) (thickness 0.1)) (justify left top)) \
+                 (uuid \"00000000-0000-4000-8000-{:012}\"))",
+                column as i32 * SPACING,
+                row as i32 * SPACING,
+                f64::from(*width) / 10.0,
+                row * WIDTHS.len() + column + 1,
+            )
+            .unwrap();
+        }
+    }
+    source += "(sheet_instances (path \"/\" (page \"1\"))))\n";
+
+    let mut theirs = vec![String::new(); TEXTS.len() * WIDTHS.len()];
+    for drawn in export(&cli, "wrap", &source) {
+        let [x, y, ..] = drawn.segments[0].map(|mm| (mm / f64::from(SPACING)) as usize);
+        let lines = &mut theirs[y * WIDTHS.len() + x];
+        if !lines.is_empty() {
+            lines.push('\n');
+        }
+        lines.push_str(&drawn.text);
+    }
+
+    let style = TextStyle::new(21_000, 21_000, 1_000);
+    for (index, theirs) in theirs.iter().enumerate() {
+        let text = TEXTS[index / WIDTHS.len()].replace("\\n", "\n").replace("\\t", "\t");
+        let width = WIDTHS[index % WIDTHS.len()];
+        assert_eq!(wrap_text(&text, i64::from(width) * 1_000, &style), *theirs, "width {width}");
+    }
 }

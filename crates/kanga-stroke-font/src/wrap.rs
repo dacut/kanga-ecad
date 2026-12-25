@@ -10,6 +10,13 @@ use crate::{
 ///
 /// The result is the text with line breaks added. Spaces at a break are dropped, as are empty marks
 /// (such as `~{}`) and a line break at the end of the text.
+///
+/// Lines break exactly where KiCad breaks them, including where that is not ideal:
+///
+/// - Several spaces in a row can leave empty lines in a column too narrow for them.
+/// - A space just after a mark counts twice.
+/// - Each word is measured on its own, so tabs are only as wide as they would be at the start of a
+///   line, and those at the end of a word do not count.
 pub fn wrap_text(text: &str, column_width: i64, style: &TextStyle) -> String {
     let limit = column_width - i64::from(style.stroke_width);
     let space_width = advance(" ", style, false);
@@ -70,6 +77,9 @@ fn words(line: &str, style: &TextStyle) -> Vec<Word> {
     let mut words: Vec<Word> = Vec::new();
     let mut open: Vec<Mark> = Vec::new();
 
+    // How many of the open marks make text small.
+    let mut small = 0;
+
     for piece in parse(line) {
         // The word that this piece adds to. A mark belongs to the word before it unless there is a
         // space in between, and everything inside a mark stays in one word.
@@ -84,15 +94,15 @@ fn words(line: &str, style: &TextStyle) -> Vec<Word> {
                 word.text.push(mark.symbol());
                 word.text.push('{');
                 open.push(mark);
+                small += u32::from(mark != Mark::Overbar);
             }
             Piece::Close => {
                 word.text.push('}');
-                open.pop();
+                small -= u32::from(open.pop().is_some_and(|mark| mark != Mark::Overbar));
             }
             Piece::Text(text) if !open.is_empty() => {
-                let small = open.iter().any(|mark| *mark != Mark::Overbar);
                 word.text.push_str(text);
-                word.width += advance(text, style, small);
+                word.width += advance(text, style, small > 0);
             }
             Piece::Text(text) => {
                 for (index, part) in text.split_inclusive(' ').enumerate() {
@@ -151,6 +161,29 @@ mod tests {
     fn marks_stay_whole() {
         assert_eq!(wrap("I ~{I I} I", 10), "I\n~{I I}\nI");
         assert_eq!(wrap("I_{I}^{~{I} } I~{}", 10), "I_{I}^{~{I} }\nI");
+    }
+
+    #[test]
+    fn small_text_is_narrower() {
+        assert_eq!(wrap("I_{~{I}}I I", 53), "I_{~{I}}I\nI");
+        assert_eq!(wrap("I_{~{I}}I I", 54), "I_{~{I}}I I");
+    }
+
+    /// These follow from how KiCad measures words; see [`wrap_text`].
+    #[test]
+    fn breaks_where_kicad_does() {
+        assert_eq!(wrap("II   II", 20), "II\n\n\nII");
+        assert_eq!(wrap("I~{I} I", 61), "I~{I}\nI");
+        assert_eq!(wrap("I~{I} I", 62), "I~{I} I");
+        assert_eq!(wrap("I\t I", 100), "I\t I");
+        assert_eq!(wrap("II II II \tI", 220), "II II II \tI");
+    }
+
+    /// Looking through all open marks for each text would take minutes here.
+    #[test]
+    fn hostile_nesting() {
+        let text = format!("{}{}", "~{I".repeat(200_000), "}".repeat(200_000));
+        assert_eq!(wrap(&text, 10), text);
     }
 
     #[test]
