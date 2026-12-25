@@ -34,16 +34,19 @@ pub fn to_svg(scene: &Scene, area: Bounds) -> String {
 }
 
 fn write_svg(out: &mut String, scene: &Scene, area: Bounds) -> fmt::Result {
-    let mm = |length: i64| length as f64 / f64::from(scene.units_per_mm.max(1));
+    // Wide enough for the distance between any two sides.
+    let width = i128::from(area.right) - i128::from(area.left);
+    let height = i128::from(area.bottom) - i128::from(area.top);
+    let mm = |length: i128| length as f64 / f64::from(scene.units_per_mm.max(1));
     writeln!(
         out,
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="{}mm" height="{}mm" viewBox="{} {} {} {}">"#,
-        mm(area.width()),
-        mm(area.height()),
+        mm(width),
+        mm(height),
         area.left,
         area.top,
-        area.width(),
-        area.height(),
+        width,
+        height,
     )?;
     writeln!(out, r#"<g fill="none" stroke-linecap="round" stroke-linejoin="round">"#)?;
 
@@ -255,6 +258,14 @@ mod tests {
         let thinnest = Stroke { width: 0, paint: Paint::Layer, dashes: vec![4, 2] };
         let line = Geometry::Polyline { points: points(&[[0, 0], [9, 0]]), closed: false };
         assert!(!draw(Some(thinnest), None, line).contains("dash"));
+    }
+
+    #[test]
+    fn largest_area() {
+        let (min, max) = (i64::MIN, i64::MAX);
+        let area = Bounds { left: min, top: min, right: max, bottom: max };
+        let svg = to_svg(&Scene::default(), area);
+        assert!(svg.contains(&format!(r#"viewBox="{min} {min} {0} {0}""#, u64::MAX)));
     }
 
     #[test]

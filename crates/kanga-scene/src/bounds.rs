@@ -175,18 +175,27 @@ fn arc_bounds(start: Point, mid: Point, end: Point) -> Bounds {
 
     // The arc may also reach the sides of its circle.
     if let Some(arc) = ArcCircle::through(start, mid, end) {
-        let ([x, y], radius) = (arc.center, arc.radius);
+        let (start_x, start_y) = (f64::from(start.x), f64::from(start.y));
+        let (x, y) = (start_x - arc.center[0], start_y - arc.center[1]);
+
+        // How much farther the circle reaches than the start does in some direction, given how far
+        // the start is from the center in that direction and across it. This is the radius less the
+        // first distance, but subtracting numbers so close would lose what matters.
+        let beyond = |along: f64, across: f64| {
+            if along > 0.0 { across * across / (arc.radius + along) } else { arc.radius - along }
+        };
+
         if arc.contains(0.0) {
-            bounds.right = bounds.right.max((x + radius).ceil() as i64);
+            bounds.right = bounds.right.max((start_x + beyond(x, y)).ceil() as i64);
         }
         if arc.contains(FRAC_PI_2) {
-            bounds.bottom = bounds.bottom.max((y + radius).ceil() as i64);
+            bounds.bottom = bounds.bottom.max((start_y + beyond(y, x)).ceil() as i64);
         }
         if arc.contains(PI) {
-            bounds.left = bounds.left.min((x - radius).floor() as i64);
+            bounds.left = bounds.left.min((start_x - beyond(-x, y)).floor() as i64);
         }
         if arc.contains(-FRAC_PI_2) {
-            bounds.top = bounds.top.min((y - radius).floor() as i64);
+            bounds.top = bounds.top.min((start_y - beyond(-y, x)).floor() as i64);
         }
     }
 
@@ -247,6 +256,28 @@ mod tests {
         // As close to straight as it gets.
         let flat = arc([[min, min], [-1, 0], [max, max]]).arc_circle().unwrap();
         assert!(flat.sweep.abs() > 0.0 && flat.sweep.abs() < 1e-9);
+    }
+
+    /// The circles are so large that rounding their radius changes these.
+    #[test]
+    fn nearly_flat_arcs() {
+        let far = 2_000_000_000;
+        assert_eq!(
+            sides(&arc([[-far, 0], [1_000_000_000, 10], [far, 0]])),
+            [-far, 0, far, 14].map(i64::from)
+        );
+        assert_eq!(
+            sides(&arc([[-far, 0], [1_000_000_000, -10], [far, 0]])),
+            [-far, -14, far, 0].map(i64::from)
+        );
+        assert_eq!(
+            sides(&arc([[0, -far], [10, 1_000_000_000], [0, far]])),
+            [0, -far, 14, far].map(i64::from)
+        );
+        assert_eq!(
+            sides(&arc([[0, -far], [-10, 1_000_000_000], [0, far]])),
+            [-14, -far, 0, far].map(i64::from)
+        );
     }
 
     /// Nearly a full circle, through points almost on a line.
