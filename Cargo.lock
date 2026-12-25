@@ -411,6 +411,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "kanga-stroke-font"
+version = "0.1.0"
+dependencies = [
+ "kanga-kicad-common",
+ "kanga-kicad-symbol",
+]
+
+[[package]]
 name = "libbz2-rs-sys"
 version = "0.2.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
