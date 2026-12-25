@@ -156,7 +156,9 @@ impl FileError {
             io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem => {
                 FileErrorKind::PermissionDenied
             }
-            io::ErrorKind::InvalidFilename => FileErrorKind::InvalidPath,
+            io::ErrorKind::InvalidFilename | io::ErrorKind::InvalidInput => {
+                FileErrorKind::InvalidPath
+            }
             io::ErrorKind::TimedOut => FileErrorKind::Unavailable,
             _ => FileErrorKind::Other,
         };
@@ -318,6 +320,16 @@ mod tests {
         assert_eq!(files.read("sub/a.bin"), Ok(Some(vec![0xff, 0x00])));
         assert_eq!(files.remove("sub/a.bin"), Ok(true));
         assert_eq!(files.read("sub/a.bin"), Ok(None));
+
+        // A path the file system cannot have, such as one with a NUL.
+        for error in [
+            files.read("a\0b").unwrap_err(),
+            files.write("a\0b", b"").unwrap_err(),
+            files.write("a\0b/c", b"").unwrap_err(),
+            files.remove("a\0b").unwrap_err(),
+        ] {
+            assert_eq!(error.kind, FileErrorKind::InvalidPath, "{error}");
+        }
 
         // A directory is there, but is not a file.
         let error = files.read("sub").unwrap_err();
