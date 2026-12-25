@@ -1,0 +1,514 @@
+//! The transfer format.
+//!
+//! A scene is the bytes `KSCN` and the format's version, followed by [`Scene::units_per_mm`], the
+//! layers, and the items. In it:
+//!
+//! - *Numbers* are variable-length: seven bits to a byte, lowest first, with the high bit set on
+//!   all bytes but the last. Lists and text start with their length.
+//! - *Colors* are four bytes: red, green, blue, and opacity.
+//! - A *layer* is its name, in UTF-8, and its color.
+//! - An *item* is its ID, a byte that is 1 if it has a parent and 0 if not, the parent's ID if so,
+//!   and its shapes.
+//! - A *shape* is a byte of flags (below), its layer, what the flags say is there of the line
+//!   width, line color, dashes, and fill color, and its points. For [`Geometry::Lines`], that is a
+//!   list of lists of points; for a circle, the center and the radius.
+//! - A *point* is its distance from the point before it in the same item, across and down. The
+//!   first is measured from zero. Each distance is a 32-bit number that wraps around, stored with
+//!   its sign in the lowest bit (0, -1, 1, -2, ... as 0, 1, 2, 3, ...).
+//!
+//! | Bits | Meaning |
+//! |---|---|
+//! | 0–2 | Polyline (0), closed polyline (1), lines (2), circle (3), or arc (4) |
+//! | 3 | Has a stroke |
+//! | 4 | The stroke has its own color |
+//! | 5 | The stroke has dashes |
+//! | 6 | Has a fill |
+//! | 7 | The fill has its own color |
+//!
+//! It is meant to be sent with ordinary compression, such as gzip, on top.
+
+use {
+    crate::{Color, Geometry, Item, ItemId, Layer, Paint, Point, Scene, Shape, Stroke},
+    std::{
+        error::Error,
+        fmt::{self, Display, Formatter},
+    },
+};
+
+/// The version of the transfer format. Only this version can be decoded.
+pub const VERSION: u8 = 1;
+
+const MAGIC: [u8; 4] = *b"KSCN";
+
+const POLYLINE: u8 = 0;
+const CLOSED_POLYLINE: u8 = 1;
+const LINES: u8 = 2;
+const CIRCLE: u8 = 3;
+const ARC: u8 = 4;
+const GEOMETRY_MASK: u8 = 0b111;
+
+const STROKE: u8 = 1 << 3;
+const STROKE_COLOR: u8 = 1 << 4;
+const DASHES: u8 = 1 << 5;
+const FILL: u8 = 1 << 6;
+const FILL_COLOR: u8 = 1 << 7;
+
+/// Why bytes could not be decoded as a scene.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DecodeError {
+    /// They do not start like a scene.
+    NotAScene,
+
+    /// They are in another version of the format.
+    UnsupportedVersion(u8),
+
+    /// They end too early.
+    Truncated,
+
+    /// They contain something that is not allowed, which is described.
+    Invalid(&'static str),
+}
+
+impl Display for DecodeError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotAScene => f.write_str("not a scene"),
+            Self::UnsupportedVersion(version) => {
+                write!(f, "scene format version {version} is not supported (expected {VERSION})")
+            }
+            Self::Truncated => f.write_str("scene ends too early"),
+            Self::Invalid(what) => write!(f, "invalid scene: {what}"),
+        }
+    }
+}
+
+impl Error for DecodeError {}
+
+impl Scene {
+    /// Turns the scene into bytes to send to a viewer.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend(MAGIC);
+        out.push(VERSION);
+        number(&mut out, self.units_per_mm);
+
+        length(&mut out, self.layers.len());
+        for layer in &self.layers {
+            length(&mut out, layer.name.len());
+            out.extend(layer.name.as_bytes());
+            color(&mut out, layer.color);
+        }
+
+        length(&mut out, self.items.len());
+        for item in &self.items {
+            encode_item(&mut out, item);
+        }
+
+        out
+    }
+
+    /// Reads what [`encode`](Self::encode) wrote. The bytes may come from anywhere: bad ones are an
+    /// error.
+    ///
+    /// The scene can take up to about a hundred times as much memory as the bytes. Limit how many
+    /// bytes to accept accordingly.
+    pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
+        let bytes = bytes.strip_prefix(&MAGIC).ok_or(DecodeError::NotAScene)?;
+        let mut input = Input { bytes };
+
+        let version = input.byte()?;
+        if version != VERSION {
+            return Err(DecodeError::UnsupportedVersion(version));
+        }
+
+        let units_per_mm = input.number()?;
+        let layers = input.list(|input| {
+            let name = input.number()? as usize;
+            let name = str::from_utf8(input.take(name)?);
+            let name = name.map_err(|_| DecodeError::Invalid("layer name is not UTF-8"))?;
+            Ok(Layer { name: name.to_owned(), color: input.color()? })
+        })?;
+        let items = input.list(|input| decode_item(input, layers.len()))?;
+
+        if input.bytes.is_empty() {
+            Ok(Self { units_per_mm, layers, items })
+        } else {
+            Err(DecodeError::Invalid("bytes after the end"))
+        }
+    }
+}
+
+fn number(out: &mut Vec<u8>, mut value: u32) {
+    while value >= 0x80 {
+        out.push(value as u8 | 0x80);
+        value >>= 7;
+    }
+    out.push(value as u8);
+}
+
+fn length(out: &mut Vec<u8>, length: usize) {
+    number(out, u32::try_from(length).expect("scenes have fewer than 2^32 of anything"));
+}
+
+fn color(out: &mut Vec<u8>, color: Color) {
+    out.extend([color.r, color.g, color.b, color.a]);
+}
+
+fn encode_item(out: &mut Vec<u8>, item: &Item) {
+    out.extend(item.id.0);
+    out.push(item.parent.is_some().into());
+    if let Some(parent) = item.parent {
+        out.extend(parent.0);
+    }
+
+    length(out, item.shapes.len());
+    let mut last = Point::default();
+    for shape in &item.shapes {
+        encode_shape(out, shape, &mut last);
+    }
+}
+
+fn encode_shape(out: &mut Vec<u8>, shape: &Shape, last: &mut Point) {
+    let mut flags = match &shape.geometry {
+        Geometry::Polyline { closed: false, .. } => POLYLINE,
+        Geometry::Polyline { closed: true, .. } => CLOSED_POLYLINE,
+        Geometry::Lines(_) => LINES,
+        Geometry::Circle { .. } => CIRCLE,
+        Geometry::Arc { .. } => ARC,
+    };
+
+    if let Some(stroke) = &shape.stroke {
+        flags |= STROKE;
+        if let Paint::Color(_) = stroke.paint {
+            flags |= STROKE_COLOR;
+        }
+        if !stroke.dashes.is_empty() {
+            flags |= DASHES;
+        }
+    }
+
+    match shape.fill {
+        Some(Paint::Color(_)) => flags |= FILL | FILL_COLOR,
+        Some(Paint::Layer) => flags |= FILL,
+        None => {}
+    }
+
+    out.push(flags);
+    number(out, shape.layer);
+
+    if let Some(stroke) = &shape.stroke {
+        number(out, stroke.width);
+        if let Paint::Color(own) = stroke.paint {
+            color(out, own);
+        }
+        if !stroke.dashes.is_empty() {
+            length(out, stroke.dashes.len());
+            for &dash in &stroke.dashes {
+                number(out, dash);
+            }
+        }
+    }
+
+    if let Some(Paint::Color(own)) = shape.fill {
+        color(out, own);
+    }
+
+    let mut points = |out: &mut Vec<u8>, points: &[Point]| {
+        for &point in points {
+            for (from, to) in [(last.x, point.x), (last.y, point.y)] {
+                let distance = to.wrapping_sub(from);
+                number(out, ((distance << 1) ^ (distance >> 31)) as u32);
+            }
+            *last = point;
+        }
+    };
+
+    match &shape.geometry {
+        Geometry::Polyline { points: corners, .. } => {
+            length(out, corners.len());
+            points(out, corners);
+        }
+        Geometry::Lines(lines) => {
+            length(out, lines.len());
+            for line in lines {
+                length(out, line.len());
+                points(out, line);
+            }
+        }
+        Geometry::Circle { center, radius } => {
+            points(out, &[*center]);
+            number(out, *radius);
+        }
+        Geometry::Arc { start, mid, end } => points(out, &[*start, *mid, *end]),
+    }
+}
+
+/// Bytes still to be decoded.
+struct Input<'a> {
+    bytes: &'a [u8],
+}
+
+impl<'a> Input<'a> {
+    fn take(&mut self, count: usize) -> Result<&'a [u8], DecodeError> {
+        let (taken, rest) = self.bytes.split_at_checked(count).ok_or(DecodeError::Truncated)?;
+        self.bytes = rest;
+        Ok(taken)
+    }
+
+    fn array<const N: usize>(&mut self) -> Result<[u8; N], DecodeError> {
+        let (&taken, rest) = self.bytes.split_first_chunk().ok_or(DecodeError::Truncated)?;
+        self.bytes = rest;
+        Ok(taken)
+    }
+
+    fn byte(&mut self) -> Result<u8, DecodeError> {
+        self.array().map(|[byte]| byte)
+    }
+
+    fn number(&mut self) -> Result<u32, DecodeError> {
+        let mut value = 0;
+        for shift in (0..35).step_by(7) {
+            let byte = self.byte()?;
+            value |= u64::from(byte & 0x7f) << shift;
+            if byte < 0x80 {
+                return u32::try_from(value).map_err(|_| DecodeError::Invalid("number too large"));
+            }
+        }
+        Err(DecodeError::Invalid("number too long"))
+    }
+
+    fn color(&mut self) -> Result<Color, DecodeError> {
+        self.array().map(|[r, g, b, a]| Color { r, g, b, a })
+    }
+
+    /// Reads a list. Memory is only set aside as elements are read, since the length may be a lie.
+    fn list<T>(
+        &mut self,
+        mut element: impl FnMut(&mut Self) -> Result<T, DecodeError>,
+    ) -> Result<Vec<T>, DecodeError> {
+        (0..self.number()?).map(|_| element(self)).collect()
+    }
+
+    fn point(&mut self, last: &mut Point) -> Result<Point, DecodeError> {
+        for coordinate in [&mut last.x, &mut last.y] {
+            let stored = self.number()?;
+            let distance = (stored >> 1) as i32 ^ -((stored & 1) as i32);
+            *coordinate = coordinate.wrapping_add(distance);
+        }
+        Ok(*last)
+    }
+}
+
+fn decode_item(input: &mut Input<'_>, layer_count: usize) -> Result<Item, DecodeError> {
+    let id = ItemId(input.array()?);
+    let parent = match input.byte()? {
+        0 => None,
+        1 => Some(ItemId(input.array()?)),
+        _ => return Err(DecodeError::Invalid("unknown kind of item")),
+    };
+
+    let mut last = Point::default();
+    let shapes = input.list(|input| {
+        let shape = decode_shape(input, &mut last)?;
+        if (shape.layer as usize) < layer_count {
+            Ok(shape)
+        } else {
+            Err(DecodeError::Invalid("shape is on a layer that does not exist"))
+        }
+    })?;
+
+    Ok(Item { id, parent, shapes })
+}
+
+fn decode_shape(input: &mut Input<'_>, last: &mut Point) -> Result<Shape, DecodeError> {
+    let flags = input.byte()?;
+    let has = |flag: u8| flags & flag != 0;
+    let layer = input.number()?;
+
+    let stroke = if has(STROKE) {
+        Some(Stroke {
+            width: input.number()?,
+            paint: if has(STROKE_COLOR) { Paint::Color(input.color()?) } else { Paint::Layer },
+            dashes: if has(DASHES) { input.list(Input::number)? } else { Vec::new() },
+        })
+    } else if has(STROKE_COLOR | DASHES) {
+        return Err(DecodeError::Invalid("color or dashes without a stroke"));
+    } else {
+        None
+    };
+
+    let fill = match (has(FILL), has(FILL_COLOR)) {
+        (true, true) => Some(Paint::Color(input.color()?)),
+        (true, false) => Some(Paint::Layer),
+        (false, true) => return Err(DecodeError::Invalid("color without a fill")),
+        (false, false) => None,
+    };
+
+    let geometry = match flags & GEOMETRY_MASK {
+        kind @ (POLYLINE | CLOSED_POLYLINE) => Geometry::Polyline {
+            points: input.list(|input| input.point(last))?,
+            closed: kind == CLOSED_POLYLINE,
+        },
+        LINES => Geometry::Lines(input.list(|input| input.list(|input| input.point(last)))?),
+        CIRCLE => Geometry::Circle { center: input.point(last)?, radius: input.number()? },
+        ARC => Geometry::Arc {
+            start: input.point(last)?,
+            mid: input.point(last)?,
+            end: input.point(last)?,
+        },
+        _ => return Err(DecodeError::Invalid("unknown kind of shape")),
+    };
+
+    Ok(Shape { layer, stroke, fill, geometry })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn points(points: &[[i32; 2]]) -> Vec<Point> {
+        points.iter().map(|&[x, y]| Point { x, y }).collect()
+    }
+
+    fn scene() -> Scene {
+        let red = Paint::Color(Color { r: 255, g: 0, b: 1, a: 128 });
+        let stroke = |paint, dashes| Some(Stroke { width: 1524, paint, dashes });
+        let shape = |stroke, fill, geometry| Shape { layer: 1, stroke, fill, geometry };
+
+        Scene {
+            units_per_mm: 1_000_000,
+            layers: vec![
+                Layer { name: "Größe".to_owned(), color: Color::rgb(1, 2, 3) },
+                Layer::default(),
+            ],
+            items: vec![
+                Item {
+                    id: ItemId([7; 16]),
+                    parent: None,
+                    shapes: vec![
+                        shape(
+                            stroke(Paint::Layer, Vec::new()),
+                            None,
+                            Geometry::Polyline {
+                                points: points(&[
+                                    [i32::MIN, i32::MAX],
+                                    [i32::MAX, i32::MIN],
+                                    [0, -1],
+                                ]),
+                                closed: false,
+                            },
+                        ),
+                        shape(
+                            stroke(red, vec![10, u32::MAX]),
+                            Some(red),
+                            Geometry::Polyline { points: Vec::new(), closed: true },
+                        ),
+                    ],
+                },
+                Item {
+                    id: ItemId([8; 16]),
+                    parent: Some(ItemId([7; 16])),
+                    shapes: vec![
+                        shape(
+                            None,
+                            Some(Paint::Layer),
+                            Geometry::Circle { center: Point { x: 64, y: -64 }, radius: u32::MAX },
+                        ),
+                        shape(
+                            stroke(red, Vec::new()),
+                            None,
+                            Geometry::Lines(vec![
+                                points(&[[1, 2], [3, 4]]),
+                                Vec::new(),
+                                points(&[[5, 6]]),
+                            ]),
+                        ),
+                        shape(
+                            stroke(Paint::Layer, Vec::new()),
+                            None,
+                            Geometry::Arc {
+                                start: Point { x: 1, y: 0 },
+                                mid: Point { x: 0, y: 1 },
+                                end: Point { x: -1, y: 0 },
+                            },
+                        ),
+                    ],
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn round_trip() {
+        assert_eq!(Scene::decode(&scene().encode()), Ok(scene()));
+        assert_eq!(Scene::decode(&Scene::default().encode()), Ok(Scene::default()));
+    }
+
+    /// The exact bytes, since other programs read them. A change here needs a new [`VERSION`].
+    #[test]
+    fn format() {
+        let scene = Scene {
+            units_per_mm: 300,
+            layers: vec![Layer { name: "A".to_owned(), color: Color::rgb(1, 2, 3) }],
+            items: vec![Item {
+                id: ItemId([9; 16]),
+                parent: None,
+                shapes: vec![Shape {
+                    layer: 0,
+                    stroke: Some(Stroke { width: 5, paint: Paint::Layer, dashes: vec![6, 7] }),
+                    fill: Some(Paint::Color(Color { r: 8, g: 9, b: 10, a: 11 })),
+                    geometry: Geometry::Polyline {
+                        points: points(&[[100, -1], [99, 1]]),
+                        closed: true,
+                    },
+                }],
+            }],
+        };
+
+        let mut expected = b"KSCN\x01".to_vec();
+        expected.extend([0xac, 0x02]);
+        expected.extend([1, 1, b'A', 1, 2, 3, 255]);
+        expected.push(1);
+        expected.extend([9; 16]);
+        expected.extend([0, 1]);
+        expected.extend([0b1110_1001, 0, 5, 2, 6, 7, 8, 9, 10, 11]);
+        expected.extend([2, 0xc8, 0x01, 1, 1, 4]);
+        assert_eq!(scene.encode(), expected);
+    }
+
+    #[test]
+    fn rejects_bad_input() {
+        let bytes = scene().encode();
+        assert_eq!(Scene::decode(b"KSC"), Err(DecodeError::NotAScene));
+        assert_eq!(Scene::decode(b"KSCN\x02"), Err(DecodeError::UnsupportedVersion(2)));
+
+        for end in MAGIC.len()..bytes.len() {
+            assert_eq!(Scene::decode(&bytes[..end]), Err(DecodeError::Truncated));
+        }
+
+        let extra = [&bytes[..], &[0]].concat();
+        assert_eq!(Scene::decode(&extra), Err(DecodeError::Invalid("bytes after the end")));
+
+        // A list said to have four billion elements.
+        let huge = b"KSCN\x01\x01\xff\xff\xff\xff\x0f";
+        assert_eq!(Scene::decode(huge), Err(DecodeError::Truncated));
+        let long = b"KSCN\x01\xff\xff\xff\xff\xff\x01";
+        assert_eq!(Scene::decode(long), Err(DecodeError::Invalid("number too long")));
+        let large = b"KSCN\x01\xff\xff\xff\xff\x7f";
+        assert_eq!(Scene::decode(large), Err(DecodeError::Invalid("number too large")));
+    }
+
+    #[test]
+    fn changed_bytes_do_not_panic() {
+        let bytes = scene().encode();
+        for at in MAGIC.len()..bytes.len() {
+            for value in 0..=255 {
+                let mut changed = bytes.clone();
+                changed[at] = value;
+                if let Ok(scene) = Scene::decode(&changed) {
+                    scene.bounds();
+                }
+            }
+        }
+    }
+}
