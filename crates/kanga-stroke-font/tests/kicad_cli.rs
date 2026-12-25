@@ -1,7 +1,8 @@
 //! Compares our text with what KiCad draws.
 //!
 //! These run `kicad-cli`, at `KICAD_CLI` or where KiCad's installer puts it on macOS, and are
-//! skipped, with a message, when it cannot be found.
+//! skipped, with a message, when it cannot be found. They need KiCad 11: earlier versions differ in
+//! line spacing, web addresses, and where lines break.
 
 use {
     kanga_kicad_common::{
@@ -60,8 +61,6 @@ impl Case {
     }
 }
 
-/// Leaves out what changed after KiCad 9: schematics ignored line spacing, and marks in web
-/// addresses were not treated as text.
 fn cases() -> Vec<Case> {
     let mut cases = vec![
         case("The quick brown fox jumps over 1234567890 lazy dogs!"),
@@ -71,7 +70,8 @@ fn cases() -> Vec<Case> {
         case("~{CS} ~{WR}/RD"),
         case("V_{CC} x^{2} ~{A_{0}^{1}B}"),
         case("~{open _{2} ^{ {slash} ~{a{slash}b}"),
-        case("~{} ~{y}"),
+        case("~{} http://example.com/~{x} ~{y}"),
+        case("Spaced\nout").font(|font| font.line_spacing = 1.5),
         case("a\tbc\tdefgh\ti"),
         case("Tabs in ~{a\tb} marks\tend"),
         case("Two lines\nof ~{text}"),
@@ -123,7 +123,7 @@ fn schematic(cases: &[Case]) -> String {
         writeln!(out, "(text \"{text}\" (exclude_from_sim no)").unwrap();
         writeln!(out, "(at {} {} {}) (effects (font", mm(x), mm(y), case.angle).unwrap();
         let (height, width) = (mm(font.size.height.iu()), mm(font.size.width.iu()));
-        writeln!(out, "(size {height} {width})").unwrap();
+        writeln!(out, "(size {height} {width}) (line_spacing {})", font.line_spacing).unwrap();
         if font.thickness.iu() != 0 {
             writeln!(out, "(thickness {})", mm(font.thickness.iu())).unwrap();
         }
@@ -203,8 +203,6 @@ fn drawn_text(group: &str) -> DrawnText {
 }
 
 fn our_segments(index: usize, case: &Case) -> Vec<Segment> {
-    // KiCad 9 widens the pen for bold text only if the text gives no width of its own, but no
-    // case has both.
     let mut style = TextStyle::from_effects(&case.effects, SchCoord(1524));
     style.angle = Angle(case.angle.into());
     let (x, y) = position(index);
@@ -261,11 +259,12 @@ fn text_matches_kicad() {
 }
 
 /// Compares the lines of text boxes of many widths.
-///
-/// There are no spaces just after other spaces or marks, which KiCad 9 measured differently.
 #[test]
 fn wrapping_matches_kicad() {
-    const TEXTS: [&str; 5] = [
+    const TEXTS: [&str; 8] = [
+        "II   II   I  II",
+        "I~{I} I ~{I  I} II",
+        "http://example.com/~{x} I ^{a_{b}} c",
         "II II II \\tI",
         "I\\t I\\tI",
         "The quick brown fox jumps over the lazy dog",
@@ -279,7 +278,7 @@ fn wrapping_matches_kicad() {
     let Some(cli) = kicad_cli() else { return };
     let mut source = String::from(
         "(kicad_sch (version 20250114) (generator \"kanga\")\n\
-         (uuid \"00000000-0000-4000-8000-000000000000\") (paper \"User\" 1300 600) (lib_symbols)\n",
+         (uuid \"00000000-0000-4000-8000-000000000000\") (paper \"User\" 1300 900) (lib_symbols)\n",
     );
 
     for (row, text) in TEXTS.iter().enumerate() {
@@ -300,20 +299,25 @@ fn wrapping_matches_kicad() {
     }
     source += "(sheet_instances (path \"/\" (page \"1\"))))\n";
 
-    let mut theirs = vec![String::new(); TEXTS.len() * WIDTHS.len()];
+    let mut theirs: Vec<Vec<String>> = vec![Vec::new(); TEXTS.len() * WIDTHS.len()];
+    let mut index = 0;
     for drawn in export(&cli, "wrap", &source) {
-        let [x, y, ..] = drawn.segments[0].map(|mm| (mm / f64::from(SPACING)) as usize);
-        let lines = &mut theirs[y * WIDTHS.len() + x];
-        if !lines.is_empty() {
-            lines.push('\n');
+        // An empty line has no position, but it comes after another line of the same box.
+        if let Some(segment) = drawn.segments.first() {
+            let [x, y, ..] = segment.map(|mm| (mm / f64::from(SPACING)) as usize);
+            index = y * WIDTHS.len() + x;
         }
-        lines.push_str(&drawn.text);
+        theirs[index].push(drawn.text);
     }
 
     let style = TextStyle::new(21_000, 21_000, 1_000);
     for (index, theirs) in theirs.iter().enumerate() {
         let text = TEXTS[index / WIDTHS.len()].replace("\\n", "\n").replace("\\t", "\t");
         let width = WIDTHS[index % WIDTHS.len()];
-        assert_eq!(wrap_text(&text, i64::from(width) * 1_000, &style), *theirs, "width {width}");
+        assert_eq!(
+            wrap_text(&text, i64::from(width) * 1_000, &style),
+            theirs.join("\n"),
+            "width {width}"
+        );
     }
 }
