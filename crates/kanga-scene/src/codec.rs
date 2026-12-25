@@ -109,6 +109,9 @@ impl Scene {
 
     /// Reads what [`encode`](Self::encode) wrote. The bytes may come from anywhere: bad ones are an
     /// error.
+    ///
+    /// The scene can take up to about a hundred times as much memory as the bytes. Limit how many
+    /// bytes to accept accordingly.
     pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
         let bytes = bytes.strip_prefix(&MAGIC).ok_or(DecodeError::NotAScene)?;
         let mut input = Input { bytes };

@@ -116,7 +116,7 @@ pub struct Stroke {
 
     /// The lengths of dashes and the gaps between them, in turn and starting with a dash, repeated
     /// along the line. They are measured between the centers of the round ends. Empty for a solid
-    /// line.
+    /// line. The thinnest lines, of width zero, are always solid.
     pub dashes: Vec<u32>,
 }
 

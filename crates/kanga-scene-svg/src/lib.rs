@@ -22,6 +22,9 @@ use {
 
 /// Draws the part of a scene inside `area`, at its real size and without a background.
 ///
+/// Like any image, one without width or height shows nothing. [`Scene::bounds`] has none for a
+/// single straight line of width zero, so leave a margin around it.
+///
 /// Each layer is a group with the layer's name in its `data-layer` attribute. Shapes on layers that
 /// do not exist are left out.
 pub fn to_svg(scene: &Scene, area: Bounds) -> String {
@@ -52,13 +55,11 @@ fn write_svg(out: &mut String, scene: &Scene, area: Bounds) -> fmt::Result {
     }
 
     for (layer, shapes) in scene.layers.iter().zip(shapes) {
-        if !shapes.is_empty() {
-            writeln!(out, r#"<g data-layer="{}">"#, escape(&layer.name))?;
-            for shape in shapes {
-                write_shape(out, shape, layer)?;
-            }
-            writeln!(out, "</g>")?;
+        writeln!(out, r#"<g data-layer="{}">"#, escape(&layer.name))?;
+        for shape in shapes {
+            write_shape(out, shape, layer)?;
         }
+        writeln!(out, "</g>")?;
     }
 
     writeln!(out, "</g>\n</svg>")
@@ -66,7 +67,8 @@ fn write_svg(out: &mut String, scene: &Scene, area: Bounds) -> fmt::Result {
 
 fn write_shape(out: &mut String, shape: &Shape, layer: &Layer) -> fmt::Result {
     match &shape.geometry {
-        Geometry::Circle { center, radius } => {
+        // SVG does not draw circles without a radius, but it does draw points.
+        Geometry::Circle { center, radius: radius @ 1.. } => {
             write!(out, r#"<circle cx="{}" cy="{}" r="{radius}""#, center.x, center.y)?;
         }
         geometry => {
@@ -90,14 +92,14 @@ fn write_shape(out: &mut String, shape: &Shape, layer: &Layer) -> fmt::Result {
             out.push_str(r#" stroke-width="1" vector-effect="non-scaling-stroke""#);
         } else {
             write!(out, r#" stroke-width="{width}""#)?;
-        }
 
-        if let Some((first, rest)) = dashes.split_first() {
-            write!(out, r#" stroke-dasharray="{first}"#)?;
-            for dash in rest {
-                write!(out, " {dash}")?;
+            if let Some((first, rest)) = dashes.split_first() {
+                write!(out, r#" stroke-dasharray="{first}"#)?;
+                for dash in rest {
+                    write!(out, " {dash}")?;
+                }
+                out.push('"');
             }
-            out.push('"');
         }
     }
 
@@ -132,13 +134,13 @@ fn write_path(out: &mut String, geometry: &Geometry) -> fmt::Result {
                 let large = u8::from(arc.sweep.abs() > PI);
                 let clockwise = u8::from(arc.sweep > 0.0);
                 write!(out, "M{} {}", start.x, start.y)?;
-                write!(out, "A{0:.3} {0:.3} 0 {large} {clockwise} ", arc.radius)?;
+                write!(out, "A{0} {0} 0 {large} {clockwise} ", arc.radius)?;
                 write!(out, "{} {}", end.x, end.y)
             }
             None => write_line(out, &[*start, *mid, *end]),
         },
-        // Drawn as an element of its own.
-        Geometry::Circle { .. } => Ok(()),
+        // Any with a radius is drawn as an element of its own.
+        Geometry::Circle { center, .. } => write_line(out, &[*center]),
     }
 }
 
@@ -163,6 +165,7 @@ fn escape(text: &str) -> String {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
             '"' => out.push_str("&quot;"),
+            '\t' | '\n' | '\r' => out.push_str(&format!("&#{};", u32::from(c))),
             '\0'..'\x20' | '\u{fffe}' | '\u{ffff}' => out.push('\u{fffd}'),
             c => out.push(c),
         }
@@ -181,7 +184,7 @@ mod tests {
     fn draw(stroke: Option<Stroke>, fill: Option<Paint>, geometry: Geometry) -> String {
         let scene = Scene {
             units_per_mm: 10,
-            layers: vec![Layer { name: "a<\"&\n".to_owned(), color: Color::rgb(1, 2, 255) }],
+            layers: vec![Layer { name: "a<\"&\n\0".to_owned(), color: Color::rgb(1, 2, 255) }],
             items: vec![Item {
                 id: ItemId::NONE,
                 parent: None,
@@ -191,7 +194,7 @@ mod tests {
         let svg = to_svg(&scene, Bounds { left: -5, top: 0, right: 10, bottom: 20 });
         let lines: Vec<&str> = svg.lines().collect();
         assert!(lines[0].ends_with(r#"width="1.5mm" height="2mm" viewBox="-5 0 15 20">"#));
-        assert_eq!(lines[2], "<g data-layer=\"a&lt;&quot;&amp;\u{fffd}\">");
+        assert_eq!(lines[2], "<g data-layer=\"a&lt;&quot;&amp;&#10;\u{fffd}\">");
         assert_eq!(lines[4..], ["</g>", "</g>", "</svg>"]);
         lines[3].to_owned()
     }
@@ -241,6 +244,17 @@ mod tests {
             draw(Some(dashed), None, circle),
             r##"<circle cx="3" cy="4" r="5" stroke="#0102ff" stroke-width="1" stroke-dasharray="4 2"/>"##
         );
+
+        let dot = Geometry::Circle { center: Point { x: 3, y: 4 }, radius: 0 };
+        assert_eq!(
+            draw(stroke(2), None, dot),
+            r##"<path d="M3 4h0" stroke="#0102ff" stroke-width="2"/>"##
+        );
+
+        // SVG would measure these dashes in pixels.
+        let thinnest = Stroke { width: 0, paint: Paint::Layer, dashes: vec![4, 2] };
+        let line = Geometry::Polyline { points: points(&[[0, 0], [9, 0]]), closed: false };
+        assert!(!draw(Some(thinnest), None, line).contains("dash"));
     }
 
     #[test]
@@ -251,8 +265,13 @@ mod tests {
             element.split('"').nth(1).unwrap().to_owned()
         };
 
-        assert_eq!(path([[50, 0], [30, 40], [0, 50]]), "M50 0A50.000 50.000 0 0 1 0 50");
-        assert_eq!(path([[50, 0], [0, -50], [0, 50]]), "M50 0A50.000 50.000 0 1 0 0 50");
+        assert_eq!(path([[50, 0], [30, 40], [0, 50]]), "M50 0A50 50 0 0 1 0 50");
+        assert_eq!(path([[50, 0], [0, -50], [0, 50]]), "M50 0A50 50 0 1 0 0 50");
         assert_eq!(path([[0, 0], [1, 1], [2, 2]]), "M0 0L1 1L2 2");
+
+        // Rounding this radius would move the arc's middle by a thousand units.
+        let far = 2_000_000_000;
+        let wide = path([[-far, 0], [0, far - 1_000], [far, 0]]);
+        assert!(wide.contains("A2000000000.00025"), "{wide}");
     }
 }

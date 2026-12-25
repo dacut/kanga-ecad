@@ -6,6 +6,9 @@ use {
 };
 
 /// A rectangle.
+///
+/// Arcs can reach farther than any coordinate can express. Sides and sizes that do not fit are the
+/// closest number that does.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Bounds {
     /// The smallest *x*.
@@ -24,12 +27,12 @@ pub struct Bounds {
 impl Bounds {
     /// The distance from left to right.
     pub const fn width(&self) -> i64 {
-        self.right - self.left
+        self.right.saturating_sub(self.left)
     }
 
     /// The distance from top to bottom.
     pub const fn height(&self) -> i64 {
-        self.bottom - self.top
+        self.bottom.saturating_sub(self.top)
     }
 
     /// The smallest rectangle around this one and another.
@@ -45,10 +48,10 @@ impl Bounds {
     /// This rectangle with each side moved out by a distance.
     pub const fn inflate(self, distance: i64) -> Self {
         Self {
-            left: self.left - distance,
-            top: self.top - distance,
-            right: self.right + distance,
-            bottom: self.bottom + distance,
+            left: self.left.saturating_sub(distance),
+            top: self.top.saturating_sub(distance),
+            right: self.right.saturating_add(distance),
+            bottom: self.bottom.saturating_add(distance),
         }
     }
 
@@ -244,6 +247,20 @@ mod tests {
         // As close to straight as it gets.
         let flat = arc([[min, min], [-1, 0], [max, max]]).arc_circle().unwrap();
         assert!(flat.sweep.abs() > 0.0 && flat.sweep.abs() < 1e-9);
+    }
+
+    /// Nearly a full circle, through points almost on a line.
+    #[test]
+    fn arcs_beyond_all_coordinates() {
+        let (min, max) = (i32::MIN, i32::MAX);
+        let shape = Shape {
+            layer: 0,
+            stroke: Some(Stroke { width: u32::MAX, paint: Paint::Layer, dashes: Vec::new() }),
+            fill: None,
+            geometry: arc([[min, min], [max, max - 1], [max - 1, max - 2]]),
+        };
+        let bounds = shape.bounds().unwrap();
+        assert_eq!((bounds.left, bounds.width()), (i64::MIN, i64::MAX));
     }
 
     #[test]
