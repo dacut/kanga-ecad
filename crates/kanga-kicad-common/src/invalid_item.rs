@@ -32,9 +32,21 @@ impl InvalidItem {
     }
 
     /// The item's UUID, if that much can be read, so that what refers to the item (such as a
-    /// group) can be kept.
+    /// group) can be kept. Older boards have it as `(tstamp ...)`, or, in groups and generators,
+    /// `(id ...)`.
     pub fn uuid(&self) -> Option<Uuid> {
-        self.value.as_list()?.child("uuid")?.args().first()?.as_atom()?.text().parse().ok()
+        let list = self.value.as_list()?;
+        let id = || list.child("id").filter(|_| list.is("group") || list.is("generated"));
+
+        list.child("uuid")
+            .or_else(|| list.child("tstamp"))
+            .or_else(id)?
+            .args()
+            .first()?
+            .as_atom()?
+            .text()
+            .parse()
+            .ok()
     }
 }
 
@@ -55,7 +67,14 @@ mod tests {
         assert_eq!(item.uuid().unwrap().to_string(), "00000000-0000-0000-0000-000000000001");
         assert_eq!(item.location.unwrap().to_string(), "2:2");
 
-        for source in ["(x)", "(x (uuid))", "(x (uuid \"zz\"))", "(x (uuid (y)))"] {
+        let id = "00000000-0000-0000-0000-000000000002";
+
+        for source in ["(via (tstamp ID))", "(group \"\" (id ID))", "(generated (id ID))"] {
+            let uuid = invalid(&source.replace("ID", id)).uuid();
+            assert_eq!(uuid, Some(id.parse().unwrap()), "{source}");
+        }
+
+        for source in ["(x (id 3))", "(x)", "(x (uuid))", "(x (uuid \"zz\"))", "(x (uuid (y)))"] {
             assert_eq!(invalid(source).uuid(), None, "{source}");
         }
     }

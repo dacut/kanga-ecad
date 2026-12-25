@@ -942,6 +942,20 @@ fn loader_wants_the_default_root_only_for_a_missing_one() {
 }
 
 #[test]
+fn nothing_is_wanted_after_loading_fails() {
+    let path = "demo.kicad_pro";
+    let supply = |contents| {
+        let mut loader = ProjectLoader::new(path, &LoadOptions::default());
+        loader.supply(path, contents);
+        assert!(loader.wanted().is_empty());
+        loader.finish().unwrap_err()
+    };
+
+    assert_eq!(supply(Err(denied(path))), LoadError::Unreadable(denied(path)));
+    assert!(matches!(supply(Ok(Some(b"{".to_vec()))), LoadError::InvalidProjectFile(_)));
+}
+
+#[test]
 fn unfinished_loading_is_an_error() {
     let loader = ProjectLoader::new("./demo.kicad_pro", &LoadOptions::default());
     let error = loader.clone().finish().unwrap_err();

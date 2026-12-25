@@ -392,6 +392,9 @@ impl Board {
     /// and pads, as the unreadable items may be what has them. Invalid syntax, an unsupported
     /// version, and problems in what is not an item (the layers and the setup, for example) are
     /// still errors.
+    ///
+    /// Anything [`parse`](Self::parse) reads, this reads the same. That includes a footprint whose
+    /// list of embedded files cannot be read: as in KiCad, it is read without them.
     pub fn parse_lenient(source: &str) -> Result<Self, ReadError> {
         let value = parse_with(source, &ParseOptions::new()).map_err(ReadError::Parse)?;
 
@@ -665,8 +668,11 @@ impl Board {
     }
 
     /// Puts each generator but via stacks on the layer of its member tracks and vias, when they
-    /// are all on one, as KiCad does when reading it.
+    /// are all on one, as KiCad does when reading it. One with a member that could not be read
+    /// keeps its own layer, as the member may be on another.
     fn set_generator_layers(&mut self) {
+        let invalid: HashSet<Uuid> =
+            self.invalid_items.iter().filter_map(InvalidItem::uuid).collect();
         let layers: HashMap<Uuid, Layer> = self
             .tracks
             .iter()
@@ -677,7 +683,9 @@ impl Board {
             .collect();
 
         for generator in &mut self.generators {
-            if generator.generator_type == "via_stack" {
+            if generator.generator_type == "via_stack"
+                || generator.members.iter().any(|member| invalid.contains(member))
+            {
                 continue;
             }
 
@@ -1345,13 +1353,14 @@ mod tests {
         assert!(board.footprints[0].embedded_files.files["b.step"].data.is_empty());
         written(&board);
 
-        // A footprint whose files cannot be read still loads, without them.
-        let board = decode(&format!(
+        // A footprint whose files cannot be read still loads, without them, leniently too.
+        let source = format!(
             "(kicad_pcb (version {BOARD_VERSION}) (generator pcbnew) {LAYERS} (footprint \"R\" \
              (layer \"F.Cu\") (embedded_files (file (type font)))))"
-        ))
-        .unwrap();
+        );
+        let board = Board::parse(&source).unwrap();
         assert!(board.embedded_files.is_empty());
+        assert_eq!(Board::parse_lenient(&source).unwrap(), board);
 
         // A footprint added with data of its own has it written with the board's files.
         let mut board = Board::new();
@@ -1425,6 +1434,28 @@ mod tests {
         assert!(error.contains("version 20250101"), "{error}");
         older.invalid_items.clear();
         assert!(older.to_kicad_string().is_ok());
+    }
+
+    #[test]
+    fn generators_with_unreadable_members_keep_their_layer() {
+        let source = |bad: &str| {
+            format!(
+                "(kicad_pcb (version {BOARD_VERSION}) (generator pcbnew) (layers (0 \"F.Cu\" \
+                 signal) (4 \"In1.Cu\" signal) (6 \"In2.Cu\" signal) (2 \"B.Cu\" signal)) \
+                 (segment (start 0 0) (end 1 0) (layer \"In1.Cu\") (net \"\") (uuid \"{UUID1}\")) \
+                 (segment (start 0 0) (end 1 0) (layer \"In1.Cu\") (net \"\") (uuid \"{UUID2}\") \
+                 {bad}) (generated (uuid \"66666666-6666-6666-6666-666666666666\") (type \
+                 tuning_pattern) (name \"t\") (layer \"F.Cu\") (members \"{UUID1}\" \"{UUID2}\")))"
+            )
+        };
+
+        let readable = Board::parse_lenient(&source("")).unwrap();
+        assert_eq!(readable.generators[0].layer, Layer::inner_copper(1).unwrap());
+
+        let unreadable = Board::parse_lenient(&source("(bogus)")).unwrap();
+        assert_eq!(unreadable.invalid_items.len(), 1);
+        assert_eq!(unreadable.generators[0].members.len(), 2);
+        assert_eq!(unreadable.generators[0].layer, Layer::F_CU);
     }
 
     #[test]

@@ -83,7 +83,7 @@ impl ProjectLoader {
 
     /// The files to [`supply`](Self::supply) next, by path as for
     /// [`FileSource`](crate::FileSource). Supplying one can add others. When there are none, the
-    /// project can be [`finish`](Self::finish)ed.
+    /// project can be [`finish`](Self::finish)ed; that includes when loading has failed.
     pub fn wanted(&self) -> &[String] {
         &self.wanted
     }
@@ -122,6 +122,11 @@ impl ProjectLoader {
             let variables = file.text_variables();
             SuppliedProjectFile { file, missing, variables }
         }));
+
+        // Loading has failed, so nothing more is wanted.
+        if matches!(self.file, Some(Err(_))) {
+            return;
+        }
 
         let roots = self.recorded_roots();
 
