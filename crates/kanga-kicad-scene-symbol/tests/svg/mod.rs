@@ -72,10 +72,7 @@ impl Drawing {
 fn uncovered(lines: &[Line], others: &[Line]) -> Option<Vector> {
     let others: Vec<(Vector, Vector, f64)> = others
         .iter()
-        .flat_map(|line| {
-            let next = line.points.iter().skip(1).chain(line.points.last());
-            line.points.iter().zip(next).map(|(&a, &b)| (a, b, line.tolerance))
-        })
+        .flat_map(|line| pieces(line).map(|(from, to)| (from, to, line.tolerance)))
         .collect();
 
     // Both drawings are mostly in the same order, so what covers one point is close to what covered
@@ -83,36 +80,120 @@ fn uncovered(lines: &[Line], others: &[Line]) -> Option<Vector> {
     let mut last = 0;
 
     for line in lines {
-        let next = line.points.iter().skip(1).chain(line.points.last());
-        for (&a, &b) in line.points.iter().zip(next) {
-            for t in [0.0, 0.37, 0.5, 1.0] {
-                let point = lerp(a, b, t);
-                let covering = (last..others.len()).chain(0..last).find(|&index| {
+        for (a, b) in pieces(line) {
+            // How much of the piece is covered so far, from its start.
+            let mut reached = 0.0;
+
+            while reached < 1.0 {
+                let next = (last..others.len()).chain(0..last).find_map(|index| {
                     let (from, to, tolerance) = others[index];
-                    distance(point, from, to) <= tolerance + line.tolerance
+                    let [start, end] = covered(a, b, from, to, tolerance + line.tolerance)?;
+                    (start <= reached && end > reached).then_some((index, end))
                 });
-                match covering {
-                    Some(index) => last = index,
-                    None => return Some(point),
-                }
+                let Some((index, end)) = next else { return Some(lerp(a, b, reached)) };
+                (last, reached) = (index, end);
             }
         }
     }
     None
 }
 
-fn lerp(a: Vector, b: Vector, t: f64) -> Vector {
-    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
+/// The straight pieces of a line. The last is a point, so that lines that are only one have it.
+fn pieces(line: &Line) -> impl Iterator<Item = (Vector, Vector)> {
+    let next = line.points.iter().skip(1).chain(line.points.last());
+    line.points.iter().zip(next).map(|(&a, &b)| (a, b))
 }
 
-/// The distance from a point to a line between two others.
-fn distance(point: Vector, from: Vector, to: Vector) -> f64 {
-    let along = [to[0] - from[0], to[1] - from[1]];
-    let squared = along[0] * along[0] + along[1] * along[1];
-    let dot = (point[0] - from[0]) * along[0] + (point[1] - from[1]) * along[1];
-    let t = if squared > 0.0 { (dot / squared).clamp(0.0, 1.0) } else { 0.0 };
-    let nearest = lerp(from, to, t);
-    (point[0] - nearest[0]).hypot(point[1] - nearest[1])
+/// The part of the line from `a` to `b` that is no farther than `radius` from the line between two
+/// other points, as positions from 0 to 1.
+fn covered(a: Vector, b: Vector, from: Vector, to: Vector, radius: f64) -> Option<[f64; 2]> {
+    // Most lines are nowhere near each other.
+    let apart = |axis: usize| {
+        a[axis].max(b[axis]) + radius < from[axis].min(to[axis])
+            || a[axis].min(b[axis]) - radius > from[axis].max(to[axis])
+    };
+    if apart(0) || apart(1) {
+        return None;
+    }
+
+    let sub = |a: Vector, b: Vector| [a[0] - b[0], a[1] - b[1]];
+    let dot = |a: Vector, b: Vector| a[0] * b[0] + a[1] * b[1];
+    let along = sub(b, a);
+
+    // What is close enough is a rectangle around the other line with a circle at each end. No part
+    // is between two others, since the whole shape is convex.
+    let circle = |center: Vector| {
+        let offset = sub(a, center);
+        let (squared, half) = (dot(along, along), dot(offset, along));
+        let rest = dot(offset, offset) - radius * radius;
+        if squared == 0.0 {
+            return (rest <= 0.0).then_some([0.0, 1.0]);
+        }
+        let root = half * half - squared * rest;
+        (root >= 0.0).then(|| [(-half - root.sqrt()) / squared, (-half + root.sqrt()) / squared])
+    };
+    let rectangle = || {
+        let axis = sub(to, from);
+        let length = axis[0].hypot(axis[1]);
+        if length == 0.0 {
+            return None;
+        }
+        let axis = [axis[0] / length, axis[1] / length];
+        let offset = sub(a, from);
+        let mut part = [0.0f64, 1.0f64];
+
+        for (axis, low, high) in [(axis, 0.0, length), ([-axis[1], axis[0]], -radius, radius)] {
+            let (start, slope) = (dot(offset, axis), dot(along, axis));
+            if slope == 0.0 {
+                if start < low || start > high {
+                    return None;
+                }
+            } else {
+                let (first, second) = ((low - start) / slope, (high - start) / slope);
+                part = [part[0].max(first.min(second)), part[1].min(first.max(second))];
+            }
+        }
+        (part[0] <= part[1]).then_some(part)
+    };
+
+    [circle(from), circle(to), rectangle()]
+        .into_iter()
+        .flatten()
+        .filter_map(|[start, end]| {
+            let part = [start.max(0.0), end.min(1.0)];
+            (part[0] <= part[1]).then_some(part)
+        })
+        .reduce(|a, b| [a[0].min(b[0]), a[1].max(b[1])])
+}
+
+/// Gaps anywhere in a line count, as do lines that are only in one drawing.
+#[test]
+fn differences_are_found() {
+    let drawing = |lines: &[&[Vector]]| {
+        let mut drawing = Drawing::default();
+        for points in lines {
+            let look = Look::Fill { color: String::new() };
+            drawing.add(look, points.to_vec(), LINE_TOLERANCE);
+        }
+        drawing
+    };
+    let whole = drawing(&[&[[0.0, 0.0], [10_000.0, 0.0]]]);
+    let differs = |other: &[&[Vector]]| {
+        let other = drawing(other);
+        assert_eq!(whole.difference(&other).is_some(), other.difference(&whole).is_some());
+        whole.difference(&other).is_some()
+    };
+
+    assert!(!differs(&[&[[10_000.0, 0.0], [0.0, 0.0]]]));
+    assert!(!differs(&[&[[0.0, 1.0], [4_000.0, 1.0]], &[[4_003.0, -1.0], [10_000.0, -1.0]]]));
+    assert!(differs(&[&[[0.0, 0.0], [5_000.0, 0.0]], &[[9_900.0, 0.0], [10_000.0, 0.0]]]));
+    assert!(differs(&[&[[0.0, 0.0], [4_000.0, 0.0]], &[[4_020.0, 0.0], [10_000.0, 0.0]]]));
+    assert!(differs(&[&[[0.0, 0.0], [10_000.0, 10.0]]]));
+    assert!(differs(&[&[[0.0, 0.0], [10_000.0, 0.0]], &[[5_000.0, 10.0]]]));
+}
+
+fn lerp(a: Vector, b: Vector, t: f64) -> Vector {
+    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
 }
 
 /// The colors of KiCad's default theme for what is on each of our layers.

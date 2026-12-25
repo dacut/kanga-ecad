@@ -217,3 +217,60 @@ fn private_drawings_are_left_out() {
     );
     assert_eq!(shapes, []);
 }
+
+/// Files can have any sizes and positions. These are about as large as fit.
+#[test]
+fn extreme_sizes() {
+    let shapes = [
+        "(arc (start 0 -BIG) (mid BIG 0) (end 0 BIG) STYLE)",
+        "(arc (start -BIG -BIG) (mid 0 0.0001) (end BIG BIG) STYLE)",
+        "(circle (center BIG -BIG) (radius BIG) STYLE)",
+        "(rectangle (start -BIG BIG) (end BIG -BIG) (radius BIG) STYLE)",
+        "(polyline (pts (xy -BIG BIG) (xy BIG -BIG) (xy BIG BIG)) STYLE)",
+        "(bezier (pts (xy -BIG BIG) (xy BIG -BIG) (xy BIG BIG) (xy 0 -BIG)) STYLE)",
+        "(text_box \"a b\" (at -BIG -BIG 90) (size BIG BIG) (margins BIG BIG BIG BIG)
+            (stroke (width 0) (type default)) (fill (type hatch))
+            (effects (font (size BIG BIG) bold)))",
+        "(text \"text\" (at BIG BIG 900) (effects (font (size BIG BIG)) (justify right top)))",
+    ];
+    let mut body = String::from("(symbol \"S_1_1\"");
+
+    for shape in shapes {
+        for width in ["0", "0.0001", "BIG"] {
+            for fill in ["background", "cross_hatch"] {
+                let endings = "(start_shape arrow (length BIG)) (end_shape circle (width BIG)
+                    (stroke (width BIG) (type solid)))";
+                let endings =
+                    if shape.starts_with("(c") || shape.starts_with("(r") { "" } else { endings };
+                let style =
+                    format!("(stroke (width {width}) (type dash)) {endings} (fill (type {fill}))");
+                body += &shape.replace("STYLE", &style);
+            }
+        }
+    }
+    for shape in ["line", "inverted_clock", "edge_clock_high", "non_logic", "output_low"] {
+        for orientation in [0, 90, 180, 270] {
+            for display in ["all", "first_and_icon", "first_and_count"] {
+                body += &format!(
+                    "(pin input {shape} (at -BIG BIG {orientation}) (length BIG)
+                        (name \"NAME\" (effects (font (size BIG BIG))))
+                        (number \"[1-20]\" (effects (font (size BIG BIG))))
+                        (number_display {display}))"
+                );
+            }
+        }
+    }
+    let body = (body + ")").replace("BIG", "100000");
+
+    let large = SchCoord(i32::MAX);
+    for (text_offset_ratio, size) in [(0.15, SchCoord(1)), (1e300, large), (f64::NAN, large)] {
+        let options = DrawOptions {
+            line_width: size,
+            text_offset_ratio,
+            pin_symbol_size: size,
+            hidden_pins: true,
+            hidden_fields: true,
+        };
+        assert!(scene_with(&body, 1, &options).items.len() > 100);
+    }
+}

@@ -224,7 +224,9 @@ impl PinText<'_> {
         let name = shows_name.then_some(pin.name.as_str());
         let number = if symbol.show_pin_numbers { Number::new(pin) } else { None };
 
-        let gap = SchCoord::from_mils((24.0 * options.text_offset_ratio).round() as i32).to_i64();
+        // In whole mils. The conversion limits what schematics can set.
+        let mil = f64::from(SchCoord::from_mils(1).iu());
+        let gap = i64::from(((24.0 * options.text_offset_ratio).round() * mil) as i32);
         let offset = gap + TEXT_MARGIN.to_i64() + place.line_width;
         let inside = symbol.pin_name_offset.to_i64();
 
@@ -348,7 +350,7 @@ impl PinText<'_> {
         let icon = icon.min(MAX_ICON_SIZE).to_i64();
         let icon_size = [icon * 4 / 5, 2 * (icon * 3 / 10) + (icon / 8).max(1)];
 
-        let after_size = size * 3 / 5;
+        let after_size = (i64::from(size) * 3 / 5) as i32;
         let (before_size, after_extent) = (size_of(before, size), size_of(after, after_size));
         let has_after = after_extent[0] > 0;
         let before_width = if before_size[0] > 0 { before_size[0] + icon / 4 } else { 0 };
