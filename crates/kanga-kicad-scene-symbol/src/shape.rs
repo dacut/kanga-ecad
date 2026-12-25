@@ -11,7 +11,7 @@ use {
         FillType, LineStyle, Point as KicadPoint, SchCoord, Stroke as KicadStroke,
     },
     kanga_kicad_symbol::{DrawItem, LineEnding, LineEndingStyle, ShapeStyle},
-    kanga_scene::{Geometry, Paint, Stroke},
+    kanga_scene::{ArcCircle, Geometry, Paint, Stroke},
     std::f64::consts::{FRAC_PI_2, PI, TAU},
 };
 
@@ -245,18 +245,19 @@ fn figure(body: Body, endings: Option<[Ending; 2]>) -> Figure {
             let inside = shortened.then(|| polyline(&points, false));
             Figure { outline: Some(polyline(&outline, false)), inside, hatched: points, ends }
         }
-        Body::Arc(points) => arc(points, depths),
+        Body::Arc([start, mid, end]) => {
+            let whole = Geometry::Arc { start: point(start), mid: point(mid), end: point(end) };
+            match whole.arc_circle() {
+                Some(circle) => arc(whole, circle, [start, end], depths),
+                // KiCad draws a line between the ends, wherever the middle is.
+                None => figure(Body::Polyline(vec![start, end]), endings),
+            }
+        }
         Body::Bezier(curve) => bezier(curve, endings, depths),
     }
 }
 
-fn arc([start, mid, end]: [Vector; 3], depths: [f64; 2]) -> Figure {
-    let whole = Geometry::Arc { start: point(start), mid: point(mid), end: point(end) };
-    let Some(arc) = whole.arc_circle() else {
-        let ends = Some([(start, angle(end, start)), (end, angle(start, end))]);
-        return Figure { outline: Some(whole), inside: None, hatched: Vec::new(), ends };
-    };
-
+fn arc(whole: Geometry, arc: ArcCircle, [start, end]: [Vector; 2], depths: [f64; 2]) -> Figure {
     // Filled like a slice of a pie, rather than along the line between the ends.
     let mut slice = flatten_arc(&arc);
     slice.push(arc.center);
@@ -285,6 +286,7 @@ fn bezier(curve: Bezier, endings: Option<[Ending; 2]>, depths: [f64; 2]) -> Figu
     let points = curve.flatten();
     let [first, control1, control2, last] = curve.0;
     if first == last {
+        // KiCad does not decorate these, unlike lines that end where they start.
         let outline = Some(polyline(&points[..points.len() - 1], true));
         return Figure { outline, inside: None, hatched: points, ends: None };
     }

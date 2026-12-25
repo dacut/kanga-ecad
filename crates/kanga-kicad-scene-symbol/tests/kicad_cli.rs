@@ -262,6 +262,9 @@ fn line_endings_match() {
         "(polyline (pts (xy 0 0) (xy 0.3 0.06) (xy 3 6)) STYLE)",
         "(arc (start 0 5) (mid 3 1) (end 1 -4) STYLE)",
         "(arc (start 0 5) (mid -3 1) (end 1 -4) STYLE)",
+        "(arc (start 0 0) (mid 2 0) (end 5 0) STYLE)",
+        "(arc (start 0 0) (mid 5 0) (end 2 0) STYLE)",
+        "(bezier (pts (xy 0 0) (xy 6 1) (xy -1 6) (xy 0 0)) STYLE)",
         "(bezier (pts (xy 0 0) (xy 9 1) (xy -4 6) (xy 4 4)) STYLE)",
         "(bezier (pts (xy 0 0) (xy 0 0) (xy -4 6) (xy 4 4)) STYLE)",
     ];

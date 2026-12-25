@@ -124,6 +124,16 @@ fn lines_end_before_arrows() {
     assert_eq!((arrow.stroke.as_ref(), arrow.fill), (None, Some(Paint::Layer)));
 }
 
+#[test]
+fn straight_arcs_are_lines() {
+    let shapes = shapes(
+        "(arc (start 0 0) (mid 5 0) (end 2 0) (stroke (width 0.2) (type default))
+            (end_shape arrow (length 1)) (fill (type none)))",
+    );
+    let line = Geometry::Polyline { points: points(&[[0, 0], [10_000, 0]]), closed: false };
+    assert_eq!(shapes[0].geometry, line);
+}
+
 /// KiCad does this to arcs that turn counterclockwise from their start.
 #[test]
 fn arcs_swap_their_ends() {
