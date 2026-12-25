@@ -404,7 +404,10 @@ fn file_access() {
 
     assert!(package.contains("dir/x.kicad_sch"));
     assert_eq!(package.info("dir/x.kicad_sch").unwrap().modified, package.write_time());
-    assert_eq!(FileSource::read(&package, "dir/x.kicad_sch").unwrap().as_deref(), Some("text"));
+    assert_eq!(
+        FileSource::read(&package, "dir/x.kicad_sch").unwrap().as_deref(),
+        Some(&b"text"[..])
+    );
 
     // Paths outside the package are simply not there; writing them is an error.
     assert_eq!(FileSource::read(&package, "../x.kicad_sch").unwrap(), None);
@@ -419,7 +422,9 @@ fn file_access() {
     );
 
     package.write("binary.step", &[0xff, 0xfe, 0x00]).unwrap();
-    assert!(FileSource::read(&package, "binary.step").is_err());
+    assert_eq!(FileSource::read(&package, "binary.step").unwrap().unwrap(), [0xff, 0xfe, 0x00]);
+    let error = FileStore::write(&mut package, "mimetype", b"").unwrap_err();
+    assert_eq!((error.path.as_str(), error.kind), ("mimetype", FileErrorKind::InvalidPath));
     assert_eq!(package.read("binary.step").unwrap().unwrap(), [0xff, 0xfe, 0x00]);
 
     assert!(package.remove("dir/x.kicad_sch"));

@@ -51,7 +51,7 @@ use {
     },
     kanga_kicad_sexpr::{
         Context, DecodeError, EncodeError, FileFormat, FormatMode, FromSexpr, List, ListDecoder,
-        ParseOptions, ReadError, ToSexpr, Value, from_str, pair, parse_with,
+        Locator, ParseOptions, ReadError, ToSexpr, Value, from_str, pair, parse_with,
     },
     kanga_kicad_symbol::{InvalidSymbol, SYMBOLS_UNCHANGED_SINCE, Symbol, encode_symbols},
 };
@@ -59,7 +59,8 @@ use {
 pub use {
     connect::{BusEntry, Junction, Line, LineKind, NoConnect},
     instance::{InstancePath, PinMapMode, PinMapOverride, ProjectInstances, Variant, VariantBase},
-    item::{InvalidItem, Item},
+    item::Item,
+    kanga_kicad_common::InvalidItem,
     misc::{BusAlias, Group, LegacySymbolInstance, NetChain, PageInstance},
     shape::{Image, RuleArea, RuleAreaInstance, Shape, ShapeKind},
     sheet::{
@@ -174,13 +175,15 @@ impl Schematic {
             ReadError::Decode { error, location }
         })?;
 
+        let mut locator = Locator::new(source);
+
         for symbol in &mut schematic.invalid_lib_symbols {
-            symbol.location = symbol.error.span().map(|span| span.location(source));
+            symbol.location = symbol.error.span().map(|span| locator.locate(span.start));
         }
 
         for item in &mut schematic.items {
             if let Item::Invalid(invalid) = item {
-                invalid.location = invalid.error.span().map(|span| span.location(source));
+                invalid.locate(&mut locator);
             }
         }
 
@@ -363,11 +366,7 @@ impl Schematic {
                 head if Item::is_item_head(head) || lenient => match child.decode(&ctx) {
                     Ok(item) => schematic.items.push(item),
                     Err(error) if lenient => {
-                        schematic.items.push(Item::Invalid(InvalidItem {
-                            error,
-                            location: None,
-                            value: child.value().clone(),
-                        }));
+                        schematic.items.push(Item::Invalid(InvalidItem::new(child.value(), error)));
                     }
                     Err(error) => return Err(error),
                 },

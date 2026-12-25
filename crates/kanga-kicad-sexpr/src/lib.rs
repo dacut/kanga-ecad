@@ -56,6 +56,6 @@ pub use {
         parse_with,
     },
     prettify::{FormatMode, prettify},
-    span::{Location, Span},
+    span::{Location, Locator, Span},
     value::{Atom, AtomKind, Comment, Document, Item, List, Value},
 };

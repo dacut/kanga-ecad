@@ -235,16 +235,20 @@ fn missing_files_and_recursion() {
     assert_eq!(paths, [path(&[1]), path(&[1, 0xa]), path(&[1, 0xb])]);
 }
 
+fn denied(path: &str) -> FileError {
+    FileError::new(path, FileErrorKind::PermissionDenied, "denied")
+}
+
 #[test]
 fn unreadable_and_invalid_files() {
     struct Failing;
 
     impl FileSource for Failing {
-        fn read(&self, path: &str) -> Result<Option<String>, FileError> {
+        fn read(&self, path: &str) -> Result<Option<Vec<u8>>, FileError> {
             match path {
                 "demo.kicad_pro" => Ok(Some("{}".into())),
                 "demo.kicad_sch" => Ok(Some("(kicad_sch (version 20261123) (bogus))".into())),
-                _ => Err(FileError("denied".into())),
+                _ => Err(denied(path)),
             }
         }
     }
@@ -256,7 +260,7 @@ fn unreadable_and_invalid_files() {
     assert!(project.hierarchy.is_empty());
 
     let error = Project::load(&Failing, "other.kicad_pro", &LoadOptions::default()).unwrap_err();
-    assert_eq!(error, LoadError::Unreadable(FileError("denied".into())));
+    assert_eq!(error, LoadError::Unreadable(denied("other.kicad_pro")));
 
     let files: MemoryFiles = [("demo.kicad_pro", "{")].into_iter().collect();
     let error = Project::load(&files, "demo.kicad_pro", &LoadOptions::default()).unwrap_err();
@@ -347,13 +351,13 @@ fn unreadable_roots_are_reported_not_replaced() {
     struct Files;
 
     impl FileSource for Files {
-        fn read(&self, path: &str) -> Result<Option<String>, FileError> {
+        fn read(&self, path: &str) -> Result<Option<Vec<u8>>, FileError> {
             match path {
                 "demo.kicad_pro" => Ok(Some(
                     r#"{"schematic": {"top_level_sheets": [{"filename": "other.kicad_sch", "name": "Other", "uuid": "00000000-0000-0000-0000-000000000000"}]}}"#.into(),
                 )),
-                "demo.kicad_sch" => Ok(Some(schematic(1, &root_pages("1")))),
-                _ => Err(FileError(format!("{path}: denied"))),
+                "demo.kicad_sch" => Ok(Some(schematic(1, &root_pages("1")).into())),
+                _ => Err(denied(path)),
             }
         }
     }
@@ -656,9 +660,10 @@ fn normalize_project_file() {
     let aliases = "(bus_alias \"DATA\" (members \"D0\" \"D1\"))";
     let child = "(bus_alias \"DATA\" (members \"X\")) (bus_alias \"ADDR\" (members \"A0\"))";
     let mut files = two_uses(child);
+    let root = String::from_utf8(files.0["demo.kicad_sch"].clone()).unwrap();
     files.insert(
         "demo.kicad_sch",
-        files.0["demo.kicad_sch"].replace("(lib_symbols)", &format!("(lib_symbols) {aliases}")),
+        root.replace("(lib_symbols)", &format!("(lib_symbols) {aliases}")),
     );
 
     let mut project = load(&files);
@@ -832,4 +837,136 @@ fn legacy_instances_migrate_in_every_root() {
         (&instance.path, instance.reference.as_str(), instance.unit),
         (&path(&[0x50]), "R7", 2)
     );
+}
+
+/// Loads `files` through a [`ProjectLoader`], supplying the last wanted file first if `reverse`,
+/// and returns the project and the order files were supplied in.
+fn supply_all(files: &MemoryFiles, reverse: bool) -> (Project, Vec<String>) {
+    let mut loader = ProjectLoader::new("demo.kicad_pro", &LoadOptions::default());
+    let mut order = Vec::new();
+
+    while let Some(path) =
+        if reverse { loader.wanted().last() } else { loader.wanted().first() }.cloned()
+    {
+        loader.supply(&path, files.read(&path));
+        order.push(path);
+    }
+
+    (loader.finish().unwrap(), order)
+}
+
+#[test]
+fn files_can_be_supplied_in_any_order() {
+    // `shared` is used twice, `bad` and `gone` are problems reported for each use, and `a`
+    // contains itself.
+    let root = [
+        sheet(0xa, 10, "A", "a.kicad_sch", &[]),
+        sheet(0xb, 20, "B", "b.kicad_sch", &[]),
+        sheet(0xc, 30, "Gone", "gone.kicad_sch", &[]),
+        root_pages("1"),
+    ]
+    .concat();
+    let a = [
+        sheet(0x1a, 10, "Shared", "shared.kicad_sch", &[]),
+        sheet(0x1b, 20, "Self", "a.kicad_sch", &[]),
+        sheet(0x1c, 30, "Bad", "bad.kicad_sch", &[]),
+    ]
+    .concat();
+    let b = [
+        sheet(0x2a, 10, "Shared", "shared.kicad_sch", &[]),
+        sheet(0x2b, 20, "Bad", "bad.kicad_sch", &[]),
+        sheet(0x2c, 30, "Gone", "gone.kicad_sch", &[]),
+    ]
+    .concat();
+
+    let mut files = MemoryFiles::new();
+    files.insert("demo.kicad_pro", "{}");
+    files.insert("demo.kicad_sch", schematic(1, &root));
+    files.insert("a.kicad_sch", schematic(2, &a));
+    files.insert("b.kicad_sch", schematic(3, &b));
+    files.insert("shared.kicad_sch", schematic(4, ""));
+    files.insert("bad.kicad_sch", vec![0xff]);
+
+    let (forward, forward_order) = supply_all(&files, false);
+    let (reverse, reverse_order) = supply_all(&files, true);
+    assert_ne!(forward_order, reverse_order);
+    assert_eq!(forward, reverse);
+    assert_eq!(forward, load(&files));
+
+    // Each file is wanted once.
+    let mut unique = forward_order.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(unique.len(), forward_order.len());
+
+    let problems: Vec<String> = forward.problems.iter().map(Problem::to_string).collect();
+    assert_eq!(
+        problems,
+        [
+            "a.kicad_sch (used by a.kicad_sch) is already one of its ancestors",
+            "bad.kicad_sch: not UTF-8 text",
+            "bad.kicad_sch: not UTF-8 text",
+            "gone.kicad_sch (used by b.kicad_sch) does not exist",
+            "gone.kicad_sch (used by demo.kicad_sch) does not exist",
+        ]
+    );
+}
+
+#[test]
+fn loader_wants_the_default_root_only_for_a_missing_one() {
+    let project_file = format!(
+        r#"{{"schematic": {{"top_level_sheets": [
+            {{"filename": "old.kicad_sch", "name": "Old", "uuid": "{}"}}
+        ]}}}}"#,
+        u(0x40)
+    );
+    let start = || {
+        let mut loader = ProjectLoader::new("demo.kicad_pro", &LoadOptions::default());
+        loader.supply("demo.kicad_pro", Ok(Some(project_file.clone().into())));
+        assert_eq!(loader.wanted(), ["old.kicad_sch"]);
+        loader
+    };
+
+    let mut missing = start();
+    missing.supply("old.kicad_sch", Ok(None));
+    assert_eq!(missing.wanted(), ["demo.kicad_sch"]);
+    missing.supply("demo.kicad_sch", Ok(Some(schematic(1, &root_pages("1")).into())));
+    let project = missing.finish().unwrap();
+    assert_eq!(project.top_level, ["demo.kicad_sch"]);
+    assert_eq!(project.problems, []);
+
+    let mut unreadable = start();
+    unreadable.supply("old.kicad_sch", Err(denied("old.kicad_sch")));
+    assert!(unreadable.wanted().is_empty());
+    assert_eq!(unreadable.finish().unwrap().top_level, ["old.kicad_sch"]);
+}
+
+#[test]
+fn nothing_is_wanted_after_loading_fails() {
+    let path = "demo.kicad_pro";
+    let supply = |contents| {
+        let mut loader = ProjectLoader::new(path, &LoadOptions::default());
+        loader.supply(path, contents);
+        assert!(loader.wanted().is_empty());
+        loader.finish().unwrap_err()
+    };
+
+    assert_eq!(supply(Err(denied(path))), LoadError::Unreadable(denied(path)));
+    assert!(matches!(supply(Ok(Some(b"{".to_vec()))), LoadError::InvalidProjectFile(_)));
+}
+
+#[test]
+fn unfinished_loading_is_an_error() {
+    let loader = ProjectLoader::new("./demo.kicad_pro", &LoadOptions::default());
+    let error = loader.clone().finish().unwrap_err();
+    assert_eq!(error, LoadError::Incomplete(vec!["demo.kicad_pro".into()]));
+
+    // Files that are not wanted, and ones already supplied, are ignored.
+    let mut loader = loader;
+    loader.supply("other.kicad_sch", Ok(Some(b"junk".to_vec())));
+    loader.supply("demo.kicad_pro", Ok(Some(b"{}".to_vec())));
+    loader.supply("demo.kicad_pro", Ok(None));
+    assert_eq!(loader.wanted(), ["demo.kicad_sch"]);
+    let error = loader.finish().unwrap_err();
+    assert_eq!(error.to_string(), "files not supplied: demo.kicad_sch");
 }

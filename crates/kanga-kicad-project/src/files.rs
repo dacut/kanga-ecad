@@ -5,11 +5,12 @@ use std::{collections::BTreeMap, fmt, io, path::PathBuf};
 /// Where a project's files are read from.
 ///
 /// Paths are relative to the source's root and use `/` separators. Implement this to read from
-/// anywhere (a browser's file API, an archive, a network store); [`MemoryFiles`] and
-/// [`DirectoryFiles`] are provided.
+/// anywhere that can answer at once (an archive, a cache); [`MemoryFiles`] and
+/// [`DirectoryFiles`] are provided. Where reading has to wait, as over a network, use
+/// [`ProjectLoader`](crate::ProjectLoader), which leaves the reading to its caller.
 pub trait FileSource {
-    /// Reads the text of the file at `path`, or `Ok(None)` if there is no such file.
-    fn read(&self, path: &str) -> Result<Option<String>, FileError>;
+    /// Reads the file at `path`, or `Ok(None)` if there is no such file.
+    fn read(&self, path: &str) -> Result<Option<Vec<u8>>, FileError>;
 }
 
 /// Where a project's files are written.
@@ -18,12 +19,15 @@ pub trait FileSource {
 /// do containers such as `kanga-kicad-package`'s.
 pub trait FileStore {
     /// Writes `contents` as the file at `path`, replacing any file there.
-    fn write(&mut self, path: &str, contents: &str) -> Result<(), FileError>;
+    fn write(&mut self, path: &str, contents: &[u8]) -> Result<(), FileError>;
+
+    /// Removes the file at `path`. Returns whether there was one.
+    fn remove(&mut self, path: &str) -> Result<bool, FileError>;
 }
 
 /// Files held in memory, by path.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct MemoryFiles(pub BTreeMap<String, String>);
+pub struct MemoryFiles(pub BTreeMap<String, Vec<u8>>);
 
 impl MemoryFiles {
     /// Creates an empty set of files.
@@ -32,31 +36,38 @@ impl MemoryFiles {
     }
 
     /// Adds or replaces a file.
-    pub fn insert(&mut self, path: impl Into<String>, contents: impl Into<String>) {
+    pub fn insert(&mut self, path: impl Into<String>, contents: impl Into<Vec<u8>>) {
         self.0.insert(path.into(), contents.into());
     }
 }
 
 impl FileSource for MemoryFiles {
-    fn read(&self, path: &str) -> Result<Option<String>, FileError> {
+    fn read(&self, path: &str) -> Result<Option<Vec<u8>>, FileError> {
         Ok(self.0.get(path).cloned())
     }
 }
 
 impl FileStore for MemoryFiles {
-    fn write(&mut self, path: &str, contents: &str) -> Result<(), FileError> {
+    fn write(&mut self, path: &str, contents: &[u8]) -> Result<(), FileError> {
         self.insert(path, contents);
         Ok(())
+    }
+
+    fn remove(&mut self, path: &str) -> Result<bool, FileError> {
+        Ok(self.0.remove(path).is_some())
     }
 }
 
 impl<'a> FromIterator<(&'a str, &'a str)> for MemoryFiles {
     fn from_iter<I: IntoIterator<Item = (&'a str, &'a str)>>(iter: I) -> Self {
-        Self(iter.into_iter().map(|(k, v)| (k.to_owned(), v.to_owned())).collect())
+        Self(iter.into_iter().map(|(k, v)| (k.to_owned(), v.into())).collect())
     }
 }
 
 /// Files in a directory on the local file system.
+///
+/// Paths are not confined to the directory: `..` steps and absolute paths reach outside it, as
+/// they do in KiCad.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DirectoryFiles {
     /// The directory paths are relative to.
@@ -71,40 +82,104 @@ impl DirectoryFiles {
 }
 
 impl FileSource for DirectoryFiles {
-    fn read(&self, path: &str) -> Result<Option<String>, FileError> {
-        match std::fs::read_to_string(self.root.join(path)) {
-            Ok(text) => Ok(Some(text)),
+    fn read(&self, path: &str) -> Result<Option<Vec<u8>>, FileError> {
+        match std::fs::read(self.root.join(path)) {
+            Ok(contents) => Ok(Some(contents)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(FileError(format!("{path}: {e}"))),
+            Err(e) => Err(FileError::from_io(path, &e)),
         }
     }
 }
 
-/// Creates directories as needed.
+/// Creates directories as needed when writing, and leaves them when removing files.
 impl FileStore for DirectoryFiles {
-    fn write(&mut self, path: &str, contents: &str) -> Result<(), FileError> {
+    fn write(&mut self, path: &str, contents: &[u8]) -> Result<(), FileError> {
         let target = self.root.join(path);
-        let error = |e: io::Error| FileError(format!("{path}: {e}"));
 
         if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent).map_err(error)?;
+            std::fs::create_dir_all(parent).map_err(|e| FileError::from_io(path, &e))?;
         }
 
-        std::fs::write(&target, contents).map_err(error)
+        std::fs::write(&target, contents).map_err(|e| FileError::from_io(path, &e))
+    }
+
+    fn remove(&mut self, path: &str) -> Result<bool, FileError> {
+        match std::fs::remove_file(self.root.join(path)) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(FileError::from_io(path, &e)),
+        }
     }
 }
 
-/// An error reading or writing a file.
+/// An error reading, writing, or removing a file. A file that does not exist is not an error.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct FileError(pub String);
+pub struct FileError {
+    /// The file.
+    pub path: String,
+
+    /// What kind of error it is, for deciding what to do about it.
+    pub kind: FileErrorKind,
+
+    /// What went wrong, for people.
+    pub message: String,
+}
+
+/// The kinds of [`FileError`].
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[non_exhaustive]
+pub enum FileErrorKind {
+    /// Access to the file is not allowed.
+    PermissionDenied,
+
+    /// The path is not one the source or store can have.
+    InvalidPath,
+
+    /// The file is not the UTF-8 text it should be.
+    NotText,
+
+    /// The storage could not be reached or did not answer; trying again may work.
+    Unavailable,
+
+    /// Anything else.
+    Other,
+}
+
+impl FileError {
+    /// Creates an error about the file at `path`.
+    pub fn new(path: impl Into<String>, kind: FileErrorKind, message: impl Into<String>) -> Self {
+        Self { path: path.into(), kind, message: message.into() }
+    }
+
+    fn from_io(path: &str, error: &io::Error) -> Self {
+        let kind = match error.kind() {
+            io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem => {
+                FileErrorKind::PermissionDenied
+            }
+            io::ErrorKind::InvalidFilename | io::ErrorKind::InvalidInput => {
+                FileErrorKind::InvalidPath
+            }
+            io::ErrorKind::TimedOut => FileErrorKind::Unavailable,
+            _ => FileErrorKind::Other,
+        };
+
+        Self::new(path, kind, error.to_string())
+    }
+}
 
 impl fmt::Display for FileError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        write!(f, "{}: {}", self.path, self.message)
     }
 }
 
 impl std::error::Error for FileError {}
+
+/// The text of the file at `path`, given its contents.
+pub(crate) fn into_text(path: &str, contents: Vec<u8>) -> Result<String, FileError> {
+    String::from_utf8(contents)
+        .map_err(|_| FileError::new(path, FileErrorKind::NotText, "not UTF-8 text"))
+}
 
 /// The directory part of `path`: empty for a file at the root of the file source, and `/` for one
 /// at the root of the file system.
@@ -231,6 +306,36 @@ pub(crate) fn expand_variables(text: &str, variables: &BTreeMap<String, String>)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn directories() {
+        let root = std::env::temp_dir().join(format!("kanga-files-{}", std::process::id()));
+        let mut files = DirectoryFiles::new(&root);
+
+        assert_eq!(files.read("sub/a.bin"), Ok(None));
+        assert_eq!(files.remove("sub/a.bin"), Ok(false));
+
+        // Contents need not be text.
+        files.write("sub/a.bin", &[0xff, 0x00]).unwrap();
+        assert_eq!(files.read("sub/a.bin"), Ok(Some(vec![0xff, 0x00])));
+        assert_eq!(files.remove("sub/a.bin"), Ok(true));
+        assert_eq!(files.read("sub/a.bin"), Ok(None));
+
+        // A path the file system cannot have, such as one with a NUL.
+        for error in [
+            files.read("a\0b").unwrap_err(),
+            files.write("a\0b", b"").unwrap_err(),
+            files.write("a\0b/c", b"").unwrap_err(),
+            files.remove("a\0b").unwrap_err(),
+        ] {
+            assert_eq!(error.kind, FileErrorKind::InvalidPath, "{error}");
+        }
+
+        // A directory is there, but is not a file.
+        let error = files.read("sub").unwrap_err();
+        assert_eq!((error.path.as_str(), error.kind), ("sub", FileErrorKind::Other));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn paths() {

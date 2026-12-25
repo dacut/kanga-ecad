@@ -11,14 +11,15 @@ use {
         Text, TextBox, Track, Via, ViaPadstack, Zone, maybe_absent_bool,
     },
     kanga_kicad_common::{
-        BOARD_VERSION, EmbeddedFiles, MIN_BOARD_VERSION, Paper, PcbCoord, TitleBlock, Uuid,
+        BOARD_VERSION, EmbeddedFiles, InvalidItem, MIN_BOARD_VERSION, Paper, PcbCoord, TitleBlock,
+        Uuid,
     },
     kanga_kicad_footprint::{Drawing as FootprintDrawing, Footprint},
     kanga_kicad_layer::{Layer, LayerSet},
     kanga_kicad_pad::UnusedLayers,
     kanga_kicad_sexpr::{
         Atom, Context, DecodeError, EncodeError, Entry, FileFormat, FormatMode, FromSexpr, List,
-        ListDecoder, ParseOptions, ReadError, ToSexpr, Value, from_str, pair,
+        ListDecoder, Locator, ParseOptions, ReadError, ToSexpr, Value, from_str, pair, parse_with,
     },
     std::{
         borrow::Cow,
@@ -28,6 +29,12 @@ use {
 
 /// The generator name written for boards created with [`Board::new`].
 pub const GENERATOR: &str = "kanga-ecad";
+
+/// The first version whose items all read the same in the current format. Before it, bold text was
+/// wider (20260826), footprint items were placed differently (20260616), nets could be numbers
+/// (20251028), and more. The readable items of an older board are migrated when they are read, but
+/// items kept as written by [`Board::parse_lenient`] are not.
+pub const ITEMS_UNCHANGED_SINCE: u32 = 20260826;
 
 /// A graphic item on a board, not in a footprint (one of KiCad's board "drawings").
 #[derive(Clone, Debug, PartialEq)]
@@ -291,6 +298,11 @@ pub struct Board {
     /// The geometric constraints not in footprints.
     pub constraints: Vec<Constraint>,
 
+    /// The items not in footprints that [`parse_lenient`](Self::parse_lenient) could not read,
+    /// kept as written, and written back after the other items. Always empty after
+    /// [`parse`](Self::parse). A footprint with anything in it that cannot be read is kept whole.
+    pub invalid_items: Vec<InvalidItem>,
+
     /// The net chains. `(net_chains ...)`, written when there are any.
     pub net_chains: Vec<NetChain>,
 
@@ -360,15 +372,57 @@ impl Board {
             groups: Vec::new(),
             generators: Vec::new(),
             constraints: Vec::new(),
+            invalid_items: Vec::new(),
             net_chains: Vec::new(),
             embedded_fonts: false,
             embedded_files: EmbeddedFiles::default(),
         }
     }
 
-    /// Parses the text of a `.kicad_pcb` file.
+    /// Parses the text of a `.kicad_pcb` file. Fails if anything cannot be read; see
+    /// [`parse_lenient`](Self::parse_lenient) to keep the rest.
     pub fn parse(source: &str) -> Result<Self, ReadError> {
         from_str(source, &ParseOptions::new(), &Context::default())
+    }
+
+    /// Parses the text of a `.kicad_pcb` file, setting aside items that cannot be read.
+    ///
+    /// Those are kept in [`invalid_items`](Self::invalid_items), with the reason and location, and
+    /// are written back unchanged. Groups keep them as members, and net chains keep all their nets
+    /// and pads, as the unreadable items may be what has them. Invalid syntax, an unsupported
+    /// version, and problems in what is not an item (the layers and the setup, for example) are
+    /// still errors.
+    ///
+    /// Anything [`parse`](Self::parse) reads, this reads the same. That includes a footprint whose
+    /// list of embedded files cannot be read: as in KiCad, it is read without them.
+    pub fn parse_lenient(source: &str) -> Result<Self, ReadError> {
+        let value = parse_with(source, &ParseOptions::new()).map_err(ReadError::Parse)?;
+
+        let mut board = Self::decode(&value, true).map_err(|error| {
+            let location = error.span().map(|span| span.location(source));
+            ReadError::Decode { error, location }
+        })?;
+
+        let mut locator = Locator::new(source);
+        board.invalid_items.iter_mut().for_each(|item| item.locate(&mut locator));
+        Ok(board)
+    }
+
+    /// Whether the board can be written: it cannot if it is older than [`ITEMS_UNCHANGED_SINCE`]
+    /// and still has items that could not be read (by [`parse_lenient`](Self::parse_lenient)).
+    /// Those are kept as written, without the migrations the rest gets, so in a current-format
+    /// file they could read differently. Remove or repair them to save.
+    pub fn check_writable(&self) -> Result<(), EncodeError> {
+        if !self.invalid_items.is_empty() && self.version < ITEMS_UNCHANGED_SINCE {
+            return Err(EncodeError::Invalid(format!(
+                "{} unreadable items of a version {} board are kept as written, and could read \
+                 differently in the current format; remove or repair them to save",
+                self.invalid_items.len(),
+                self.version
+            )));
+        }
+
+        Ok(())
     }
 
     /// Writes the board as KiCad formats it.
@@ -463,6 +517,7 @@ impl Board {
         let groups = self.groups.iter().map(|group| group.uuid);
         let generators = self.generators.iter().map(|generator| Some(generator.uuid));
         let constraints = self.constraints.iter().map(|constraint| constraint.uuid);
+        let invalid = self.invalid_items.iter().map(InvalidItem::uuid);
 
         footprints
             .chain(drawings)
@@ -472,6 +527,7 @@ impl Board {
             .chain(groups)
             .chain(generators)
             .chain(constraints)
+            .chain(invalid)
             .flatten()
             .collect()
     }
@@ -521,6 +577,15 @@ impl Board {
         self.resolve_groups();
         self.set_generator_layers();
 
+        // Items that could not be read may have the nets and pads that seem to be missing.
+        if self.invalid_items.is_empty() {
+            self.prune_net_chains();
+        }
+    }
+
+    /// Drops net chain members and terminal pads the board does not have, and then the chains
+    /// KiCad does not write.
+    fn prune_net_chains(&mut self) {
         let nets = self.net_names();
         let pads: HashSet<Uuid> = self
             .footprints
@@ -604,8 +669,11 @@ impl Board {
     }
 
     /// Puts each generator but via stacks on the layer of its member tracks and vias, when they
-    /// are all on one, as KiCad does when reading it.
+    /// are all on one, as KiCad does when reading it. One with a member that could not be read
+    /// keeps its own layer, as the member may be on another.
     fn set_generator_layers(&mut self) {
+        let invalid: HashSet<Uuid> =
+            self.invalid_items.iter().filter_map(InvalidItem::uuid).collect();
         let layers: HashMap<Uuid, Layer> = self
             .tracks
             .iter()
@@ -616,7 +684,9 @@ impl Board {
             .collect();
 
         for generator in &mut self.generators {
-            if generator.generator_type == "via_stack" {
+            if generator.generator_type == "via_stack"
+                || generator.members.iter().any(|member| invalid.contains(member))
+            {
                 continue;
             }
 
@@ -771,6 +841,14 @@ fn decode_version(d: &ListDecoder<'_>, value: &Value, ctx: &Context) -> Result<u
 /// version cannot be read.
 impl FromSexpr for Board {
     fn from_sexpr(value: &Value, _ctx: &Context) -> Result<Self, DecodeError> {
+        Self::decode(value, false)
+    }
+}
+
+impl Board {
+    /// Reads `(kicad_pcb ...)`. When `lenient`, items that fail to decode are kept as written
+    /// instead of failing.
+    fn decode(value: &Value, lenient: bool) -> Result<Self, DecodeError> {
         let mut d = ListDecoder::new(value, "kicad_pcb")?;
         let version = decode_version(&d, value, &Context::default())?;
         let ctx = &Context::for_format(FileFormat::Board, version);
@@ -788,14 +866,18 @@ impl FromSexpr for Board {
             let Entry::List(mut child) = entry? else {
                 return Err(DecodeError::expected("a list", value));
             };
-            let head = child.head();
 
-            if let Some(drawing) = BoardDrawing::decode(head, child.value(), ctx) {
-                board.drawings.push(drawing?);
-                continue;
+            match board.decode_item(&child, &mut footprint_files, ctx) {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(error) if lenient => {
+                    board.invalid_items.push(InvalidItem::new(child.value(), error));
+                    continue;
+                }
+                Err(error) => return Err(error),
             }
 
-            match head {
+            match child.head() {
                 "version" => {}
                 "generator" => board.generator = child.single(ctx)?,
                 "generator_version" => board.generator_version = Some(child.single(ctx)?),
@@ -856,31 +938,12 @@ impl FromSexpr for Board {
                 }
                 // Legacy net classes are now in the project.
                 "net_class" => {}
-                "footprint" | "module" => {
-                    board.footprints.push(Footprint::from_sexpr(child.value(), ctx)?);
-
-                    // A footprint's files lose their data when it is read for a board; the data
-                    // goes with the board's files. The footprint skips files it cannot read, as
-                    // KiCad does, and so does this.
-                    if let Some(files) = child.list().child("embedded_files")
-                        && let Ok(files) =
-                            EmbeddedFiles::from_sexpr(&Value::List(files.clone()), ctx)
-                    {
-                        footprint_files.push(files);
-                    }
-                }
-                "segment" | "arc" => {
-                    board.tracks.push(TrackItem::Track(Track::from_sexpr(child.value(), ctx)?));
-                }
-                "via" => board.tracks.push(TrackItem::Via(Via::from_sexpr(child.value(), ctx)?)),
-                "zone" => board.zones.push(Zone::from_sexpr(child.value(), ctx)?),
-                "point" => board.points.push(BoardPoint::from_sexpr(child.value(), ctx)?),
-                "group" => board.groups.push(Group::from_sexpr(child.value(), ctx)?),
-                "generated" => board.generators.push(Generator::from_sexpr(child.value(), ctx)?),
-                "constraint" => board.constraints.push(Constraint::from_sexpr(child.value(), ctx)?),
                 "embedded_fonts" => board.embedded_fonts = child.single(ctx)?,
                 "embedded_files" => {
                     board.embedded_files = EmbeddedFiles::from_sexpr(child.value(), ctx)?;
+                }
+                _ if lenient => {
+                    board.invalid_items.push(InvalidItem::new(child.value(), child.unexpected()));
                 }
                 _ => return Err(child.unexpected()),
             }
@@ -903,11 +966,58 @@ impl FromSexpr for Board {
         board.finish_decoding(&legacy_nets);
         Ok(board)
     }
+
+    /// Adds `item` to the board, returning whether it is one of the kinds of items boards have.
+    /// Adds nothing if it cannot be read. The embedded files of a footprint are added to
+    /// `footprint_files`.
+    fn decode_item(
+        &mut self,
+        item: &ListDecoder<'_>,
+        footprint_files: &mut Vec<EmbeddedFiles>,
+        ctx: &Context,
+    ) -> Result<bool, DecodeError> {
+        let value = item.value();
+
+        if let Some(drawing) = BoardDrawing::decode(item.head(), value, ctx) {
+            self.drawings.push(drawing?);
+            return Ok(true);
+        }
+
+        match item.head() {
+            "footprint" | "module" => {
+                self.footprints.push(Footprint::from_sexpr(value, ctx)?);
+
+                // A footprint's files lose their data when it is read for a board; the data
+                // goes with the board's files. The footprint skips files it cannot read, as
+                // KiCad does, and so does this.
+                if let Some(files) = item.list().child("embedded_files")
+                    && let Ok(files) = EmbeddedFiles::from_sexpr(&Value::List(files.clone()), ctx)
+                {
+                    footprint_files.push(files);
+                }
+            }
+            "segment" | "arc" => {
+                self.tracks.push(TrackItem::Track(Track::from_sexpr(value, ctx)?));
+            }
+            "via" => self.tracks.push(TrackItem::Via(Via::from_sexpr(value, ctx)?)),
+            "zone" => self.zones.push(Zone::from_sexpr(value, ctx)?),
+            "point" => self.points.push(BoardPoint::from_sexpr(value, ctx)?),
+            "group" => self.groups.push(Group::from_sexpr(value, ctx)?),
+            "generated" => self.generators.push(Generator::from_sexpr(value, ctx)?),
+            "constraint" => self.constraints.push(Constraint::from_sexpr(value, ctx)?),
+            _ => return Ok(false),
+        }
+
+        Ok(true)
+    }
 }
 
 /// Writes `(kicad_pcb ...)` in the current format version, as KiCad's `format( BOARD* )` does.
+/// Fails if [`Board::check_writable`] does.
 impl ToSexpr for Board {
     fn to_sexpr(&self, ctx: &Context) -> Result<Value, EncodeError> {
+        self.check_writable()?;
+
         let ctx = &ctx.with_format(FileFormat::Board).with_version(BOARD_VERSION);
         let mut list = List::named("kicad_pcb")?
             .with(pair("version", &BOARD_VERSION, ctx)?)
@@ -987,6 +1097,10 @@ impl ToSexpr for Board {
 
         for constraint in self.constraints.iter().filter(|c| !c.members.is_empty()) {
             list.push(constraint.to_sexpr(ctx)?);
+        }
+
+        for item in &self.invalid_items {
+            list.push(item.value.clone());
         }
 
         if !self.net_chains.is_empty() {
@@ -1240,13 +1354,14 @@ mod tests {
         assert!(board.footprints[0].embedded_files.files["b.step"].data.is_empty());
         written(&board);
 
-        // A footprint whose files cannot be read still loads, without them.
-        let board = decode(&format!(
+        // A footprint whose files cannot be read still loads, without them, leniently too.
+        let source = format!(
             "(kicad_pcb (version {BOARD_VERSION}) (generator pcbnew) {LAYERS} (footprint \"R\" \
              (layer \"F.Cu\") (embedded_files (file (type font)))))"
-        ))
-        .unwrap();
+        );
+        let board = Board::parse(&source).unwrap();
         assert!(board.embedded_files.is_empty());
+        assert_eq!(Board::parse_lenient(&source).unwrap(), board);
 
         // A footprint added with data of its own has it written with the board's files.
         let mut board = Board::new();
@@ -1264,6 +1379,97 @@ mod tests {
             text.contains("(embedded_files (file (name \"c.step\") (type model) (data |KLUy|)"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn lenient_keeps_unreadable_items() {
+        const UUID3: &str = "33333333-3333-3333-3333-333333333333";
+        let source = |version: u32| {
+            format!(
+                "(kicad_pcb (version {version}) (generator pcbnew) {LAYERS}
+                 (footprint \"R\" (layer \"F.Cu\") (uuid \"{UUID1}\") (pad \"1\" bogus))
+                 (segment (start 0 0) (end 1 0) (width 0.2) (layer \"F.Cu\") (net \"GND\") \
+                 (uuid \"{UUID2}\"))
+                 (gr_line (start 0 0) (bogus))
+                 (future_item 1 2)
+                 (group \"g\" (uuid \"44444444-4444-4444-4444-444444444444\") (members \"{UUID1}\" \
+                 \"{UUID3}\"))
+                 (net_chains (net_chain (name \"C\") (members (net \"GND\") (net \"VCC\")) \
+                 (terminal_pad \"{UUID3}\"))))"
+            )
+        };
+        let text = source(BOARD_VERSION);
+        assert!(Board::parse(&text).is_err());
+
+        let board = Board::parse_lenient(&text).unwrap();
+        assert_eq!((board.tracks.len(), board.footprints.len()), (1, 0));
+        let heads: Vec<_> = board
+            .invalid_items
+            .iter()
+            .map(|item| item.value.as_list().unwrap().head().unwrap().to_owned())
+            .collect();
+        assert_eq!(heads, ["footprint", "gr_line", "future_item"]);
+        assert!(board.invalid_items.iter().all(|item| item.location.is_some()));
+
+        // The group keeps the unreadable footprint but not what is missing. The net chain keeps
+        // everything, as the footprint may be what has the net and the pad.
+        assert_eq!(board.groups[0].members, [UUID1.parse().unwrap()]);
+        assert_eq!(board.net_chains[0].members, ["GND", "VCC"]);
+        assert_eq!(board.net_chains[0].terminal_pads.len(), 1);
+
+        // Nothing is lost by saving.
+        let written = board.to_kicad_string().unwrap();
+        let mut reread = Board::parse_lenient(&written).unwrap();
+        assert_eq!(reread.invalid_items.len(), 3);
+
+        for (ours, theirs) in reread.invalid_items.iter().zip(&board.invalid_items) {
+            assert_eq!(ours.value.to_string(), theirs.value.to_string());
+        }
+
+        reread.invalid_items = board.invalid_items.clone();
+        assert_eq!(reread, board);
+
+        // What an older version meant could be read differently in the current one.
+        let mut older = Board::parse_lenient(&source(20250101)).unwrap();
+        let error = older.to_kicad_string().unwrap_err().to_string();
+        assert!(error.contains("version 20250101"), "{error}");
+        older.invalid_items.clear();
+        assert!(older.to_kicad_string().is_ok());
+    }
+
+    #[test]
+    fn generators_with_unreadable_members_keep_their_layer() {
+        let source = |bad: &str| {
+            format!(
+                "(kicad_pcb (version {BOARD_VERSION}) (generator pcbnew) (layers (0 \"F.Cu\" \
+                 signal) (4 \"In1.Cu\" signal) (6 \"In2.Cu\" signal) (2 \"B.Cu\" signal)) \
+                 (segment (start 0 0) (end 1 0) (layer \"In1.Cu\") (net \"\") (uuid \"{UUID1}\")) \
+                 (segment (start 0 0) (end 1 0) (layer \"In1.Cu\") (net \"\") (uuid \"{UUID2}\") \
+                 {bad}) (generated (uuid \"66666666-6666-6666-6666-666666666666\") (type \
+                 tuning_pattern) (name \"t\") (layer \"F.Cu\") (members \"{UUID1}\" \"{UUID2}\")))"
+            )
+        };
+
+        let readable = Board::parse_lenient(&source("")).unwrap();
+        assert_eq!(readable.generators[0].layer, Layer::inner_copper(1).unwrap());
+
+        let unreadable = Board::parse_lenient(&source("(bogus)")).unwrap();
+        assert_eq!(unreadable.invalid_items.len(), 1);
+        assert_eq!(unreadable.generators[0].members.len(), 2);
+        assert_eq!(unreadable.generators[0].layer, Layer::F_CU);
+    }
+
+    #[test]
+    fn lenient_still_fails() {
+        for src in [
+            "(kicad_pcb".to_owned(),
+            "(kicad_pcb (version 20200101))".to_owned(),
+            format!("(kicad_pcb (version {}))", BOARD_VERSION + 1),
+            format!("(kicad_pcb (version {BOARD_VERSION}) stray)"),
+            format!("(kicad_pcb (version {BOARD_VERSION}) (layers (0 \"Bogus\" signal)))"),
+        ] {
+            assert!(Board::parse_lenient(&src).is_err(), "{src}");
+        }
     }
 
     #[test]
