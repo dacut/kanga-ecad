@@ -1,0 +1,15 @@
+[package]
+name = "kanga-scene-svg"
+description = "SVG images from kanga-scene drawings"
+keywords = ["eda", "graphics", "svg"]
+categories = ["graphics"]
+authors.workspace = true
+edition.workspace = true
+homepage.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[dependencies]
+kanga-scene.workspace = true
