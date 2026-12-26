@@ -68,7 +68,7 @@ pub use {
         SheetSide,
     },
     symbol::{
-        Mirror, Passthrough, PinRecords, PlacedSymbol, SYMBOL_FIELDS, SymbolInstance, SymbolPin,
+        Mirror, Passthrough, PlacedPin, PlacedSymbol, SYMBOL_FIELDS, SymbolInstance, SymbolPin,
     },
     text::{INTERSHEET_REFS_FIELD, Label, LabelKind, LabelShape, Table, TableCell, Text, TextBox},
 };

@@ -97,6 +97,7 @@ impl Drawing<'_> {
             [[x - size, y - size * slope], [x + size, y + size * slope]].map(point).to_vec()
         };
         let width = u32::try_from(self.options.lines.width.iu()).unwrap_or(0);
+        let width = self.options.lines.pen_width(width);
 
         let mut canvas = Canvas::default();
         let cross = Geometry::Lines(vec![line(1.0), line(-1.0)]);

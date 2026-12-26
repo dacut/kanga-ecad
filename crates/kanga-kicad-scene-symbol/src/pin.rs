@@ -111,7 +111,8 @@ pub(crate) fn pin_ends(pin: &Pin, placement: &Placement) -> [[i64; 2]; 2] {
 }
 
 fn draw_line(canvas: &mut Canvas, pin: &Pin, place: &Place, options: &DrawOptions) {
-    let width = place.line_width as u32;
+    // Unlike the lines, the text has no least width in KiCad.
+    let width = options.lines.pen_width(place.line_width as u32);
     let mut stroke = |geometry| canvas.stroke(SymbolLayer::Pin, width, Paint::Layer, geometry);
     let line = |points: &[Vector]| polyline(points, false);
 

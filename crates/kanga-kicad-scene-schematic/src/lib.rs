@@ -53,7 +53,10 @@ mod symbol;
 mod text;
 
 use {
-    crate::layer::{GRAPHIC_LAYERS, RULE_AREA_LAYERS},
+    crate::{
+        label::LabelPages,
+        layer::{GRAPHIC_LAYERS, RULE_AREA_LAYERS},
+    },
     kanga_image_header::Header,
     kanga_kicad_common::{Point as KicadPoint, SchCoord, Uuid},
     kanga_kicad_connectivity::{Connectivity, NetKind},
@@ -64,6 +67,7 @@ use {
     kanga_scene::{
         Geometry, Image as SceneImage, Item as SceneItem, ItemId, Scene, Shape as SceneShape,
     },
+    std::cell::OnceCell,
 };
 
 pub use {
@@ -76,16 +80,25 @@ pub use {
 /// if there is none, or if its file could not be read.
 ///
 /// Items have their UUIDs as IDs. The pins of symbols and sheets, the cells of tables, fields,
-/// and crosses over what is not to be fitted are items of their own, with the item they are part of as their parent. Those without a UUID
-/// have IDs made by [`SheetPart::id`].
+/// and crosses over what is not to be fitted are items of their own, with the item they are part of
+/// as their parent. Fields and crosses have IDs made by [`SheetPart::id`]. Other items that have no
+/// UUID in the file get one when the project is loaded, or, if they are the pins of symbols, from
+/// [`PlacedSymbol::placed_pins`](kanga_kicad_schematic::PlacedSymbol::placed_pins).
 pub fn sheet_scene(
     design: &Design<'_>,
     connectivity: &Connectivity,
     sheet: usize,
     options: &SheetOptions,
 ) -> Scene {
-    let mut drawing =
-        Drawing { design, connectivity, sheet, options, items: Vec::new(), images: Vec::new() };
+    let mut drawing = Drawing {
+        design,
+        connectivity,
+        sheet,
+        options,
+        label_pages: OnceCell::new(),
+        items: Vec::new(),
+        images: Vec::new(),
+    };
     if let Some(schematic) = design.sheets.get(sheet).and_then(|sheet| sheet.schematic) {
         drawing.draw(&schematic.items);
     }
@@ -107,6 +120,10 @@ struct Drawing<'a> {
     sheet: usize,
 
     options: &'a SheetOptions,
+
+    /// Found when a label first needs it.
+    label_pages: OnceCell<LabelPages<'a>>,
+
     items: Vec<SceneItem>,
     images: Vec<SceneImage>,
 }

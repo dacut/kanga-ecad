@@ -8,8 +8,8 @@ use {
     kanga_kicad_scene_schematic::{
         SchematicLayer, SheetOptions, SheetPart, SheetReferences, sheet_scene,
     },
-    kanga_scene::{Geometry, ItemId, Point, Scene},
-    std::collections::BTreeSet,
+    kanga_scene::{Bounds, Geometry, ItemId, Point, Scene, Shape},
+    std::collections::{BTreeMap, BTreeSet},
 };
 
 /// The UUID in these files that ends in a number.
@@ -67,12 +67,26 @@ const CHILD: &str = r#"(kicad_sch (version 20261123) (generator "eeschema") (uui
 
 /// Draws a use of a sheet of the project above.
 fn draw(sheet: usize, options: &SheetOptions) -> Scene {
+    draw_files(ROOT, CHILD, sheet, options)
+}
+
+fn draw_files(root: &str, child: &str, sheet: usize, options: &SheetOptions) -> Scene {
+    draw_variant(root, child, sheet, options, None)
+}
+
+fn draw_variant(
+    root: &str,
+    child: &str,
+    sheet: usize,
+    options: &SheetOptions,
+    variant: Option<&str>,
+) -> Scene {
     let fill = |source: &str| {
         (1..=12).rev().fold(source.to_owned(), |text, number| {
             text.replace(&format!("U{number}"), &uuid(number).to_string())
         })
     };
-    let (root, child) = (fill(ROOT), fill(CHILD));
+    let (root, child) = (fill(root), fill(child));
     let files: MemoryFiles = [
         ("test.kicad_pro", "{}"),
         ("test.kicad_sch", root.as_str()),
@@ -81,7 +95,9 @@ fn draw(sheet: usize, options: &SheetOptions) -> Scene {
     .into_iter()
     .collect();
     let project = Project::load(&files, "test.kicad_pro", &LoadOptions::default()).unwrap();
-    let design = Design::new(&project, &DesignOptions::default());
+    let mut design_options = DesignOptions::default();
+    design_options.variant = variant.map(str::to_owned);
+    let design = Design::new(&project, &design_options);
     sheet_scene(&design, &Connectivity::new(&design), sheet, options)
 }
 
@@ -103,7 +119,8 @@ fn items_and_parents() {
         // The symbol, its pins, the cross over it, and its visible field.
         (id(6), None),
         (id(7), Some(id(6))),
-        part(SheetPart::Pin(1), 6),
+        // This has no UUID in the file.
+        (items[6].0, Some(id(6))),
         part(SheetPart::Cross, 6),
         part(SheetPart::Field(0), 6),
         (id(8), None),
@@ -119,7 +136,7 @@ fn items_and_parents() {
 #[test]
 fn part_ids() {
     let parent = uuid(6);
-    let ids = [SheetPart::Field(0), SheetPart::Field(1), SheetPart::Pin(0)].map(|p| p.id(parent));
+    let ids = [SheetPart::Field(0), SheetPart::Field(1), SheetPart::Cross].map(|p| p.id(parent));
     assert!(ids[0] != ids[1] && ids[0] != ids[2] && ids[1] != ids[2]);
     assert_ne!(ids[0], SheetPart::Field(0).id(uuid(8)));
     // These may be kept by others, so they must stay as they are.
@@ -193,7 +210,119 @@ fn child_sheets() {
 #[test]
 fn thinnest_lines() {
     let mut options = SheetOptions::default();
-    options.lines.min_width = SchCoord(2000);
-    let scene = draw(0, &options);
-    assert_eq!(scene.items[1].shapes[0].stroke.as_ref().unwrap().width, 2000);
+    options.lines.min_width = SchCoord(3000);
+    let mark = "(no_connect (at 1 1) (uuid \"00000000-0000-0000-0000-0000000000aa\"))";
+    let text = "(text \"T\" (at 0 0 0) (effects (font (size 1.27 1.27))))";
+    let root = ROOT
+        .replace("(junction ", &format!("{mark} (junction "))
+        .replace("(symbol \"R_1_1\"", &format!("(symbol \"R_1_1\" {text}"));
+    let scene = draw_files(&root, CHILD, 0, &options);
+
+    let mut counts = BTreeMap::new();
+    for shape in scene.items.iter().flat_map(|item| &item.shapes) {
+        let layer = SchematicLayer::ALL[shape.layer as usize];
+        // KiCad has no least width for the numbers of pins.
+        if let Some(stroke) = &shape.stroke
+            && layer != SchematicLayer::PinNumber
+        {
+            assert!(stroke.width >= 3000, "{layer:?}: {}", stroke.width);
+            *counts.entry(shape.layer).or_insert(0) += 1;
+        }
+    }
+    for layer in [
+        SchematicLayer::NoConnect,
+        SchematicLayer::Wire,
+        SchematicLayer::Pin,
+        SchematicLayer::SymbolOutline,
+        SchematicLayer::Reference,
+    ] {
+        assert!(counts.contains_key(&(layer as u32)), "{layer:?}");
+    }
+}
+
+/// Everything can be told apart, and found in the nets, even if the file has no UUIDs for it.
+#[test]
+fn missing_uuids() {
+    let table = r#"(table (column_count 2) (border (external yes) (header yes))
+        (separators (rows yes) (cols yes)) (column_widths 10 10) (row_heights 5)
+        (cells
+            (table_cell "A" (at 0 0 0) (size 10 5) (margins 1 1 1 1) (span 1 1)
+                (fill (type none)) (effects (font (size 1.27 1.27))))
+            (table_cell "B" (at 10 0 0) (size 10 5) (margins 1 1 1 1) (span 1 1)
+                (fill (type none)) (effects (font (size 1.27 1.27))))))"#;
+    let pin = r#"(pin "B" input (at 100 107 180) (effects (font (size 1.27 1.27))))"#;
+    let mut root = ROOT
+        .replace("(junction ", &format!("{table} (junction "))
+        .replace("(pin \"A\" input", &format!("{pin} (pin \"A\" input"));
+    for number in [2, 3, 4, 5, 7, 9] {
+        root = root.replace(&format!("(uuid \"U{number}\")"), "");
+    }
+
+    let scene = draw_files(&root, CHILD, 0, &SheetOptions::default());
+    let ids: BTreeSet<[u8; 16]> = scene.items.iter().map(|item| item.id.0).collect();
+    assert_eq!(ids.len(), scene.items.len());
+    assert!(!ids.contains(&ItemId::NONE.0));
+    // The table, its cells, and another pin of the sheet, besides what there was.
+    assert_eq!(scene.items.len(), draw(0, &SheetOptions::default()).items.len() + 4);
+    let again = draw_files(&root, CHILD, 0, &SheetOptions::default());
+    assert_eq!(scene, again);
+}
+
+/// Labels that refer to themselves come to an end.
+#[test]
+fn labels_that_refer_to_themselves() {
+    let sheet_references = Some(SheetReferences::default());
+    let options = SheetOptions { sheet_references, ..SheetOptions::default() };
+    for text in ["A${INTERSHEET_REFS}", "${Own}"] {
+        let own = format!("(property \"Own\" \"{text}\" (at 0 0 0) (hide yes)) (uuid \"U5\")");
+        let root = ROOT.replace("BUS${#}", text).replace("(uuid \"U5\")", &own);
+        let scene = draw_files(&root, CHILD, 0, &options);
+        assert!(scene.items.iter().any(|item| item.parent == Some(id(5))), "{text}");
+    }
+}
+
+/// Unit 0 stands for all.
+#[test]
+fn unit_zero() {
+    let normal = draw(0, &SheetOptions::default());
+    let zero =
+        draw_files(&ROOT.replace("(unit 1)", "(unit 0)"), CHILD, 0, &SheetOptions::default());
+    let shapes = |scene: &Scene| scene.items.iter().map(|item| item.shapes.len()).sum::<usize>();
+    assert_eq!(shapes(&normal), shapes(&zero));
+}
+
+/// The pins of a variant's definition may be in another order.
+#[test]
+fn replaced_definitions() {
+    let start = ROOT.find("(symbol \"Test:R\"").unwrap();
+    let end = ROOT.find("    (junction").unwrap();
+    let definition = ROOT[start..end].trim_end().strip_suffix(')').unwrap();
+    let pins = definition.find("(pin passive line (at 0 3.81").unwrap();
+    let second = definition.find("(pin passive line (at 0 -3.81").unwrap();
+    let (first_pin, second_pin) = (&definition[pins..second], &definition[second..]);
+    let second_pin = second_pin.strip_suffix("))").unwrap();
+    let swapped = format!("{}{second_pin} {first_pin}))", &definition[..pins]);
+    let swapped = swapped.replace("Test:R", "Test:S").replace("\"R_", "\"S_");
+    // Both pins have the same number, so that only their places tell them apart.
+    let same = |text: &str| text.replace("(number \"2\"", "(number \"1\"");
+
+    let root =
+        format!("{}{} {}){}", &ROOT[..start], same(definition), same(&swapped), &ROOT[end - 1..]);
+    let root = root
+        .replace("(pin \"2\")", "(pin \"1\" (uuid \"U3\"))")
+        .replace("(uuid \"U3\"))\n    (wire", ")\n    (wire");
+    let variant = r#"(unit 1) (variant (name "Lite") (symbol_override "Test:S"))))))"#;
+    let replaced = root.replacen("(unit 1)))))", variant, 1);
+    assert_ne!(root, replaced);
+
+    let places = |root: &str, variant: Option<&str>| {
+        let scene = draw_variant(root, CHILD, 0, &SheetOptions::default(), variant);
+        [id(7), id(3)].map(|pin| {
+            let item = scene.items.iter().find(|item| item.id == pin).unwrap();
+            item.shapes.iter().filter_map(Shape::bounds).reduce(Bounds::union).unwrap()
+        })
+    };
+    let usual = places(&replaced, None);
+    assert!(usual[0].bottom < usual[1].top);
+    assert_eq!(places(&replaced, Some("Lite")), usual);
 }

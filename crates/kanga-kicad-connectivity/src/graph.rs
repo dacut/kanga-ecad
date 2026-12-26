@@ -9,7 +9,7 @@ use {
         names::{PinNameFact, PinNameReference, escape_net_name, pin_net_name, uuid_hash},
     },
     kanga_kicad_common::{Uuid, sort_leniently, str_num_cmp},
-    kanga_kicad_design::Design,
+    kanga_kicad_design::{Design, is_label_operating_point},
     kanga_kicad_schematic::LabelKind,
     kanga_kicad_symbol::{PinType, Power, unescape},
     std::{
@@ -635,7 +635,7 @@ fn sheet_sources(
                 };
 
                 let claim = priority.map(|priority| {
-                    let name = label_name(design, sheet, &item.text);
+                    let name = label_name(design, sheet, &item.text, &item.fields);
                     let mut claim = claim(priority, item.id, name.clone(), name);
 
                     if priority == Priority::HierLabel {
@@ -650,7 +650,7 @@ fn sheet_sources(
             }
             Kind::SheetPin => {
                 let child = item.sheet.and_then(|uuid| children[sheet].get(&uuid).copied());
-                let name = label_name(design, child.unwrap_or(sheet), &item.text);
+                let name = label_name(design, child.unwrap_or(sheet), &item.text, &[]);
                 let claim = Claim {
                     output_shape: item.output_shape,
                     port_sheet: child,
@@ -674,12 +674,26 @@ fn sheet_sources(
     sources
 }
 
-/// A label's name: its text with variables resolved, escaped for nets.
-fn label_name(design: &Design<'_>, sheet: usize, text: &str) -> String {
+/// A label's name: its text with variables resolved, including those for its fields, escaped for
+/// nets.
+fn label_name(
+    design: &Design<'_>,
+    sheet: usize,
+    text: &str,
+    fields: &[(String, String)],
+) -> String {
     let text = unescape(text);
 
     let shown = if text.contains("${") || text.contains("@{") {
-        design.resolve_sheet_text(sheet, &text)
+        design.resolve_sheet_text_with(sheet, &text, |name| match name {
+            // These depend on the net, which the label's name is needed to find.
+            "NET_NAME" | "SHORT_NET_NAME" | "NET_CLASS" => Some(String::new()),
+            name if is_label_operating_point(name) => Some(String::new()),
+            name => {
+                let (_, value) = fields.iter().find(|(field, _)| field == name)?;
+                Some(unescape(value))
+            }
+        })
     } else {
         text
     };

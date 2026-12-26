@@ -117,6 +117,12 @@ impl Unit {
     pub fn new(unit: u32, body_style: u32) -> Self {
         Self { unit, body_style, display_name: None, items: Vec::new() }
     }
+
+    /// Whether this is drawn for a unit in a body style, of which 0 stands for all.
+    pub fn is_part_of(&self, unit: u32, body_style: u32) -> bool {
+        let matches = |own: u32, wanted: u32| own == 0 || wanted == 0 || own == wanted;
+        matches(self.unit, unit) && matches(self.body_style, body_style)
+    }
 }
 
 /// A symbol definition, as found in a symbol library or the `(lib_symbols ...)` section of a

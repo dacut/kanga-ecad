@@ -95,7 +95,8 @@ impl Drawing<'_> {
             canvas.shape(SchematicLayer::Graphic, Some(stroke), None, line);
         };
 
-        // The line below the first row is that of the border, if there is one.
+        // The first row has the lines of the border, if it is a header, including those between its
+        // columns, even if there are none in the rest of the table.
         let stroke = |row: usize, separators: bool| {
             if row == 0 && table.header_border {
                 Some(&table.border_stroke)
@@ -138,7 +139,8 @@ impl Drawing<'_> {
         }
     }
 
-    /// The style a field is drawn in, which has thinner lines than other text if it is small.
+    /// The style a field is drawn in, which has thinner lines than other text if it is small. As
+    /// in KiCad, that goes before the least width of lines.
     pub(crate) fn field_style(&self, field: &Property, angle: Angle) -> TextStyle {
         let mut style = self.options.text_style(&field.effects, angle);
         let size = field.effects.font.size;

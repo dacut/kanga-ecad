@@ -166,7 +166,8 @@ pub fn symbol_scene(
 }
 
 /// Draws one unit of a symbol where it is placed on a sheet, without its fields. Text and pins'
-/// names and numbers stay readable, however the symbol is turned.
+/// names and numbers stay readable, however the symbol is turned. A unit or body style of 0 stands
+/// for all of them.
 ///
 /// The parts are in the order of the symbol's definition, including those without shapes. The
 /// layers are [`SymbolLayer`]s.
@@ -180,7 +181,7 @@ pub fn placed_symbol(
     let mut parts = Vec::new();
 
     for (unit_index, part) in (0..).zip(&symbol.units) {
-        if ![0, unit].contains(&part.unit) || ![0, body_style].contains(&part.body_style) {
+        if !part.is_part_of(unit, body_style) {
             continue;
         }
 
@@ -230,7 +231,7 @@ impl SymbolBounds {
         };
 
         for part in &symbol.units {
-            if ![0, unit].contains(&part.unit) || ![0, body_style].contains(&part.body_style) {
+            if !part.is_part_of(unit, body_style) {
                 continue;
             }
 

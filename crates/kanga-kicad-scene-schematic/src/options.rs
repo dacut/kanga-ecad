@@ -189,11 +189,10 @@ impl NetStyle {
     pub fn from_project_file(file: &ProjectFile) -> Self {
         let default = Self::default();
         let classes = file.json.pointer(&["net_settings", "classes"]);
-        let classes = classes.and_then(|classes| classes.as_array()).into_iter().flatten();
+        let mut classes = classes.and_then(|classes| classes.as_array()).into_iter().flatten();
         let named_default = |name: Option<&str>| name == Some("Default");
-        let Some(class) = classes
-            .into_iter()
-            .find(|class| named_default(class.get("name").and_then(|name| name.as_str())))
+        let Some(class) =
+            classes.find(|class| named_default(class.get("name").and_then(|name| name.as_str())))
         else {
             return default;
         };

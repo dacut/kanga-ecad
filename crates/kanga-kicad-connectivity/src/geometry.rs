@@ -2,11 +2,11 @@
 //! (KiCad's `ExtractScreenFacts` and `BuildScreenIslands`).
 
 use {
-    kanga_kicad_common::{Point, Uuid},
+    kanga_kicad_common::{Point, Property, Uuid},
     kanga_kicad_design::Design,
-    kanga_kicad_schematic::{Item, LabelKind, LabelShape, LineKind, PinRecords, PlacedSymbol},
+    kanga_kicad_schematic::{Item, LabelKind, LabelShape, LineKind, PlacedPin, PlacedSymbol},
     kanga_kicad_symbol::{Pin, PinType, Symbol},
-    std::collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    std::collections::{BTreeMap, BTreeSet, HashMap},
 };
 
 /// A position in KiCad's internal units.
@@ -90,6 +90,9 @@ pub(crate) struct ItemFact {
     /// A label's or sheet pin's text, as written.
     pub text: String,
 
+    /// The names and values of a label's fields, as written, if its text may refer to them.
+    pub fields: Vec<(String, String)>,
+
     /// Whether a sheet pin's shape is `output`.
     pub output_shape: bool,
 }
@@ -130,29 +133,23 @@ pub(crate) fn sheet_islands(design: &Design<'_>, sheet: usize) -> SheetIslands {
     let mut symbols =
         design.symbols.iter().enumerate().filter(|(_, s)| s.sheet == sheet).map(|(i, _)| i);
 
-    // UUIDs made up for items the file does not record them for.
-    let mut made_up = MadeUp::default();
     let mut items = Vec::new();
-    let base = schematic.uuid;
 
-    for (at, item) in schematic.items.iter().enumerate() {
-        let mut id = |uuid: Uuid, part: usize| made_up.item(uuid, base, at, part);
-
+    for item in &schematic.items {
         match item {
             Item::Symbol(placed) => {
                 if let Some(index) = symbols.next() {
-                    let placed_id = id(placed.uuid, 0);
-                    pin_items(design, index, placed, placed_id, &mut made_up, &mut items);
+                    pin_items(design, index, placed, &mut items);
                 }
             }
             Item::Sheet(box_) => {
-                for (part, pin) in box_.pins.iter().enumerate() {
+                for pin in &box_.pins {
                     items.push(ItemFact {
                         ports: vec![(position(pin.position), Contact::Anchor)],
                         sheet: Some(box_.uuid),
                         text: pin.name.clone(),
                         output_shape: pin.shape == LabelShape::Output,
-                        ..fact(id(pin.uuid, part + 1), Kind::SheetPin)
+                        ..fact(pin.uuid, Kind::SheetPin)
                     });
                 }
             }
@@ -167,7 +164,7 @@ pub(crate) fn sheet_islands(design: &Design<'_>, sheet: usize) -> SheetIslands {
                 items.push(ItemFact {
                     ports: vec![(start, contact), (end, contact)],
                     segment: Some((start, end)),
-                    ..fact(id(line.uuid, 0), kind)
+                    ..fact(line.uuid, kind)
                 });
             }
             Item::BusEntry(entry) => {
@@ -176,21 +173,25 @@ pub(crate) fn sheet_islands(design: &Design<'_>, sheet: usize) -> SheetIslands {
 
                 items.push(ItemFact {
                     ports: vec![(start, Contact::Entry), (end, Contact::Entry)],
-                    ..fact(id(entry.uuid, 0), Kind::BusEntry)
+                    ..fact(entry.uuid, Kind::BusEntry)
                 });
             }
             Item::Junction(junction) => items.push(ItemFact {
                 ports: vec![(position(junction.position), Contact::Anchor)],
-                ..fact(id(junction.uuid, 0), Kind::Junction)
+                ..fact(junction.uuid, Kind::Junction)
             }),
             Item::NoConnect(mark) => items.push(ItemFact {
                 ports: vec![(position(mark.position), Contact::Anchor)],
-                ..fact(id(mark.uuid, 0), Kind::NoConnect)
+                ..fact(mark.uuid, Kind::NoConnect)
             }),
             Item::Label(label) => items.push(ItemFact {
                 ports: vec![(position(label.position), Contact::Anchor)],
                 text: label.text.clone(),
-                ..fact(id(label.uuid, 0), Kind::Label(label.kind))
+                fields: match label.text.contains("${") {
+                    true => label.properties.iter().map(name_and_value).collect(),
+                    false => Vec::new(),
+                },
+                ..fact(label.uuid, Kind::Label(label.kind))
             }),
             _ => {}
         }
@@ -212,8 +213,13 @@ fn fact(id: Uuid, kind: Kind) -> ItemFact {
         pins: Vec::new(),
         jumpered: Vec::new(),
         text: String::new(),
+        fields: Vec::new(),
         output_shape: false,
     }
+}
+
+fn name_and_value(field: &Property) -> (String, String) {
+    (field.name.clone(), field.value.clone())
 }
 
 fn position(point: Point) -> Position {
@@ -222,38 +228,24 @@ fn position(point: Point) -> Position {
 
 /// The pins of symbol use `index`, grouped as KiCad groups them: pins with the same number at
 /// the same place (or anywhere, for symbols whose duplicate numbers are jumpers) are one item.
-fn pin_items(
-    design: &Design<'_>,
-    index: usize,
-    placed: &PlacedSymbol,
-    placed_id: Uuid,
-    made_up: &mut MadeUp,
-    items: &mut Vec<ItemFact>,
-) {
+fn pin_items(design: &Design<'_>, index: usize, placed: &PlacedSymbol, items: &mut Vec<ItemFact>) {
     let use_ = &design.symbols[index];
     let Some(lib) = use_.lib_symbol else { return };
     let placement = placed.placement();
     let unit = use_.unit;
 
-    let mut records = PinRecords::new(placed);
-    let mut taken: HashMap<&str, usize> = HashMap::new();
     let mut groups: HashMap<(String, Position), usize> = HashMap::new();
     let mut numbers: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     let join_apart = lib.duplicate_pin_numbers_are_jumpers;
     let start = items.len();
 
-    for (pin_unit, pin) in library_pins(lib, placed.body_style) {
+    for placed_pin in placed.placed_pins(lib) {
+        let PlacedPin { part, pin, uuid: id, alternate } = placed_pin;
         // Only pins of the unit this use shows.
-        if pin_unit != 0 && unit != 0 && i64::from(pin_unit) != i64::from(unit) {
+        if part.unit != 0 && unit != 0 && i64::from(part.unit) != i64::from(unit) {
             continue;
         }
 
-        let seen = taken.entry(pin.number.as_str()).or_default();
-        let record = records.next(&pin.number);
-        let alternate = record.and_then(|r| r.alternate.as_deref()).filter(|a| !a.is_empty());
-        *seen += 1;
-        let id = record.map(|r| r.uuid).filter(|id| !id.is_nil());
-        let id = id.unwrap_or_else(|| made_up.pin(placed_id, &pin.number, *seen));
         let [x, y] = placement.place(pin.position);
         let place = (x, y);
         let pin_type = effective_type(pin, alternate);
@@ -330,70 +322,10 @@ pub(crate) fn effective_type(pin: &Pin, alternate: Option<&str>) -> PinType {
 pub(crate) fn library_pins(lib: &Symbol, body_style: i32) -> impl Iterator<Item = (u32, &Pin)> {
     lib.units
         .iter()
-        .filter(move |unit| {
-            unit.body_style == 0 || i64::from(unit.body_style) == i64::from(body_style)
-        })
+        .filter(move |unit| unit.is_part_of(0, u32::try_from(body_style).unwrap_or(0)))
         .flat_map(|unit| {
             unit.items.iter().filter_map(|item| item.as_pin()).map(move |pin| (unit.unit, pin))
         })
-}
-
-/// UUIDs made up for items and pins a schematic does not record them for (KiCad gives them
-/// random ones).
-///
-/// They are version 8 UUIDs, which KiCad never writes (its own are version 4, or legacy
-/// timestamps), so they cannot be mistaken for the file's; one already made up is increased until
-/// it is new.
-#[derive(Default)]
-struct MadeUp {
-    seen: HashSet<Uuid>,
-}
-
-impl MadeUp {
-    /// A stable UUID for occurrence `occurrence` of pin `number` of the symbol `symbol`.
-    fn pin(&mut self, symbol: Uuid, number: &str, occurrence: usize) -> Uuid {
-        self.derive(symbol, number.bytes().chain(occurrence.to_le_bytes()))
-    }
-
-    /// `uuid`, or, if it is not recorded ([`Uuid::NIL`]), a stable UUID for part `part` (0 for
-    /// the item itself) of item `index` of the schematic whose UUID is `schematic`.
-    fn item(&mut self, uuid: Uuid, schematic: Uuid, index: usize, part: usize) -> Uuid {
-        if uuid.is_nil() {
-            self.derive(schematic, index.to_le_bytes().into_iter().chain(part.to_le_bytes()))
-        } else {
-            uuid
-        }
-    }
-
-    /// A new version 8 UUID from `base` and a hash of `key`.
-    fn derive(&mut self, base: Uuid, key: impl IntoIterator<Item = u8>) -> Uuid {
-        let mut bytes = base.0;
-        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-
-        for byte in key {
-            hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
-        }
-
-        for (slot, byte) in bytes[8..].iter_mut().zip(hash.to_le_bytes()) {
-            *slot ^= byte;
-        }
-
-        let mut id = version_8(Uuid(bytes));
-
-        while !self.seen.insert(id) {
-            id.increment();
-            id = version_8(id);
-        }
-
-        id
-    }
-}
-
-/// `uuid` marked as a version 8 (custom) UUID.
-fn version_8(mut uuid: Uuid) -> Uuid {
-    uuid.0[6] = (uuid.0[6] & 0x0f) | 0x80;
-    uuid.0[8] = (uuid.0[8] & 0x3f) | 0x80;
-    uuid
 }
 
 /// Whether `point` lies on the segment `a`–`b` (KiCad's `SEG::Contains`: within a squared
@@ -585,21 +517,6 @@ impl UnionFind {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn made_up_pin_uuids() {
-        let mut made_up = MadeUp::default();
-        let symbol = Uuid([0x11; 16]);
-        let first = made_up.pin(symbol, "1", 1);
-
-        assert_eq!((first.0[6] >> 4, first.0[8] >> 6), (8, 0b10));
-        assert_ne!(made_up.pin(symbol, "2", 1), first);
-
-        // The same pin of a symbol with the same UUID gets a new one.
-        let again = made_up.pin(symbol, "1", 1);
-        assert_ne!(again, first);
-        assert_eq!((again.0[6] >> 4, again.0[8] >> 6), (8, 0b10));
-    }
 
     #[test]
     fn segments() {

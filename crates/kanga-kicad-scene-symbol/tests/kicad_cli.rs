@@ -432,6 +432,9 @@ fn text_matches() {
                             )
                         })
                         .collect();
+                    // Small ones have thinner lines.
+                    let small = fields.replace("(size 1.27 1.27)", "(size 0.5 0.4)");
+                    bodies.push(format!("{small} (symbol \"NAME_1_1\")"));
                     bodies.push(format!("{fields} (symbol \"NAME_1_1\")"));
                 }
             }

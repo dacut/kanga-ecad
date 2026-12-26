@@ -339,6 +339,34 @@ fn labels_match() {
 }
 
 #[test]
+fn label_variables_match() {
+    // The last field is escaped, so that it shows the variable itself.
+    let fields = [("Page", "p${#}"), ("Again", "${Page}${Page}"), ("Escaped", r"\\${#}")];
+    let texts =
+        ["${Page}", "${Again}", "${Escaped}", "x${OP}", "${OP:out}", "${OP:1}", "${OP.2mV}"];
+    let mut items = vec!["(lib_symbols)".to_owned()];
+    for (index, text) in texts.into_iter().enumerate() {
+        let y = 30 + 20 * index;
+        let fields: String = fields
+            .into_iter()
+            .enumerate()
+            .map(|(index, (name, value))| {
+                let y = y + 3 * index + 3;
+                format!("(property \"{name}\" \"{value}\" (at 30 {y} 0) (effects {FONT}))")
+            })
+            .collect();
+        for (kind, x) in [("label", 30), ("global_label (shape input)", 90)] {
+            let (kind, shape) = kind.split_once(' ').unwrap_or((kind, ""));
+            let fields = fields.replace("(at 30", &format!("(at {x}"));
+            items.push(format!(
+                "({kind} \"{text}\" {shape} (at {x} {y} 0) (effects {FONT} (justify left)) UUID {fields})"
+            ));
+        }
+    }
+    compare_items("label-variables", "", &items);
+}
+
+#[test]
 fn wires_match() {
     let mut items = vec!["(lib_symbols)".to_owned()];
     let styles = ["default", "solid", "dash", "dot", "dash_dot", "dash_dot_dot"];
@@ -510,6 +538,8 @@ fn sheets_match() {
 }
 
 /// Definitions of a resistor, and of a power symbol that is only for its own sheet.
+/// Text with variables is unescaped twice, as KiCad does. Without them, only its plots do that, so
+/// that is not here.
 const DEFINITIONS: &str = r##"(lib_symbols
     (symbol "Test:R" (pin_numbers (hide yes)) (pin_names (offset 0)) (exclude_from_sim no)
         (in_bom yes) (on_board yes)
@@ -518,7 +548,7 @@ const DEFINITIONS: &str = r##"(lib_symbols
         (symbol "R_0_1"
             (rectangle (start -1 -2.5) (end 1.5 2.5) (stroke (width 0.254) (type default))
                 (fill (type background)))
-            (text "${REFERENCE}" (at 0 0 0) (effects (font (size 1 1)))))
+            (text "{brace}slash} ${REFERENCE}" (at 0 0 0) (effects (font (size 1 1)))))
         (symbol "R_1_1"
             (pin passive line (at 0 3.81 270) (length 1.27)
                 (name "A" (effects (font (size 1.27 1.27))))

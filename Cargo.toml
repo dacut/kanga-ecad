@@ -31,12 +31,15 @@ kanga-kicad-netlist = { path = "crates/kanga-kicad-netlist", version = "0.1.0" }
 kanga-image-header = { path = "crates/kanga-image-header", version = "0.1.0" }
 kanga-stroke-font = { path = "crates/kanga-stroke-font", version = "0.1.0" }
 kanga-scene = { path = "crates/kanga-scene", version = "0.1.0" }
-kanga-kicad-cli = { path = "crates/kanga-kicad-cli", version = "0.1.0" }
-kanga-kicad-scene-compare = { path = "crates/kanga-kicad-scene-compare", version = "0.1.0" }
 kanga-kicad-scene-schematic = { path = "crates/kanga-kicad-scene-schematic", version = "0.1.0" }
 kanga-kicad-scene-shape = { path = "crates/kanga-kicad-scene-shape", version = "0.1.0" }
 kanga-kicad-scene-symbol = { path = "crates/kanga-kicad-scene-symbol", version = "0.1.0" }
 kanga-scene-svg = { path = "crates/kanga-scene-svg", version = "0.1.0" }
+
+# These are only for tests and not published. Without a version, Cargo leaves them out of the
+# published manifests of the crates that use them.
+kanga-kicad-cli = { path = "crates/kanga-kicad-cli" }
+kanga-kicad-scene-compare = { path = "crates/kanga-kicad-scene-compare" }
 
 # Third-party crates.
 base64 = { version = "0.22.1", default-features = false, features = ["std"] }

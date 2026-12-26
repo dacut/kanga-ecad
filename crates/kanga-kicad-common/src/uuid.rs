@@ -40,6 +40,25 @@ impl Uuid {
         bytes[12..].copy_from_slice(&timestamp.to_be_bytes());
         Self(bytes)
     }
+
+    /// Makes up a UUID for something that has none, given what it is part of (`self`) and a key
+    /// that tells it apart from the other parts. The same input always gives the same UUID.
+    ///
+    /// It is of version 8, for private use, which KiCad never writes, so it cannot be mistaken for
+    /// one from a file.
+    pub fn derive(self, key: impl IntoIterator<Item = u8>) -> Self {
+        // FNV-1a, which is simple, and good enough for the few things that need this.
+        let mut hash = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d_u128;
+        for byte in self.0.into_iter().chain(key) {
+            hash ^= u128::from(byte);
+            hash = hash.wrapping_mul(0x0000_0000_0100_0000_0000_0000_0000_013b);
+        }
+
+        let mut bytes = hash.to_be_bytes();
+        bytes[6] = bytes[6] & 0x0f | 0x80;
+        bytes[8] = bytes[8] & 0x3f | 0x80;
+        Self(bytes)
+    }
 }
 
 /// Parses a UUID the way KiCad's `KIID` constructor does:

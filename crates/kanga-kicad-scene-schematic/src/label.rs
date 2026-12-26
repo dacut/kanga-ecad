@@ -1,8 +1,9 @@
 //! Labels, and the pins of sheets.
 
 use {
-    crate::{Drawing, SchematicLayer, SheetPart, position, text::with_name, vector},
+    crate::{Drawing, SchematicLayer, position, text::with_name, vector},
     kanga_kicad_common::{Angle, HorizontalAlign, Property, SchCoord, TextEffects, Uuid},
+    kanga_kicad_design::is_label_operating_point,
     kanga_kicad_scene_shape::{Canvas, draw_text, paint, point, polyline, text_bounds, text_style},
     kanga_kicad_schematic::{
         INTERSHEET_REFS_FIELD, Item, Label, LabelKind, LabelShape, SheetPin, SheetSide,
@@ -10,7 +11,7 @@ use {
     kanga_kicad_symbol::unescape,
     kanga_scene::{Bounds, Geometry, ItemId, Shape},
     kanga_stroke_font::text_box,
-    std::collections::BTreeSet,
+    std::collections::{BTreeSet, HashMap},
 };
 
 /// The size of the shapes of directive labels.
@@ -84,7 +85,11 @@ struct Flag<'a> {
     id: Uuid,
 }
 
-impl Drawing<'_> {
+/// The pages that global labels are on, by their text: their numbers in the order of the design, and
+/// what they are called.
+pub(crate) type LabelPages<'a> = HashMap<String, BTreeSet<(usize, &'a str)>>;
+
+impl<'a> Drawing<'a> {
     pub(crate) fn label(&mut self, label: &Label) {
         let layer = match label.kind {
             LabelKind::Local => SchematicLayer::LocalLabel,
@@ -97,7 +102,7 @@ impl Drawing<'_> {
             layer,
             shape: label.shape,
             pin_length: label.pin_length.to_i64(),
-            text: self.label_text(self.sheet, label),
+            text: self.label_text(label),
             position: position(label.position),
             side: Side::new(label.angle, &label.effects),
             effects: &label.effects,
@@ -164,36 +169,44 @@ impl Drawing<'_> {
         self.field(label.uuid, (index, &field), layer, &text, offset, false);
     }
 
-    /// A label's text as it is shown on a use of a sheet.
-    fn label_text(&self, sheet: usize, label: &Label) -> String {
-        self.label_variables(sheet, label, &unescape(&label.text), 0)
+    /// A label's text as it is shown.
+    fn label_text(&self, label: &Label) -> String {
+        self.label_variables(self.sheet, label, &unescape(&label.text), &|| self.pages_of(label))
+    }
+
+    /// The text by which global labels on uses of sheets are matched: the one they show, but
+    /// without the pages, which depend on it.
+    fn matched_text(&self, sheet: usize, label: &Label) -> String {
+        self.label_variables(sheet, label, &unescape(&label.text), &|| "?".to_owned())
     }
 
     fn label_field_text(&self, label: &Label, field: &Property) -> String {
         let text = with_name(field, unescape(&field.value));
-        self.label_variables(self.sheet, label, &text, 0)
+        self.label_variables(self.sheet, label, &text, &|| self.pages_of(label))
     }
 
-    fn label_variables(&self, sheet: usize, label: &Label, text: &str, depth: usize) -> String {
-        /// How many fields can refer to each other.
-        const MAX_DEPTH: usize = 8;
-
+    /// Resolves the variables in the text of a label, or of one of its fields, on a use of a sheet.
+    fn label_variables(
+        &self,
+        sheet: usize,
+        label: &Label,
+        text: &str,
+        pages: &dyn Fn() -> String,
+    ) -> String {
         if !text.contains("${") && !text.contains("@{") {
             return text.to_owned();
         }
 
         let net = || self.connectivity.net_of(sheet, label.uuid).map(|net| unescape(&net.name));
         self.design.resolve_sheet_text_with(sheet, text, |name| match name {
-            "INTERSHEET_REFS" if label.kind == LabelKind::Global => {
-                (depth < MAX_DEPTH).then(|| self.pages_of(sheet, label))
-            }
+            "INTERSHEET_REFS" if label.kind == LabelKind::Global => Some(pages()),
             "CONNECTION_TYPE"
                 if matches!(label.kind, LabelKind::Global | LabelKind::Hierarchical) =>
             {
                 Some(connection_type(label.shape).to_owned())
             }
             // There are no results of a simulation to show.
-            name if is_operating_point(name) => {
+            name if is_label_operating_point(name) => {
                 Some(if net().is_some() { "--" } else { "?" }.to_owned())
             }
             "NET_NAME" => Some(net().unwrap_or_default()),
@@ -203,38 +216,43 @@ impl Drawing<'_> {
             }
             "NET_CLASS" => Some(net().map_or_else(String::new, |_| "Default".to_owned())),
             _ => {
+                // Variables in this are resolved next, and those that are escaped are kept.
                 let field = label.properties.iter().find(|field| field.name == name)?;
-                let text = unescape(&field.value);
-                (depth < MAX_DEPTH).then(|| self.label_variables(sheet, label, &text, depth + 1))
+                Some(unescape(&field.value))
             }
         })
     }
 
     /// The pages that a global label is on.
-    fn pages_of(&self, sheet: usize, label: &Label) -> String {
+    fn pages_of(&self, label: &Label) -> String {
         let Some(options) = &self.options.sheet_references else { return String::new() };
-        let text = self.label_text(sheet, label);
-        let mut pages = BTreeSet::new();
+        let own_page = self.design.sheets[self.sheet].path.virtual_page;
+        let pages = self.label_pages.get_or_init(|| self.label_pages());
+        let pages = pages.get(&self.matched_text(self.sheet, label)).into_iter().flatten();
+        let pages = pages.filter(|(page, _)| options.own_page || *page != own_page);
 
-        for (index, other) in self.design.sheets.iter().enumerate() {
-            let items = other.schematic.into_iter().flat_map(|schematic| &schematic.items);
-            let mut labels = items.filter_map(|item| match item {
-                Item::Label(label) if label.kind == LabelKind::Global => Some(label),
-                _ => None,
-            });
-            if (options.own_page || index != sheet)
-                && labels.any(|label| self.label_text(index, label) == text)
-            {
-                pages.insert((other.path.virtual_page, other.path.page.as_str()));
-            }
-        }
-
-        let pages: Vec<&str> = pages.into_iter().map(|(_, page)| page).collect();
+        let pages: Vec<&str> = pages.map(|&(_, page)| page).collect();
         let list = match pages.as_slice() {
             [first, .., last] if options.short && pages.len() > 2 => format!("{first}..{last}"),
             pages => pages.join(","),
         };
         format!("{}{list}{}", options.prefix, options.suffix)
+    }
+
+    /// Finds the pages of all global labels in the design.
+    fn label_pages(&self) -> LabelPages<'a> {
+        let mut pages = LabelPages::new();
+        for (index, sheet) in self.design.sheets.iter().enumerate() {
+            let page = (sheet.path.virtual_page, sheet.path.page.as_str());
+            for item in sheet.schematic.into_iter().flat_map(|schematic| &schematic.items) {
+                if let Item::Label(label) = item
+                    && label.kind == LabelKind::Global
+                {
+                    pages.entry(self.matched_text(index, label)).or_default().insert(page);
+                }
+            }
+        }
+        pages
     }
 
     /// Adds a pin of a sheet, and gives the area it covers.
@@ -270,8 +288,7 @@ impl Drawing<'_> {
         };
 
         let shapes = self.flag(&flag);
-        let id = if pin.uuid.is_nil() { SheetPart::Pin(0).id(sheet) } else { ItemId(pin.uuid.0) };
-        self.push_part(id, Some(sheet), faded, shapes);
+        self.push_part(ItemId(pin.uuid.0), Some(sheet), faded, shapes);
         self.hierarchical_bounds(&flag)
     }
 
@@ -464,16 +481,6 @@ fn directive_outline(flag: &Flag<'_>) -> Vec<[i64; 2]> {
         }
         _ => Vec::new(),
     }
-}
-
-/// Whether a variable is for a result of a simulation: `OP`, with a precision and unit if wanted,
-/// as in `OP.3mV`.
-fn is_operating_point(name: &str) -> bool {
-    let Some(rest) = name.strip_prefix("OP") else { return false };
-    let mut rest = rest.chars();
-    rest.next();
-    let unit = rest.as_str().strip_prefix(|c: char| c.is_ascii_digit()).unwrap_or(rest.as_str());
-    unit.chars().all(|c| c.is_ascii_alphabetic())
 }
 
 fn connection_type(shape: LabelShape) -> &'static str {

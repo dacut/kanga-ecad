@@ -10,7 +10,7 @@ use {
         Atom, Context, DecodeError, EncodeError, Entry, FromSexpr, List, ListDecoder, ToSexpr,
         Value, pair,
     },
-    kanga_kicad_symbol::Placement,
+    kanga_kicad_symbol::{Pin, PinAlternate, Placement, Symbol, Unit},
     std::collections::{BTreeMap, HashMap, VecDeque},
 };
 
@@ -547,11 +547,68 @@ impl ToSexpr for PlacedSymbol {
     }
 }
 
+/// A pin of a symbol's definition, with what is recorded for it where the symbol is placed.
+#[derive(Clone, Copy, Debug)]
+pub struct PlacedPin<'a> {
+    /// The part of the definition that the pin is in.
+    pub part: &'a Unit,
+
+    /// The pin in the definition.
+    pub pin: &'a Pin,
+
+    /// The pin's UUID. If it is not recorded, this is made up, and always the same.
+    pub uuid: Uuid,
+
+    /// The selected alternate function, if any.
+    pub alternate: Option<&'a str>,
+}
+
+impl PlacedPin<'_> {
+    /// The alternate function in use, if one is selected that the pin has.
+    pub fn function(&self) -> Option<&PinAlternate> {
+        self.pin.alternates.get(self.alternate?)
+    }
+}
+
+impl PlacedSymbol {
+    /// The pins of this symbol's definition, of all units in the body style in use, in the order of
+    /// the definition.
+    ///
+    /// What is recorded for pins only has their number. Several can have the same, and are recorded
+    /// in this order.
+    pub fn placed_pins<'a>(&'a self, definition: &'a Symbol) -> Vec<PlacedPin<'a>> {
+        let mut records: HashMap<&str, VecDeque<&SymbolPin>> = HashMap::new();
+        for pin in &self.pins {
+            records.entry(&pin.number).or_default().push_back(pin);
+        }
+
+        let body_style = u32::try_from(self.body_style).unwrap_or(0);
+        let parts = definition.units.iter().filter(|part| part.is_part_of(0, body_style));
+        let pins =
+            parts.flat_map(|part| part.items.iter().filter_map(move |i| Some((part, i.as_pin()?))));
+
+        let mut seen: HashMap<&str, u32> = HashMap::new();
+        pins.map(|(part, pin)| {
+            let count = seen.entry(&pin.number).or_default();
+            *count += 1;
+            let record = records.get_mut(pin.number.as_str()).and_then(VecDeque::pop_front);
+            let uuid = record.map(|record| record.uuid).filter(|uuid| !uuid.is_nil());
+            let uuid = uuid.unwrap_or_else(|| {
+                self.uuid.derive(pin.number.bytes().chain([0]).chain(count.to_be_bytes()))
+            });
+            let alternate = record.and_then(|record| record.alternate.as_deref());
+            PlacedPin { part, pin, uuid, alternate: alternate.filter(|name| !name.is_empty()) }
+        })
+        .collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use {
         super::*,
         kanga_kicad_sexpr::{FileFormat, parse},
+        kanga_kicad_symbol::DrawItem,
     };
 
     const CTX: Context =
@@ -580,6 +637,28 @@ mod tests {
         assert_eq!(symbol.pins[1].alternate.as_deref(), Some("ALT"));
         assert!(symbol.instances[0].paths[0].variants["Lite"].dnp);
         assert_eq!(symbol.to_sexpr(&CTX).unwrap(), value);
+    }
+
+    #[test]
+    fn placed_pins() {
+        let mut definition = Symbol::new("Device:R");
+        for (unit, numbers) in [(1, ["1", "2"]), (2, ["1", "3"])] {
+            let mut part = Unit::new(unit, 0);
+            part.items.extend(numbers.map(|number| DrawItem::Pin(Pin::new("", number))));
+            definition.units.push(part);
+        }
+
+        let symbol = PlacedSymbol::from_sexpr(&parse(SRC).unwrap(), &CTX).unwrap();
+        let pins = symbol.placed_pins(&definition);
+        let of = |index: usize| (pins[index].part.unit, pins[index].pin.number.as_str());
+        assert_eq!([of(0), of(1), of(2), of(3)], [(1, "1"), (1, "2"), (2, "1"), (2, "3")]);
+        assert_eq!([pins[0].uuid, pins[1].uuid], [symbol.pins[0].uuid, symbol.pins[1].uuid]);
+        assert_eq!([pins[0].alternate, pins[1].alternate], [None, Some("ALT")]);
+
+        // Those that are not recorded always get the same UUID, but each their own.
+        assert!(pins[2].uuid != pins[0].uuid && pins[2].uuid != pins[3].uuid);
+        assert_eq!(pins[2].uuid.0[6] >> 4, 8);
+        assert_eq!(symbol.placed_pins(&definition)[2].uuid, pins[2].uuid);
     }
 
     #[test]
@@ -637,29 +716,5 @@ mod tests {
         assert!(bad("(symbol (passthrough sideways))"));
         assert!(bad("(symbol (pin \"1\" (net \"x\")))"));
         assert!(bad("(symbol (wire))"));
-    }
-}
-
-/// Matches the pins of a symbol's definition with what is recorded for them where it is placed.
-///
-/// Records only have the pin's number. Several pins can have the same, and are recorded in the
-/// order of the definition.
-#[derive(Clone, Debug)]
-pub struct PinRecords<'a>(HashMap<&'a str, VecDeque<&'a SymbolPin>>);
-
-impl<'a> PinRecords<'a> {
-    /// The records of a placed symbol.
-    pub fn new(symbol: &'a PlacedSymbol) -> Self {
-        let mut records: HashMap<&str, VecDeque<&SymbolPin>> = HashMap::new();
-        for pin in &symbol.pins {
-            records.entry(&pin.number).or_default().push_back(pin);
-        }
-        Self(records)
-    }
-
-    /// The record of the next pin with a number, or `None` if there are no more. To be called for
-    /// each pin of the unit and body style in use, in the order of the definition.
-    pub fn next(&mut self, number: &str) -> Option<&'a SymbolPin> {
-        self.0.get_mut(number)?.pop_front()
     }
 }

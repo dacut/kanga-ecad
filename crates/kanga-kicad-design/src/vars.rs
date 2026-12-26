@@ -764,7 +764,19 @@ fn is_operating_point(token: &str) -> bool {
         Some(pin) => pin.find('.').map_or("", |at| &pin[at..]),
         None => rest,
     };
+    is_result_format(rest)
+}
 
+/// Whether a variable of a label asks for a simulation result: `OP`, optionally with `.precision`
+/// and `range`, as in `OP.3mV` (KiCad's `^OP(.([0-9])?([a-zA-Z]*))?$`). Unlike symbols, labels have
+/// no pins to choose from.
+pub fn is_label_operating_point(name: &str) -> bool {
+    name.strip_prefix("OP").is_some_and(is_result_format)
+}
+
+/// Whether `rest` is nothing, or a separator, a precision, and a range, all but the first of which
+/// can be left out.
+fn is_result_format(rest: &str) -> bool {
     if rest.is_empty() {
         return true;
     }
@@ -801,6 +813,14 @@ mod tests {
 
         for token in ["OP.2m3", "VALUE", "OP:1.2.3", "XOP"] {
             assert!(!is_operating_point(token), "{token}");
+        }
+
+        for token in ["OP", "OP.3mV", "OP:1", "OP:out"] {
+            assert!(is_label_operating_point(token), "{token}");
+        }
+
+        for token in ["OP:out.3V", "OP:R1", "VALUE"] {
+            assert!(!is_label_operating_point(token), "{token}");
         }
     }
 }

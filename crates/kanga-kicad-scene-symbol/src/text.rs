@@ -12,6 +12,7 @@ use {
     },
     kanga_kicad_symbol::{Placement, ShapeStyle, Symbol, Text, TextBox, unescape},
     kanga_scene::Bounds,
+    kanga_stroke_font::TextStyle,
 };
 
 const HORIZONTAL: Angle = Angle::ZERO;
@@ -51,13 +52,15 @@ pub(crate) fn draw_free_text(
 
     let position = vector(placement.place(text.position));
     let paint = paint(text.effects.font.color);
+    let style = drawn_style(style, options);
     draw_text(canvas, SymbolLayer::Outline, paint, &unescape(&text.text), position, &style);
 }
 
-/// The area that text in a symbol covers on the sheet. Variables in it are not resolved.
+/// The area KiCad takes text in a symbol to cover on the sheet, which it measures as the file has it:
+/// without resolving variables, and with escapes such as `{slash}` written out.
 pub(crate) fn placed_text_bounds(text: &Text, placement: &Placement) -> Bounds {
     let style = text_style(&text.effects, HORIZONTAL, SchCoord(0));
-    let area = text_bounds(&unescape(&text.text), &style, text.angle != HORIZONTAL);
+    let area = text_bounds(&text.text, &style, text.angle != HORIZONTAL);
     let [x, y] = placement.place(text.position);
     let [x1, y1] = placement.turn([area.left, area.top]);
     let [x2, y2] = placement.turn([area.right, area.bottom]);
@@ -67,6 +70,11 @@ pub(crate) fn placed_text_bounds(text: &Text, placement: &Placement) -> Bounds {
         right: x + x1.max(x2),
         bottom: y + y1.max(y2),
     }
+}
+
+/// The style to draw text in, given the one it is laid out in, which has no least width of lines.
+fn drawn_style(style: TextStyle, options: &DrawOptions) -> TextStyle {
+    TextStyle { stroke_width: style.stroke_width.max(options.lines.min_width.iu()), ..style }
 }
 
 fn opposite(align: HorizontalAlign) -> HorizontalAlign {
@@ -108,14 +116,15 @@ pub(crate) fn draw_text_box(
         (true, false) => VERTICAL,
         (true, true) => HORIZONTAL,
     };
-    let style = kanga_stroke_font::TextStyle { angle, ..style };
+    let style = TextStyle { angle, ..style };
 
     let box_style =
         ShapeStyle { stroke: text_box.stroke, fill: text_box.fill, ..ShapeStyle::default() };
     let body = Body::Rectangle { corners: area.corners, radius: 0.0 };
     draw_shape(canvas, SHAPE_LAYERS, &box_style, body, None, &options.lines);
     let paint = paint(text_box.effects.font.color);
-    draw_text(canvas, SymbolLayer::Outline, paint, &text, area.position(&style), &style);
+    let position = area.position(&style);
+    draw_text(canvas, SymbolLayer::Outline, paint, &text, position, &drawn_style(style, options));
 }
 
 pub(crate) fn draw_field(
@@ -148,6 +157,10 @@ pub(crate) fn draw_field(
     }
 
     let position = [f64::from(field.position.x.iu()), -f64::from(field.position.y.iu())];
-    let style = text_style(&field.effects, field.angle, options.text_width);
+    let mut style =
+        drawn_style(text_style(&field.effects, field.angle, options.text_width), options);
+    // Fields that are small have thinner lines, even if that is less than the least width.
+    let size = field.effects.font.size;
+    style.stroke_width = style.stroke_width.min(size.width.iu().min(size.height.iu()) / 4);
     draw_text(canvas, layer, paint(field.effects.font.color), &text, position, &style);
 }

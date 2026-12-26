@@ -68,7 +68,10 @@ mod vars;
 
 use {kanga_kicad_project::Project, std::collections::BTreeMap};
 
-pub use {component::Component, sheet::DesignSheet, symbol::DesignSymbol, units::UnitNaming};
+pub use {
+    component::Component, sheet::DesignSheet, symbol::DesignSymbol, units::UnitNaming,
+    vars::is_label_operating_point,
+};
 
 /// How to resolve a design.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]

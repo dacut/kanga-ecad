@@ -14,9 +14,10 @@ use {
     kanga_kicad_scene_symbol::{
         DrawOptions, LineOptions, SymbolBounds, SymbolItem, SymbolLayer, placed_symbol,
     },
-    kanga_kicad_schematic::{PinRecords, PlacedSymbol},
+    kanga_kicad_schematic::{PlacedPin, PlacedSymbol},
     kanga_kicad_symbol::{DrawItem, PinType, Placement, Power, Symbol, unescape},
     kanga_scene::{Bounds, Geometry, ItemId, Paint, Shape, Stroke},
+    std::collections::VecDeque,
 };
 
 impl Drawing<'_> {
@@ -31,7 +32,6 @@ impl Drawing<'_> {
         let not_fitted = use_.own_attributes.dnp;
 
         if let Some(definition) = use_.variant_lib_symbol.or(use_.lib_symbol) {
-            // Zero stands for all units, of which there can only be one then.
             let unit = u32::try_from(use_.unit).unwrap_or(0);
             let body_style = u32::try_from(placed.body_style).unwrap_or(0);
             let mut symbol = definition.clone();
@@ -100,8 +100,8 @@ impl Drawing<'_> {
         }
     }
 
-    /// Gives the pins of a symbol's definition the functions chosen where it is placed, and
-    /// resolves its text. Returns the pins' IDs.
+    /// Gives the pins of a symbol's definition the names and functions they have where it is
+    /// placed, and resolves its text. Returns the pins' IDs.
     fn resolve(
         &self,
         symbol: &mut Symbol,
@@ -109,9 +109,18 @@ impl Drawing<'_> {
         unit: u32,
         body_style: u32,
     ) -> Vec<ItemId> {
-        let placed = self.design.symbols[index].symbol;
-        let mut records = PinRecords::new(placed);
+        // Pins are recorded for the usual definition. A variant's may have them in another order.
+        let use_ = &self.design.symbols[index];
+        let placed = use_.symbol;
+        let definition = use_.lib_symbol.or(use_.variant_lib_symbol);
+        let mut usual_pins: VecDeque<_> = definition
+            .into_iter()
+            .flat_map(|definition| placed.placed_pins(definition))
+            .filter(|pin| pin.part.is_part_of(unit, body_style))
+            .collect();
+
         let mut pins = Vec::new();
+        // KiCad unescapes the result once more when it draws it, but not text without variables.
         let resolve = |text: &mut String| {
             if text.contains("${") || text.contains("@{") {
                 *text = self.design.resolve_symbol_text(index, &unescape(text));
@@ -119,30 +128,38 @@ impl Drawing<'_> {
         };
 
         for part in &mut symbol.units {
-            if ![0, unit].contains(&part.unit) || ![0, body_style].contains(&part.body_style) {
+            if !part.is_part_of(unit, body_style) {
                 continue;
             }
+            let part_of = (part.unit, part.body_style);
 
             for item in &mut part.items {
                 match item {
                     DrawItem::Text(text) => resolve(&mut text.text),
                     DrawItem::TextBox(text_box) => resolve(&mut text_box.text),
                     DrawItem::Pin(pin) => {
-                        let record = records.next(&pin.number);
-                        let name = record.and_then(|record| record.alternate.as_deref());
-                        if let Some(name) = name
-                            && let Some(alternate) = pin.alternates.get(name)
-                        {
-                            pin.electrical_type = alternate.electrical_type;
-                            pin.shape = alternate.shape;
+                        let is_same = |usual: &PlacedPin<'_>| {
+                            (usual.part.unit, usual.part.body_style) == part_of
+                                && usual.pin.number == pin.number
+                                && usual.pin.position == pin.position
+                                && usual.pin.electrical_type == pin.electrical_type
+                        };
+                        let found = usual_pins.iter().position(is_same);
+                        let Some(usual) = found.and_then(|index| usual_pins.remove(index)) else {
+                            // KiCad does not use such definitions.
+                            let key = pin.number.bytes().chain((pins.len() as u32).to_be_bytes());
+                            pins.push(ItemId(placed.uuid.derive(key).0));
+                            continue;
+                        };
+
+                        pin.name.clone_from(&usual.pin.name);
+                        pin.shape = usual.pin.shape;
+                        if let (Some(name), Some(function)) = (usual.alternate, usual.function()) {
+                            pin.electrical_type = function.electrical_type;
+                            pin.shape = function.shape;
                             pin.name = name.to_owned();
                         }
-
-                        let recorded = record.map(|record| record.uuid).filter(|id| !id.is_nil());
-                        pins.push(recorded.map_or_else(
-                            || SheetPart::Pin(pins.len() as u32).id(placed.uuid),
-                            |id| ItemId(id.0),
-                        ));
+                        pins.push(ItemId(usual.uuid.0));
                     }
                     _ => {}
                 }
