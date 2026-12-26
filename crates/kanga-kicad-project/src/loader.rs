@@ -17,6 +17,14 @@ use {
 /// The longest path that variables can make if the design is limited, in bytes.
 const MAX_EXPANDED_BYTES: usize = 32 << 10;
 
+/// The most memory that a project file takes for each byte of its text, and what is made from it.
+/// An object with one short value takes the most.
+const PROJECT_FILE_MEMORY: u64 = 128;
+
+/// The most memory that a top-level sheet in the project file takes besides, which is written again
+/// if one of them is missing.
+const TOP_LEVEL_SHEET_MEMORY: u64 = 2_000;
+
 /// Loads a project without reading files itself: it says which files it wants, and its caller
 /// supplies them.
 ///
@@ -82,6 +90,9 @@ struct DesignSize {
     /// The same for [`DesignLimits::sheets`].
     least_sheets: usize,
 
+    /// How much is left of [`DesignLimits::memory`].
+    memory_left: u64,
+
     /// Whether it is certain that the design is larger than allowed.
     is_exceeded: bool,
 }
@@ -120,6 +131,7 @@ impl ProjectLoader {
                 contents: HashMap::new(),
                 least_bytes: 0,
                 least_sheets: 0,
+                memory_left: limits.memory,
                 is_exceeded: false,
             }),
         }
@@ -150,15 +162,19 @@ impl ProjectLoader {
         };
 
         if self.file.is_none() {
-            self.supply_project_file(text);
+            self.supply_project_file(bytes, text);
         } else {
             self.supply_schematic(path, bytes, text);
         }
     }
 
-    fn supply_project_file(&mut self, text: Result<Option<String>, FileError>) {
+    fn supply_project_file(&mut self, bytes: u64, text: Result<Option<String>, FileError>) {
+        self.use_memory(bytes.saturating_mul(PROJECT_FILE_MEMORY));
+
         let missing = matches!(text, Ok(None));
         let file = match text {
+            // This is not looked at again.
+            Ok(Some(_)) if self.is_exceeded() => Ok(ProjectFile::default()),
             Ok(Some(text)) => ProjectFile::parse(&text).map_err(LoadError::InvalidProjectFile),
             Ok(None) => Ok(ProjectFile::default()),
             Err(error) => Err(LoadError::Unreadable(error)),
@@ -184,6 +200,7 @@ impl ProjectLoader {
         for root in roots {
             // Each counts, even if they all have the same file.
             self.count_use(1);
+            self.use_memory(TOP_LEVEL_SHEET_MEMORY);
 
             if self.is_exceeded() {
                 break;
@@ -212,14 +229,17 @@ impl ProjectLoader {
 
         let supplied = match text {
             Ok(Some(text)) => {
-                let parsed = if self.options.lenient {
-                    Schematic::parse_lenient(&text)
-                } else {
-                    Schematic::parse(&text)
-                };
+                let memory_left = self.size.as_ref().map_or(u64::MAX, |size| size.memory_left);
 
-                match parsed {
-                    Ok(schematic) => Supplied::Read(Box::new(schematic)),
+                match Schematic::parse_within(&text, self.options.lenient, memory_left) {
+                    Ok((schematic, memory)) => {
+                        self.use_memory(memory);
+                        Supplied::Read(Box::new(schematic))
+                    }
+                    Err(ReadError::TooLarge) => {
+                        self.exceed();
+                        return;
+                    }
                     Err(error) => Supplied::Invalid(error),
                 }
             }
@@ -469,6 +489,16 @@ impl ProjectLoader {
 
             if size.is_exceeded {
                 self.exceed();
+            }
+        }
+    }
+
+    /// Uses up memory that the files take.
+    fn use_memory(&mut self, bytes: u64) {
+        if let Some(size) = &mut self.size {
+            match size.memory_left.checked_sub(bytes) {
+                Some(left) => size.memory_left = left,
+                None => self.exceed(),
             }
         }
     }

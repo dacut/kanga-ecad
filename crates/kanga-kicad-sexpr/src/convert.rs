@@ -67,8 +67,8 @@
 
 use {
     crate::{
-        Atom, AtomKind, BuildError, List, Location, ParseError, ParseOptions, Span, Value,
-        parse_with,
+        Atom, AtomKind, BuildError, List, Location, ParseError, ParseErrorKind, ParseOptions, Span,
+        Value, parse_with,
     },
     std::{error::Error, fmt},
 };
@@ -200,6 +200,9 @@ pub enum ReadError {
         /// Where in the source text, if known.
         location: Option<Location>,
     },
+
+    /// Reading the text takes more memory than is allowed.
+    TooLarge,
 }
 
 impl fmt::Display for ReadError {
@@ -208,6 +211,7 @@ impl fmt::Display for ReadError {
             Self::Parse(e) => e.fmt(f),
             Self::Decode { error, location: Some(location) } => write!(f, "{location}: {error}"),
             Self::Decode { error, location: None } => error.fmt(f),
+            Self::TooLarge => ParseErrorKind::TooLarge.fmt(f),
         }
     }
 }
@@ -217,6 +221,7 @@ impl Error for ReadError {
         match self {
             Self::Parse(e) => Some(e),
             Self::Decode { error, .. } => Some(error),
+            Self::TooLarge => None,
         }
     }
 }

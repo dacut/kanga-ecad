@@ -17,17 +17,19 @@
 //!
 //! # Following a project
 //!
-//! On the WebSocket, the server first sends the [project](ServerMessage::Project), and again each
-//! time something about it other than its scenes changes. To follow a sheet, a viewer:
+//! On the WebSocket, the server first sends since when all about the
+//! [project](ServerMessage::Project) but its scenes is as it is now, and again each time that
+//! changes. If what a viewer has is older, it requests the [`ProjectInfo`] again. To follow a
+//! sheet, it:
 //!
 //! 1. Requests its scene.
 //! 2. Sends [`Watch`](ClientMessage::Watch) with the position it got with that.
 //! 3. Applies the changes that come as [binary messages](SceneUpdate), in the order they come. The
 //!    server starts with those since that position, so none are missed.
 //!
-//! If the server answers [`Reload`](ServerMessage::Reload), it has forgotten that position, and the
-//! viewer starts over. The same steps work after the connection was lost: with the last position it
-//! has, a viewer can skip the first.
+//! If the server answers [`Reload`](ServerMessage::Reload), it has forgotten that position or too
+//! much has changed since, and the viewer starts over. The same steps work after the connection was
+//! lost: with the last position it has, a viewer can skip the first.
 //!
 //! A server closes the connection if a message is not one of these, is larger than 16 KiB, or asks
 //! to follow more than 64 sheets at the same time. It also does if a viewer does not answer pings
@@ -170,8 +172,10 @@ pub enum ClientMessage {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", rename_all_fields = "camelCase", tag = "type")]
 pub enum ServerMessage {
-    /// The project as it is now.
-    Project(ProjectInfo),
+    /// The last revision in which something about the project changed, other than its scenes. A
+    /// [`ProjectInfo`] from before it, or of another [instance](Position::instance), is out of
+    /// date.
+    Project(Position),
 
     /// The viewer has to request the scene of a sheet again. The server no longer follows it for
     /// the viewer.

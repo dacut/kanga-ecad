@@ -29,5 +29,6 @@ tower-http.workspace = true
 [dev-dependencies]
 futures-util.workspace = true
 kanga-scene.workspace = true
+tokio = { workspace = true, features = ["io-util", "test-util"] }
 tokio-tungstenite.workspace = true
 tower.workspace = true

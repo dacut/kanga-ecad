@@ -1,8 +1,8 @@
 //! Looking for projects.
 
 use {
-    crate::error::ApiError,
-    axum::http::StatusCode,
+    crate::{api::project_entries, error::ApiError},
+    axum::{body::Bytes, http::StatusCode},
     kanga_storage::Storage,
     std::sync::Arc,
     tokio::{sync::Mutex, time::Instant},
@@ -19,7 +19,7 @@ pub(crate) struct Listing {
 struct Found {
     /// When looking for them started.
     started: Instant,
-    projects: Result<Vec<String>, ApiError>,
+    projects: Result<Bytes, ApiError>,
 }
 
 impl Listing {
@@ -27,8 +27,8 @@ impl Listing {
         Self { storage, last: Arc::default() }
     }
 
-    /// The paths of the projects, as they are now or later.
-    pub(crate) async fn projects(&self) -> Result<Vec<String>, ApiError> {
+    /// The [projects](project_entries), as they are now or later.
+    pub(crate) async fn projects(&self) -> Result<Bytes, ApiError> {
         let asked = Instant::now();
         let mut last = self.last.clone().lock_owned().await;
         if let Some(found) = &*last
@@ -42,7 +42,7 @@ impl Listing {
         // to stop, and others would then start while it is still at it.
         let search = tokio::spawn(async move {
             let started = Instant::now();
-            let projects = storage.projects().await.map_err(ApiError::from);
+            let projects = storage.projects().await.map(project_entries).map_err(ApiError::from);
             *last = Some(Found { started, projects: projects.clone() });
             projects
         });

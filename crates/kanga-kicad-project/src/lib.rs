@@ -82,6 +82,11 @@ pub struct DesignLimits {
     /// This also keeps loading from running out of stack, which would end the program. Up to 300 is
     /// safe on threads with 2 MiB of stack, which is what Rust gives them.
     pub depth: usize,
+
+    /// The most memory that the project can take, in bytes, roughly. This includes what it takes to
+    /// read its files, whose text can be hundreds of times smaller. KiCad's own
+    /// demos count as 20 to 40 times the size of their files.
+    pub memory: u64,
 }
 
 impl DesignLimits {
@@ -184,10 +189,10 @@ impl fmt::Display for LoadError {
             Self::Unreadable(e) => write!(f, "cannot read the project file: {e}"),
             Self::InvalidProjectFile(e) => write!(f, "invalid project file: {e}"),
             Self::Incomplete(files) => write!(f, "files not supplied: {}", files.join(", ")),
-            Self::TooLarge(DesignLimits { bytes, sheets, depth }) => write!(
+            Self::TooLarge(DesignLimits { bytes, sheets, depth, memory }) => write!(
                 f,
                 "the design has more than {bytes} bytes or {sheets} sheets, counting each use, or \
-                 more than {depth} levels of sheets"
+                 more than {depth} levels of sheets, or takes more than {memory} bytes of memory"
             ),
         }
     }

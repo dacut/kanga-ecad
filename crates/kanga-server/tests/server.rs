@@ -13,7 +13,7 @@ use {
         REVISION_HEADER, SceneUpdate, ServerMessage, SessionInfo,
     },
     kanga_scene::{Scene, SceneChange},
-    kanga_server::{ServerOptions, router},
+    kanga_server::{ServerOptions, router, serve},
     kanga_storage::{BoxFuture, MemoryStorage, Storage, StoredFile, Version},
     serde::de::DeserializeOwned,
     std::{
@@ -24,6 +24,7 @@ use {
         time::Duration,
     },
     tokio::{
+        io::{AsyncReadExt as _, AsyncWriteExt as _},
         net::{TcpListener, TcpStream},
         time::{sleep, timeout},
     },
@@ -197,9 +198,11 @@ async fn limits() {
     let files = limited(|options| options.limits.project_files = 1);
     assert_eq!(get_error(&files, &path).await.0, 413);
     let design = limited(|options| {
-        options.limits.design = DesignLimits { bytes: 1_000, sheets: 100, depth: 100 }
+        options.limits.design = DesignLimits { bytes: 1_000, ..options.limits.design }
     });
     assert_eq!(get_error(&design, &path).await.0, 413);
+    let memory = limited(|options| options.limits.design.memory = 10_000);
+    assert_eq!(get_error(&memory, &path).await.0, 413);
     let drawing = limited(|options| options.limits.drawing_bytes = 1_000);
     let (status, message) = get_error(&drawing, &path).await;
     assert_eq!(status, 413);
@@ -291,11 +294,16 @@ async fn receive_message(socket: &mut Socket) -> ServerMessage {
     }
 }
 
-async fn receive_project(socket: &mut Socket) -> ProjectInfo {
-    match receive_message(socket).await {
-        ServerMessage::Project(project) => project,
+/// Waits to be told that the project changed, and requests it.
+async fn receive_project(server: &Router, socket: &mut Socket) -> ProjectInfo {
+    let position = match receive_message(socket).await {
+        ServerMessage::Project(position) => position,
         other => panic!("{other:?}"),
-    }
+    };
+    let project: ProjectInfo = get(server, &format!("/api/project?project={PROJECT}")).await;
+    assert_eq!(project.position.instance, position.instance);
+    assert!(project.position.revision >= position.revision);
+    project
 }
 
 /// Applies the next update, and gives the revision it leads to.
@@ -323,7 +331,7 @@ async fn following_a_project() {
     let server = router(storage.clone(), options());
     let address = listen(server.clone()).await;
     let mut socket = connect(&address, Some(&format!("http://{address}"))).await.unwrap();
-    let project = receive_project(&mut socket).await;
+    let project = receive_project(&server, &mut socket).await;
     let (mut scene, position) = get_scene(&server).await;
     assert_eq!(position, project.position);
     watch(&mut socket, &position).await;
@@ -338,7 +346,7 @@ async fn following_a_project() {
 
     // One who comes back gets all that changed in the meantime.
     let mut late = connect(&address, None).await.unwrap();
-    receive_project(&mut late).await;
+    receive_project(&server, &mut late).await;
     let mut old = {
         let first = router(self::storage(), options());
         get_scene(&first).await.0
@@ -351,21 +359,21 @@ async fn following_a_project() {
 
     // A file that cannot be read says why, and leaves what there was.
     storage.insert(PROJECT, "{");
-    let failed = receive_project(&mut socket).await;
+    let failed = receive_project(&server, &mut socket).await;
     assert!(failed.error.is_some());
     assert_eq!((failed.position.revision, failed.sheets), (6, project.sheets));
     storage.insert(PROJECT, "{}");
-    let repaired = receive_project(&mut socket).await;
+    let repaired = receive_project(&server, &mut socket).await;
     assert_eq!((repaired.position.revision, repaired.error), (7, None));
 
     // Neither does a schematic that no longer can be read.
     storage.insert(ROOT, "(");
-    let failed = receive_project(&mut socket).await;
+    let failed = receive_project(&server, &mut socket).await;
     assert!(failed.error.unwrap().contains(ROOT));
     assert_eq!((failed.position.revision, failed.problems.len()), (8, 0));
     assert_eq!(get_scene(&server).await.0, scene);
     storage.insert(ROOT, schematic(&ends));
-    let repaired = receive_project(&mut socket).await;
+    let repaired = receive_project(&server, &mut socket).await;
     assert_eq!((repaired.position.revision, repaired.error), (9, None));
 
     // A change to all of the sheet.
@@ -383,7 +391,7 @@ async fn following_a_project() {
 
     // The file is gone, but the project still has the sheet.
     storage.remove(ROOT);
-    let without = receive_project(&mut socket).await;
+    let without = receive_project(&server, &mut socket).await;
     assert_eq!(without.problems.len(), 1, "{:?}", without.problems);
 }
 
@@ -394,7 +402,7 @@ async fn following_the_newest_revision() {
     let storage = storage();
     let server = router(storage.clone(), options());
     let mut socket = connect(&listen(server.clone()).await, None).await.unwrap();
-    receive_project(&mut socket).await;
+    receive_project(&server, &mut socket).await;
     let mut last = get_scene(&server).await.1;
     for end in 11..40 {
         storage.insert(ROOT, schematic(&[end; WIRES]));
@@ -425,15 +433,23 @@ async fn following_the_newest_revision() {
         timeout(LONG, answer).await.unwrap();
     }
     storage.insert(PROJECT, "{");
-    assert!(receive_project(&mut socket).await.error.is_some());
+    assert!(receive_project(&server, &mut socket).await.error.is_some());
 }
 
-/// A storage that can be gone, and with a file that cannot be read.
+/// A storage that can be gone, with a file that cannot be read, one that takes long, and a root
+/// schematic that somebody may be writing.
 #[derive(Default)]
 struct BadStorage {
     storage: Arc<MemoryStorage>,
     is_gone: AtomicBool,
     unreadable: &'static str,
+
+    /// Reading this takes until it is no longer blocked.
+    slow: &'static str,
+    is_blocked: AtomicBool,
+
+    /// Whether the root schematic is different, and incomplete, each time somebody looks at it.
+    is_writing: AtomicBool,
     reads: AtomicUsize,
     searches: AtomicUsize,
 }
@@ -464,6 +480,9 @@ impl Storage for BadStorage {
         Box::pin(async move {
             self.reads.fetch_add(1, Ordering::Relaxed);
             self.check()?;
+            while path == self.slow && self.is_blocked.load(Ordering::Relaxed) {
+                sleep(Duration::from_millis(1)).await;
+            }
             if path == self.unreadable {
                 return Err(FileError::new(path, FileErrorKind::PermissionDenied, "not yours"));
             }
@@ -474,6 +493,9 @@ impl Storage for BadStorage {
     fn version<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<Option<Version>, FileError>> {
         Box::pin(async move {
             self.check()?;
+            if path == ROOT && self.is_writing.load(Ordering::Relaxed) {
+                self.storage.insert(ROOT, "(");
+            }
             self.storage.version(path).await
         })
     }
@@ -484,17 +506,60 @@ async fn storage_that_is_gone_for_a_while() {
     let storage = Arc::new(BadStorage { storage: storage(), ..BadStorage::default() });
     let server = router(storage.clone(), options());
     let mut socket = connect(&listen(server.clone()).await, None).await.unwrap();
-    let first = receive_project(&mut socket).await;
+    let first = receive_project(&server, &mut socket).await;
     assert_eq!(first.error, None);
 
     storage.is_gone.store(true, Ordering::Relaxed);
-    let gone = receive_project(&mut socket).await;
+    let gone = receive_project(&server, &mut socket).await;
     assert!(gone.error.is_some());
     assert_eq!(gone.sheets, first.sheets);
     // Nothing changed when it is back, but there is no longer an error.
     storage.is_gone.store(false, Ordering::Relaxed);
-    let back = receive_project(&mut socket).await;
+    let back = receive_project(&server, &mut socket).await;
     assert_eq!((back.error, back.position.revision), (None, 3));
+}
+
+/// Files that somebody starts to write while the project waits for its turn are left alone until
+/// that is done.
+#[tokio::test]
+async fn files_that_change_while_waiting() {
+    let storage = storage();
+    storage.insert("slow.kicad_pro", "{}");
+    let storage = Arc::new(BadStorage {
+        storage,
+        slow: "slow.kicad_pro",
+        is_blocked: true.into(),
+        ..BadStorage::default()
+    });
+    let mut options = options();
+    options.limits.loading_projects = 1;
+    let interval = options.poll_interval;
+    let server = router(storage.clone(), options);
+    let mut socket = connect(&listen(server.clone()).await, None).await.unwrap();
+    receive_project(&server, &mut socket).await;
+    let (mut scene, position) = get_scene(&server).await;
+    watch(&mut socket, &position).await;
+
+    let slow = tokio::spawn({
+        let server = server.clone();
+        async move { get::<ProjectInfo>(&server, "/api/project?project=slow.kicad_pro").await }
+    });
+    sleep(interval * 5).await;
+    let mut ends = [10; WIRES];
+    ends[0] = 20;
+    storage.storage.insert(ROOT, schematic(&ends));
+    sleep(interval * 20).await;
+    storage.is_writing.store(true, Ordering::Relaxed);
+    storage.is_blocked.store(false, Ordering::Relaxed);
+    slow.await.unwrap();
+    sleep(interval * 20).await;
+
+    ends[0] = 30;
+    storage.is_writing.store(false, Ordering::Relaxed);
+    storage.storage.insert(ROOT, schematic(&ends));
+    // There was no error, which would come first.
+    assert_eq!(receive_update(&mut socket, &mut scene).await, 2);
+    assert_eq!(scene, get_scene(&server).await.0);
 }
 
 /// A file that cannot be read is not tried again until it changes.
@@ -503,8 +568,8 @@ async fn unreadable_file() {
     let storage =
         Arc::new(BadStorage { storage: storage(), unreadable: ROOT, ..BadStorage::default() });
     let server = router(storage.clone(), options());
-    let mut socket = connect(&listen(server).await, None).await.unwrap();
-    let project = receive_project(&mut socket).await;
+    let mut socket = connect(&listen(server.clone()).await, None).await.unwrap();
+    let project = receive_project(&server, &mut socket).await;
     assert_eq!(project.problems.len(), 1, "{:?}", project.problems);
 
     let reads = || storage.reads.load(Ordering::Relaxed);
@@ -561,6 +626,47 @@ async fn viewer_limit() {
     timeout(LONG, wait).await.unwrap();
 }
 
+/// More connections than allowed wait for another to be closed.
+#[tokio::test]
+async fn connection_limit() {
+    let mut options = options();
+    options.limits.connections = 1;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(serve(listener, storage(), options));
+
+    let request = b"GET /api/session HTTP/1.1\r\nhost: localhost\r\n\r\n";
+    let mut buffer = [0; 1_000];
+    let mut first = TcpStream::connect(address).await.unwrap();
+    first.write_all(request).await.unwrap();
+    assert!(timeout(LONG, first.read(&mut buffer)).await.unwrap().unwrap() > 0);
+
+    let mut second = TcpStream::connect(address).await.unwrap();
+    second.write_all(request).await.unwrap();
+    let read = timeout(Duration::from_millis(100), second.read(&mut buffer));
+    assert!(read.await.is_err());
+    drop(first);
+    assert!(timeout(LONG, second.read(&mut buffer)).await.unwrap().unwrap() > 0);
+}
+
+/// A viewer that does not answer is given up, even if there is something to send to it all the
+/// time. Time only passes here when there is nothing else to do.
+#[tokio::test(start_paused = true)]
+async fn silent_viewers() {
+    let storage = storage();
+    let options = ServerOptions { poll_interval: Duration::from_secs(1), ..options() };
+    let mut socket = connect(&listen(router(storage.clone(), options)).await, None).await.unwrap();
+    for turn in 0..50 {
+        storage.insert(PROJECT, if turn % 2 == 0 { "{" } else { "{}" });
+        sleep(Duration::from_secs(4)).await;
+    }
+    // Nothing was answered before this.
+    let mut messages = Vec::new();
+    let end = timeout(LONG, socket.get_mut().read_to_end(&mut messages)).await;
+    end.expect("the server closed the connection").unwrap();
+    assert!(messages.len() > 500, "{}", messages.len());
+}
+
 #[tokio::test]
 async fn odd_messages() {
     let server = router(storage(), options());
@@ -578,7 +684,7 @@ async fn odd_messages() {
     }
 
     let mut socket = connect(&address, None).await.unwrap();
-    let project = receive_project(&mut socket).await;
+    let project = receive_project(&server, &mut socket).await;
     let sheet = "none".to_owned();
     let position = project.position.clone();
     send(&mut socket, &ClientMessage::Watch { sheet: sheet.clone(), position }).await;
@@ -593,7 +699,7 @@ async fn odd_messages() {
     // What is not a message ends the connection.
     for bad in [Message::Text("what".into()), Message::Binary(vec![1].into())] {
         let mut socket = connect(&address, None).await.unwrap();
-        receive_project(&mut socket).await;
+        receive_project(&server, &mut socket).await;
         socket.send(bad).await.unwrap();
         let end = timeout(LONG, async {
             while let Some(Ok(message)) = socket.next().await {

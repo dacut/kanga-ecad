@@ -1,7 +1,7 @@
 //! `kanga-server`: serves the KiCad projects in a directory.
 
 use {
-    kanga_server::{ServerOptions, router},
+    kanga_server::{ServerOptions, serve},
     kanga_storage_disk::DiskStorage,
     std::{
         env,
@@ -86,7 +86,7 @@ async fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    match serve(arguments).await {
+    match run(arguments).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{error}");
@@ -95,7 +95,7 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn serve(arguments: Arguments) -> Result<(), String> {
+async fn run(arguments: Arguments) -> Result<(), String> {
     let Arguments { listen, hosts, https, directory } = arguments;
     let storage = DiskStorage::new(&directory).map_err(|e| format!("{directory}: {e}"))?;
     let root = storage.root().display().to_string();
@@ -107,7 +107,7 @@ async fn serve(arguments: Arguments) -> Result<(), String> {
     let listener = TcpListener::bind(listen).await.map_err(failed)?;
     let address = listener.local_addr().map_err(failed)?;
     println!("Serving the projects in {root} on http://{address}");
-    axum::serve(listener, router(Arc::new(storage), options)).await.map_err(|e| e.to_string())
+    serve(listener, Arc::new(storage), options).await.map_err(|error| error.to_string())
 }
 
 #[cfg(test)]

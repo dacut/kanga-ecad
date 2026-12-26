@@ -3,7 +3,7 @@
 use {
     crate::{
         Server,
-        api::{Parameters, ProjectQuery, host, open, project_info},
+        api::{self, Parameters, ProjectQuery, host, open},
         error::ApiError,
         open::OpenProject,
     },
@@ -15,9 +15,9 @@ use {
         http::{HeaderMap, StatusCode, header},
         response::Response,
     },
-    kanga_live::{Position, SheetChanges},
+    kanga_live::{LiveProject, Position, SheetChanges},
     kanga_protocol::{ClientMessage, SceneUpdate, ServerMessage, UpdateHeader},
-    std::{collections::BTreeMap, future::ready, time::Duration},
+    std::{collections::BTreeMap, future::ready, ops::Bound, time::Duration},
     tokio::{
         select,
         time::{MissedTickBehavior, interval, timeout},
@@ -60,8 +60,7 @@ pub(crate) async fn live(
     Ok(upgrade.on_upgrade(|socket| async move {
         let _place = place;
         // There is nobody left to tell of an error.
-        let _ =
-            Viewer { socket, project, info_revision: None, watched: BTreeMap::new() }.run().await;
+        let _ = Viewer { socket, project, view: View::default() }.run().await;
     }))
 }
 
@@ -84,12 +83,24 @@ struct Closed;
 struct Viewer {
     socket: WebSocket,
     project: OpenProject,
+    view: View,
+}
 
-    /// The [`info_revision`](kanga_live::LiveProject::info_revision) of what the viewer knows.
+/// What a viewer has of a project.
+#[derive(Default)]
+struct View {
+    /// The [`info_revision`](LiveProject::info_revision) that the viewer was last told of.
     info_revision: Option<u64>,
+
+    /// Whether that was the last message about the project. Then it is a sheet's turn.
+    was_info: bool,
 
     /// The sheets that the viewer follows, by ID, with the last position it has of each.
     watched: BTreeMap<String, Position>,
+
+    /// The sheet that the last message about one was for. The next is for one that comes after it,
+    /// so that a sheet that changes all the time does not hold up the others.
+    last_sheet: String,
 }
 
 impl Viewer {
@@ -97,20 +108,24 @@ impl Viewer {
         let mut pings = interval(PING_INTERVAL);
         pings.set_missed_tick_behavior(MissedTickBehavior::Delay);
         // Not how long the viewer was silent, since a slow one may still be busy with what it got.
+        // That the server can still send says nothing: it only means that there is room for more on
+        // the way.
         let mut unanswered = 0;
         loop {
             // One at a time, so that the viewer is listened to in between, and so that a slow one
             // gets what is the latest by then.
-            let is_sending = self.send_next().await?;
-            if is_sending {
-                unanswered = 0;
+            // The revision is not kept while the message is sent, which can take long.
+            let next = self.view.next_message(&self.project.latest().live);
+            let is_sending = next.is_some();
+            if let Some(message) = next {
+                self.send(message).await?;
             }
             select! {
                 biased;
                 message = self.socket.recv() => {
                     unanswered = 0;
                     match message {
-                        Some(Ok(Message::Text(text))) => self.receive(&text)?,
+                        Some(Ok(Message::Text(text))) => self.view.receive(&text)?,
                         Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
                         Some(Ok(Message::Binary(_) | Message::Close(_)) | Err(_)) | None => {
                             return Err(Closed);
@@ -134,6 +149,15 @@ impl Viewer {
         }
     }
 
+    async fn send(&mut self, message: Message) -> Result<(), Closed> {
+        match timeout(TIMEOUT, self.socket.send(message)).await {
+            Ok(Ok(())) => Ok(()),
+            _ => Err(Closed),
+        }
+    }
+}
+
+impl View {
     fn receive(&mut self, text: &str) -> Result<(), Closed> {
         match serde_json::from_str(text).map_err(|_| Closed)? {
             ClientMessage::Watch { sheet, position } => {
@@ -151,53 +175,146 @@ impl Viewer {
         Ok(())
     }
 
-    /// Sends the first thing that the viewer is missing of the latest revision. Gives whether there
-    /// was any.
-    async fn send_next(&mut self) -> Result<bool, Closed> {
-        // The viewer may already know of it from another request.
-        let project = self.project.refresh().clone();
-        if self.info_revision != Some(project.info_revision()) {
-            self.tell(&ServerMessage::Project(project_info(&project))).await?;
-            self.info_revision = Some(project.info_revision());
-            return Ok(true);
+    /// The next thing that the viewer is missing of a project, if any. Afterwards, it counts as
+    /// sent.
+    fn next_message(&mut self, project: &LiveProject) -> Option<Message> {
+        let sheet = self.next_sheet(project);
+        let info_revision = project.info_revision();
+        if self.info_revision != Some(info_revision) && !(self.was_info && sheet.is_some()) {
+            (self.info_revision, self.was_info) = (Some(info_revision), true);
+            let position = Position { revision: info_revision, ..project.position() };
+            return Some(text(&ServerMessage::Project(api::position(position))));
         }
 
-        let missing = self.watched.iter().find_map(|(sheet, &seen)| {
-            let changes = project.changes_since(sheet, seen);
-            (changes != Some(SheetChanges::None)).then(|| (sheet.clone(), changes))
+        let sheet = sheet?;
+        self.was_info = false;
+        self.last_sheet.clone_from(&sheet);
+        let changes = project.changes_since(&sheet, self.watched[&sheet]);
+        if let Some(SheetChanges::Steps([step, ..])) = changes {
+            let (from, revision) = (step.from, step.revision);
+            let header = UpdateHeader { sheet: sheet.clone(), from, revision };
+            let update = SceneUpdate { header, change: &step.change }.encode();
+            self.watched.insert(sheet, Position { revision, ..project.position() });
+            return Some(Message::Binary(update.into()));
+        }
+
+        // Until the viewer has the scene, there is nothing to follow.
+        self.watched.remove(&sheet);
+        let is_gone = changes.is_none();
+        Some(text(&if is_gone {
+            ServerMessage::Gone { sheet }
+        } else {
+            ServerMessage::Reload { sheet }
+        }))
+    }
+
+    /// The first sheet after the last that is not as the viewer has it.
+    fn next_sheet(&self, project: &LiveProject) -> Option<String> {
+        let last = self.last_sheet.as_str();
+        let later = self.watched.range::<str, _>((Bound::Excluded(last), Bound::Unbounded));
+        let others = self.watched.range::<str, _>((Bound::Unbounded, Bound::Included(last)));
+        let is_missing = |(sheet, seen): &(&String, &Position)| {
+            project.changes_since(sheet, **seen) != Some(SheetChanges::None)
+        };
+        later.chain(others).find(is_missing).map(|(sheet, _)| sheet.clone())
+    }
+}
+
+fn text(message: &ServerMessage) -> Message {
+    let text = serde_json::to_string(message).expect("what the protocol has is valid JSON");
+    Message::Text(text.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use {
+        super::*,
+        kanga_kicad_common::Uuid,
+        kanga_kicad_design::DesignOptions,
+        kanga_kicad_project::{LoadOptions, MemoryFiles, Project},
+    };
+
+    /// A project with sheets `a`, `b`, and `c`, all of which have this name and a wire of this
+    /// length. They are so small that viewers load them again instead of getting a change.
+    fn project(name: u64) -> kanga_live::View {
+        let (sheets, mut files) = (["a", "b", "c"], MemoryFiles::new());
+        for sheet in sheets {
+            let text = format!(
+                r#"(kicad_sch (version 20261123) (generator "eeschema")
+                    (uuid "00000000-0000-0000-0000-000000000001") (paper "A4") (lib_symbols)
+                    (wire (pts (xy 0 0) (xy {name} 0))
+                        (uuid "00000000-0000-0000-0000-000000000002")))"#
+            );
+            files.insert(sheet, text);
+        }
+        let roots = sheets.map(|sheet| {
+            format!(r#"{{"uuid": "{}", "name": "{name}", "filename": "{sheet}"}}"#, Uuid::NIL)
         });
-        let Some((sheet, changes)) = missing else { return Ok(false) };
-        match changes {
-            Some(SheetChanges::Steps([step, ..])) => {
-                let (from, revision) = (step.from, step.revision);
-                let header = UpdateHeader { sheet: sheet.clone(), from, revision };
-                let update = SceneUpdate { header, change: &step.change };
-                self.send(Message::Binary(update.encode().into())).await?;
-                let instance = project.position().instance;
-                self.watched.insert(sheet, Position { instance, revision });
-            }
-            // There are no steps without any, but the scene is always right.
-            Some(SheetChanges::Reload | SheetChanges::Steps([]) | SheetChanges::None) => {
-                self.watched.remove(&sheet);
-                self.tell(&ServerMessage::Reload { sheet }).await?;
-            }
-            None => {
-                self.watched.remove(&sheet);
-                self.tell(&ServerMessage::Gone { sheet }).await?;
-            }
-        }
-        Ok(true)
+        let roots = roots.join(", ");
+        files.insert(
+            "p.kicad_pro",
+            format!(r#"{{"schematic": {{"top_level_sheets": [{roots}]}}}}"#),
+        );
+        let project = Project::load(&files, "p.kicad_pro", &LoadOptions::default()).unwrap();
+        kanga_live::View::new(&project, &DesignOptions::default()).unwrap()
     }
 
-    async fn tell(&mut self, message: &ServerMessage) -> Result<(), Closed> {
-        let text = serde_json::to_string(message).map_err(|_| Closed)?;
-        self.send(Message::Text(text.into())).await
+    fn watch(view: &mut View, sheet: &str, position: Position) {
+        let position = api::position(position);
+        let message = ClientMessage::Watch { sheet: sheet.to_owned(), position };
+        assert!(view.receive(&serde_json::to_string(&message).unwrap()).is_ok());
     }
 
-    async fn send(&mut self, message: Message) -> Result<(), Closed> {
-        match timeout(TIMEOUT, self.socket.send(message)).await {
-            Ok(Ok(())) => Ok(()),
-            _ => Err(Closed),
+    /// What the next message is about.
+    fn next(view: &mut View, project: &LiveProject) -> String {
+        let Some(Message::Text(text)) = view.next_message(project) else {
+            return "nothing".to_owned();
+        };
+        match serde_json::from_str(&text).unwrap() {
+            ServerMessage::Project(position) => format!("project {}", position.revision),
+            ServerMessage::Reload { sheet } => sheet,
+            ServerMessage::Gone { sheet } => format!("no {sheet}"),
         }
+    }
+
+    /// All sheets get their turn, even if all of them and the project change before each message.
+    #[test]
+    fn taking_turns() {
+        let first = LiveProject::new(Uuid([1; 16]), project(1));
+        let mut view = View::default();
+        assert_eq!(next(&mut view, &first), "project 1");
+        assert_eq!(next(&mut view, &first), "nothing");
+        for sheet in ["a", "b", "c", "d"] {
+            watch(&mut view, sheet, first.position());
+        }
+        assert_eq!(next(&mut view, &first), "no d");
+        assert_eq!(next(&mut view, &first), "nothing");
+
+        let mut latest = first;
+        let mut order = Vec::new();
+        for name in 2..10 {
+            latest = latest.updated(project(name)).unwrap();
+            let message = next(&mut view, &latest);
+            if !message.starts_with("project") {
+                watch(&mut view, &message, latest.position());
+            }
+            order.push(message);
+        }
+        let project = |revision| format!("project {revision}");
+        let expected = [
+            project(2),
+            "a".to_owned(),
+            project(4),
+            "b".to_owned(),
+            project(6),
+            "c".to_owned(),
+            project(8),
+            "a".to_owned(),
+        ];
+        assert_eq!(order, expected);
+
+        // Then it catches up, and is told of the project once.
+        let rest: Vec<_> = (0..4).map(|_| next(&mut view, &latest)).collect();
+        assert_eq!(rest, [project(9).as_str(), "b", "c", "nothing"]);
     }
 }

@@ -1,6 +1,6 @@
 //! A server for viewers of electronic designs.
 //!
-//! [`router`] answers the requests that [`kanga_protocol`] describes, for the projects in a
+//! [`serve`] answers the requests that [`kanga_protocol`] describes, for the projects in a
 //! [`Storage`]. When files of an open project change, its viewers get the changes.
 //!
 //! Projects are opened when somebody first asks for them and closed when nobody has for a while.
@@ -11,9 +11,11 @@
 //! storage. It only answers requests for the names in [`ServerOptions::hosts`], and WebSockets only
 //! from its own pages. Without that, any web page that its user visits could read the projects.
 //!
-//! Projects can come from strangers. [`Limits`] keep them from using too much memory.
+//! Projects can come from strangers. [`Limits`] keep them from using too much memory. Viewers
+//! cannot either: what is sent to many is shared, and connections that do not accept it are closed.
 
 mod api;
+mod connection;
 mod error;
 mod listing;
 mod live_socket;
@@ -21,7 +23,7 @@ mod load;
 mod open;
 
 use {
-    crate::{listing::Listing, open::Projects},
+    crate::{connection::Listener, listing::Listing, open::Projects},
     axum::{
         Router,
         http::{HeaderName, HeaderValue, header},
@@ -30,8 +32,8 @@ use {
     },
     kanga_kicad_project::DesignLimits,
     kanga_storage::Storage,
-    std::{sync::Arc, time::Duration},
-    tokio::sync::Semaphore,
+    std::{io, sync::Arc, time::Duration},
+    tokio::{net::TcpListener, sync::Semaphore},
     tower_http::{compression::CompressionLayer, set_header::SetResponseHeaderLayer},
 };
 
@@ -80,7 +82,11 @@ pub struct Limits {
     /// The most projects that are loaded at the same time.
     pub loading_projects: usize,
 
-    /// The most viewers that can follow projects at the same time.
+    /// The most connections at the same time. More have to wait.
+    pub connections: usize,
+
+    /// The most viewers that can follow projects at the same time. Each needs one connection, and
+    /// another now and then.
     pub viewers: usize,
 }
 
@@ -102,10 +108,11 @@ impl Default for Limits {
         Self {
             project_bytes: 256 << 20,
             project_files: 10_000,
-            design: DesignLimits { bytes: 512 << 20, sheets: 2_000, depth: 100 },
+            design: DesignLimits { bytes: 512 << 20, sheets: 2_000, depth: 100, memory: 1 << 30 },
             drawing_bytes: 1 << 30,
             open_projects: 64,
             loading_projects: 2,
+            connections: 2_000,
             viewers: 1_000,
         }
     }
@@ -123,7 +130,22 @@ struct Server {
     viewers: Arc<Semaphore>,
 }
 
-/// A server for the projects in `storage`. It has to run in a Tokio runtime with a clock.
+/// Serves the projects in `storage` to all who connect.
+///
+/// A connection is closed when nothing was sent on it either way for five minutes, or when the other
+/// side accepts less than 64 KiB in a minute although there is more.
+pub async fn serve(
+    listener: TcpListener,
+    storage: Arc<dyn Storage>,
+    options: ServerOptions,
+) -> io::Result<()> {
+    let listener = Listener::new(listener, options.limits.connections);
+    axum::serve(listener, router(storage, options)).await
+}
+
+/// What [`serve`] answers requests with. It has to run in a Tokio runtime with a clock. This does
+/// not see connections, so whoever uses it without [`serve`] has to limit those, and how long they
+/// last.
 pub fn router(storage: Arc<dyn Storage>, options: ServerOptions) -> Router {
     let hosts = options.hosts.clone().into();
     let viewers = Arc::new(Semaphore::new(options.limits.viewers));

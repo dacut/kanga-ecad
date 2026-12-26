@@ -67,9 +67,8 @@ fn messages() {
     ];
     check(&client.to_vec(), include_str!("examples/client-messages.json"));
 
-    let failed = ProjectInfo { error: Some("invalid project file".to_owned()), ..project() };
     let server = [
-        ServerMessage::Project(failed),
+        ServerMessage::Project(position()),
         ServerMessage::Reload { sheet: sheet.clone() },
         ServerMessage::Gone { sheet },
     ];

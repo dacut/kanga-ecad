@@ -3,10 +3,11 @@
 use {
     crate::{
         ServerOptions,
+        api::{json, project_info},
         error::ApiError,
         load::{Files, Loaded, compute, load},
     },
-    axum::http::StatusCode,
+    axum::{body::Bytes, http::StatusCode},
     kanga_kicad_common::Uuid,
     kanga_live::{LiveProject, View},
     kanga_storage::{Storage, check_path, is_project},
@@ -42,15 +43,26 @@ struct Listed {
 #[derive(Clone)]
 enum State {
     Loading,
-    Open(Arc<LiveProject>),
+    Open(Arc<Revision>),
     Failed(ApiError),
 }
 
-/// An open project, which stays open while this exists.
-pub(crate) struct OpenProject {
-    state: watch::Receiver<State>,
-    latest: Arc<LiveProject>,
+/// A revision of an open project.
+pub(crate) struct Revision {
+    pub(crate) live: LiveProject,
+
+    /// The [`ProjectInfo`](kanga_protocol::ProjectInfo) as JSON, which is the same for all who ask.
+    pub(crate) info: Bytes,
 }
+
+impl Revision {
+    fn new(live: LiveProject) -> Self {
+        Self { info: json(&project_info(&live)), live }
+    }
+}
+
+/// An open project, which stays open while this exists.
+pub(crate) struct OpenProject(watch::Receiver<State>);
 
 impl Projects {
     pub(crate) fn new(storage: Arc<dyn Storage>, options: ServerOptions) -> Self {
@@ -68,12 +80,10 @@ impl Projects {
         let mut state = self.join(path)?;
         let closed = |_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "the project was closed");
         let loaded = state.wait_for(|state| !matches!(state, State::Loading)).await;
-        let loaded = loaded.map_err(closed)?.clone();
-        match loaded {
-            State::Open(latest) => Ok(OpenProject { state, latest }),
-            State::Failed(error) => Err(error),
-            State::Loading => unreachable!("this was waited for"),
+        if let State::Failed(error) = &*loaded.map_err(closed)? {
+            return Err(error.clone());
         }
+        Ok(OpenProject(state))
     }
 
     /// Gives the state of a project, after starting its task if there is none.
@@ -129,11 +139,13 @@ impl Entry {
         let turn = shared.loading.acquire().await;
         let (mut files, loaded) = self.load().await;
         drop(turn);
-        let first = loaded
-            .and_then(|loaded| Ok((LiveProject::new(new_instance()?, loaded.view), loaded.read)));
+        let first = match loaded {
+            Ok(loaded) => first_revision(loaded).await,
+            Err(error) => Err(error),
+        };
         // The files that were read are those of the last revision without an error.
-        let (mut live, mut read) = match first {
-            Ok((live, read)) => (Arc::new(live), read),
+        let (mut latest, mut read) = match first {
+            Ok((latest, read)) => (Arc::new(latest), read),
             Err(error) => {
                 // Whoever comes after this tries again.
                 drop(self);
@@ -141,7 +153,7 @@ impl Entry {
                 return;
             }
         };
-        state.send_replace(State::Open(live.clone()));
+        state.send_replace(State::Open(latest.clone()));
 
         let options = &shared.options;
         let mut last_used = Instant::now();
@@ -166,24 +178,32 @@ impl Entry {
                     changed = Some(now);
                     continue;
                 }
-                Ok(_) => {
-                    changed = None;
+                Ok(now) => {
                     // Until it is compared with the last revision, which takes time as well.
                     let _turn = shared.loading.acquire().await;
+                    // That can take long, and somebody may be writing again by now. If the files
+                    // cannot be looked at, loading them says why.
+                    if let Ok(later) = files.now(&*self.shared.storage).await
+                        && later != now
+                    {
+                        changed = Some(later);
+                        continue;
+                    }
+                    changed = None;
                     let (now, loaded) = self.load().await;
                     files = now;
                     try_again = loaded.as_ref().is_err_and(ApiError::is_temporary);
                     let view = loaded.and_then(|loaded| check(loaded, &mut read));
-                    next_revision(live.clone(), view).await
+                    next_revision(latest.clone(), view).await
                 }
                 Err(error) => {
                     (changed, try_again) = (None, true);
-                    live.failed(error.message)
+                    next_revision(latest.clone(), Err(error)).await
                 }
             };
             if let Some(next) = next {
-                live = Arc::new(next);
-                state.send_replace(State::Open(live.clone()));
+                latest = Arc::new(next);
+                state.send_replace(State::Open(latest.clone()));
             }
         }
     }
@@ -225,17 +245,27 @@ fn check(loaded: Loaded, read: &mut BTreeSet<String>) -> Result<View, ApiError> 
     Ok(loaded.view)
 }
 
-/// The revision after `live`, if there is something new.
-async fn next_revision(
-    live: Arc<LiveProject>,
-    view: Result<View, ApiError>,
-) -> Option<LiveProject> {
-    let failed = live.clone();
+/// The first revision of a project, and the schematics that could be read.
+async fn first_revision(loaded: Loaded) -> Result<(Revision, BTreeSet<String>), ApiError> {
+    let instance = new_instance()?;
+    let revision = compute(move || Revision::new(LiveProject::new(instance, loaded.view))).await?;
+    Ok((revision, loaded.read))
+}
+
+/// The revision after `latest`, if there is something new.
+async fn next_revision(latest: Arc<Revision>, view: Result<View, ApiError>) -> Option<Revision> {
+    let failed = latest.clone();
     let result = match view {
-        Ok(view) => compute(move || live.updated(view)).await,
+        Ok(view) => compute(move || latest.live.updated(view).map(Revision::new)).await,
         Err(error) => Err(error),
     };
-    result.unwrap_or_else(|error| failed.failed(error.message))
+    match result {
+        Ok(next) => next,
+        Err(error) => {
+            let next = compute(move || failed.live.failed(error.message).map(Revision::new));
+            next.await.ok().flatten()
+        }
+    }
 }
 
 fn new_instance() -> Result<Uuid, ApiError> {
@@ -250,22 +280,17 @@ fn new_instance() -> Result<Uuid, ApiError> {
 }
 
 impl OpenProject {
-    /// The revision that was the latest when this was opened or last [refreshed](Self::refresh).
-    pub(crate) fn latest(&self) -> &Arc<LiveProject> {
-        &self.latest
-    }
-
-    /// The latest revision that there is.
-    pub(crate) fn refresh(&mut self) -> &Arc<LiveProject> {
-        if let State::Open(latest) = &*self.state.borrow_and_update() {
-            self.latest = latest.clone();
+    /// The latest revision that there is. It takes memory for as long as it is kept, so nobody
+    /// should while waiting for something.
+    pub(crate) fn latest(&mut self) -> Arc<Revision> {
+        match &*self.0.borrow_and_update() {
+            State::Open(latest) => latest.clone(),
+            State::Loading | State::Failed(_) => unreachable!("a project that was open stays so"),
         }
-        &self.latest
     }
 
-    /// Waits for a revision after the last one that this was refreshed to. Gives whether there will
-    /// be more.
+    /// Waits for a revision after the last one that this gave. Gives whether there will be more.
     pub(crate) async fn changed(&mut self) -> bool {
-        self.state.changed().await.is_ok()
+        self.0.changed().await.is_ok()
     }
 }

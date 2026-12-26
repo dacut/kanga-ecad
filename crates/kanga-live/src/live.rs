@@ -8,6 +8,14 @@ use {
 /// The most steps that a sheet keeps.
 const MAX_STEPS: usize = 64;
 
+/// The largest encoded change that a sheet keeps. It is sent to each viewer on its own, while whole
+/// scenes can be shared.
+const MAX_CHANGE_BYTES: usize = 128 << 10;
+
+/// The largest encoded scene that is compared with the one before it. Both take many times as much
+/// memory then.
+const MAX_COMPARED_BYTES: usize = 8 << 20;
+
 /// A revision of a live project.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct Position {
@@ -27,6 +35,9 @@ pub struct LiveProject {
     error: Option<String>,
     info_revision: u64,
     sheets: Vec<LiveSheet>,
+
+    /// Where each sheet is in [`Self::sheets`], by ID.
+    places: HashMap<String, usize>,
 }
 
 /// A sheet of a [`LiveProject`].
@@ -64,7 +75,8 @@ pub enum SheetChanges<'a> {
     Steps(&'a [Step]),
 
     /// The [whole scene](LiveSheet::scene). What the viewer has is too old, from another instance,
-    /// or so different that the changes would be larger.
+    /// or so different that the changes would be larger. Changes of more than 128 KiB and those of
+    /// scenes of more than 8 MiB are not kept.
     Reload,
 }
 
@@ -77,13 +89,16 @@ impl LiveProject {
     pub fn new(instance: Uuid, view: View) -> Self {
         let revision = 1;
         let sheets = view.sheets.into_iter();
+        let sheets: Vec<_> =
+            sheets.map(|(info, scene)| LiveSheet::new(info, scene, revision)).collect();
         Self {
             position: Position { instance, revision },
             name: view.name,
             problems: view.problems,
             error: None,
             info_revision: revision,
-            sheets: sheets.map(|(info, scene)| LiveSheet::new(info, scene, revision)).collect(),
+            places: places(&sheets),
+            sheets,
         }
     }
 
@@ -95,9 +110,7 @@ impl LiveProject {
             && self.problems == view.problems
             && self.sheets.iter().map(|sheet| &sheet.info).eq(view.sheets.iter().map(|(i, _)| i));
 
-        let old: HashMap<&str, &LiveSheet> =
-            self.sheets.iter().map(|sheet| (sheet.info.id.as_str(), sheet)).collect();
-        let sheets = view.sheets.into_iter().map(|(info, scene)| match old.get(info.id.as_str()) {
+        let sheets = view.sheets.into_iter().map(|(info, scene)| match self.sheet(&info.id) {
             Some(sheet) => sheet.updated(info, scene, revision),
             None => LiveSheet::new(info, scene, revision),
         });
@@ -112,6 +125,7 @@ impl LiveProject {
             problems: view.problems,
             error: None,
             info_revision: if has_same_info { self.info_revision } else { revision },
+            places: places(&sheets),
             sheets,
         })
     }
@@ -163,7 +177,7 @@ impl LiveProject {
 
     /// The sheet with an ID.
     pub fn sheet(&self, id: &str) -> Option<&LiveSheet> {
-        self.sheets.iter().find(|sheet| sheet.info.id == id)
+        self.places.get(id).map(|&place| &self.sheets[place])
     }
 
     /// What a viewer that shows the sheet as it was at `seen` is missing, or `None` if there is no
@@ -178,6 +192,20 @@ impl LiveProject {
     }
 }
 
+fn places(sheets: &[LiveSheet]) -> HashMap<String, usize> {
+    sheets.iter().enumerate().map(|(place, sheet)| (sheet.info.id.clone(), place)).collect()
+}
+
+/// The encoded change from one encoded scene to another, unless it is better to load that.
+fn change_between(old: &[u8], new: &[u8]) -> Option<Arc<[u8]>> {
+    if old.len().max(new.len()) > MAX_COMPARED_BYTES {
+        return None;
+    }
+    let change = SceneChange::between(&Scene::decode(old).ok()?, &Scene::decode(new).ok()?)?;
+    let change = change.encode();
+    (change.len() <= MAX_CHANGE_BYTES).then(|| change.into())
+}
+
 impl LiveSheet {
     fn new(info: SheetInfo, scene: Arc<[u8]>, revision: u64) -> Self {
         Self { info, scene, revision, steps: Vec::new() }
@@ -188,15 +216,13 @@ impl LiveSheet {
             return Self { info, ..self.clone() };
         }
 
-        let change = match (Scene::decode(&self.scene), Scene::decode(&scene)) {
-            (Ok(old), Ok(new)) => SceneChange::between(&old, &new),
-            _ => None,
-        };
         // Without a change, viewers have to load the scene again. That always works.
-        let Some(change) = change else { return Self::new(info, scene, revision) };
+        let Some(change) = change_between(&self.scene, &scene) else {
+            return Self::new(info, scene, revision);
+        };
 
         let mut steps = self.steps.clone();
-        steps.push(Step { from: self.revision, revision, change: change.encode().into() });
+        steps.push(Step { from: self.revision, revision, change });
 
         // Older steps go once there are too many, or once it is less to send the whole scene.
         let mut bytes = 0;
@@ -252,7 +278,11 @@ mod tests {
         let item = |(index, &radius): (usize, &u32)| {
             let geometry = Geometry::Circle { center: Point::default(), radius };
             let shape = Shape { layer: 0, stroke: None, fill: None, geometry };
-            Item { id: ItemId([index as u8 + 1; 16]), shapes: vec![shape], ..Item::default() }
+            Item {
+                id: ItemId([(index % 255) as u8 + 1; 16]),
+                shapes: vec![shape],
+                ..Item::default()
+            }
         };
         Scene {
             units_per_mm: 10,
@@ -279,6 +309,17 @@ mod tests {
             problems: Vec::new(),
             sheets: sheets.iter().map(sheet).collect(),
         }
+    }
+
+    /// The same, with IDs for many items.
+    fn large_view(sizes: &[u32]) -> View {
+        let mut scene = scene(sizes);
+        for (index, item) in scene.items.iter_mut().enumerate() {
+            item.id = ItemId((index as u128).to_be_bytes());
+        }
+        let mut view = view(&[("a", &[])]);
+        view.sheets[0].1 = scene.encode().into();
+        view
     }
 
     fn at(revision: u64) -> Position {
@@ -387,6 +428,25 @@ mod tests {
         sizes[7] = 4;
         let project = project.updated(view(&[("a", &sizes)])).unwrap();
         assert_eq!((steps(&project, "a", 101), steps(&project, "a", 102)), (None, Some(vec![103])));
+    }
+
+    /// What would take a lot of memory to compare or to send to each viewer is loaded again.
+    #[test]
+    fn large_changes() {
+        // One circle of many, whose shapes take about 20 bytes each.
+        let count = MAX_COMPARED_BYTES / scene(&[1; 100]).encode().len() * 100;
+        for (count, changed, is_kept) in [
+            (count / 2, 10, true),
+            (count / 2, MAX_CHANGE_BYTES / 10, false),
+            (count * 3 / 2, 10, false),
+        ] {
+            let mut sizes = vec![1; count];
+            let project = LiveProject::new(INSTANCE, large_view(&sizes));
+            sizes[..changed].fill(2);
+            let project = project.updated(large_view(&sizes)).unwrap();
+            assert_eq!(steps(&project, "a", 1).is_some(), is_kept, "{count} {changed}");
+            assert_eq!(steps(&project, "a", 2), Some(vec![]));
+        }
     }
 
     /// Viewers that look only now and then always end up with the same scenes.

@@ -37,6 +37,7 @@
 mod connect;
 mod instance;
 mod item;
+mod memory;
 mod misc;
 mod shape;
 mod sheet;
@@ -46,12 +47,14 @@ mod unique;
 mod util;
 
 use {
+    crate::memory::schematic_memory,
     kanga_kicad_common::{
         EmbeddedFiles, MIN_SCHEMATIC_VERSION, Paper, SCHEMATIC_VERSION, TitleBlock, Uuid,
     },
     kanga_kicad_sexpr::{
         Context, DecodeError, EncodeError, FileFormat, FormatMode, FromSexpr, List, ListDecoder,
-        Locator, ParseOptions, ReadError, ToSexpr, Value, from_str, pair, parse_with,
+        Locator, ParseErrorKind, ParseOptions, ReadError, ToSexpr, Value, from_str, pair,
+        parse_with,
     },
     kanga_kicad_symbol::{InvalidSymbol, SYMBOLS_UNCHANGED_SINCE, Symbol, encode_symbols},
 };
@@ -174,8 +177,40 @@ impl Schematic {
     /// still errors.
     pub fn parse_lenient(source: &str) -> Result<Self, ReadError> {
         let value = parse_with(source, &ParseOptions::new()).map_err(ReadError::Parse)?;
+        Self::decode_text(&value, source, true)
+    }
 
-        let mut schematic = Self::decode(&value, true).map_err(|error| {
+    /// Parses the text of a `.kicad_sch` file, as [`parse_lenient`](Self::parse_lenient) does or as
+    /// [`parse`](Self::parse) does, unless it could take more than `max_memory` bytes of memory to
+    /// do so. A small file can take hundreds of times its size. KiCad's own demos count
+    /// as 20 to 40 times that.
+    ///
+    /// Also gives how many of the bytes the schematic takes, at most. The rest was only needed to
+    /// read it. If there is not enough memory, this fails with [`ReadError::TooLarge`].
+    pub fn parse_within(
+        source: &str,
+        lenient: bool,
+        max_memory: u64,
+    ) -> Result<(Self, u64), ReadError> {
+        let options = ParseOptions::new().with_max_memory(max_memory);
+        let value = parse_with(source, &options).map_err(|error| match error.kind() {
+            ParseErrorKind::TooLarge => ReadError::TooLarge,
+            _ => ReadError::Parse(error),
+        })?;
+
+        // Both are there while the one is made from the other.
+        let memory = schematic_memory(&value);
+
+        if memory.saturating_add(value.parsing_memory()) > max_memory {
+            return Err(ReadError::TooLarge);
+        }
+
+        Ok((Self::decode_text(&value, source, lenient)?, memory))
+    }
+
+    /// Reads `value`, which was parsed from `source`. See [`decode`](Self::decode).
+    fn decode_text(value: &Value, source: &str, lenient: bool) -> Result<Self, ReadError> {
+        let mut schematic = Self::decode(value, lenient).map_err(|error| {
             let location = error.span().map(|span| span.location(source));
             ReadError::Decode { error, location }
         })?;

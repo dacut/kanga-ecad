@@ -3,7 +3,7 @@
 use {
     crate::{Item, Schematic},
     kanga_kicad_common::Uuid,
-    std::collections::HashSet,
+    std::collections::HashMap,
 };
 
 impl Schematic {
@@ -18,20 +18,17 @@ impl Schematic {
     /// Items whose UUIDs are not recorded ([`Uuid::NIL`]) then get one that depends on their place
     /// in the file ([`Uuid::derive`]). KiCad gives them random ones.
     pub fn make_uuids_unique(&mut self) -> bool {
-        let mut seen = HashSet::new();
+        let mut seen = SeenUuids::default();
         let mut changed = false;
         let mut has_missing = false;
 
-        seen.insert(self.uuid);
+        seen.add(&mut self.uuid.clone());
         self.for_each_item_uuid(|_, uuid| {
             if uuid.is_nil() {
                 has_missing = true;
                 return;
             }
-            while !seen.insert(*uuid) {
-                uuid.increment();
-                changed = true;
-            }
+            changed |= seen.add(uuid);
         });
 
         if has_missing {
@@ -39,9 +36,7 @@ impl Schematic {
             self.for_each_item_uuid(|index, uuid| {
                 if uuid.is_nil() {
                     *uuid = file.derive(index.to_be_bytes());
-                    while !seen.insert(*uuid) {
-                        uuid.increment();
-                    }
+                    seen.add(uuid);
                 }
             });
         }
@@ -89,9 +84,44 @@ impl Schematic {
     }
 }
 
+/// The UUIDs already read. Each has one that comes after it, where to look for the next that is not
+/// yet read: all from the UUID up to that one are. Without this, a file that repeats the same UUID
+/// takes a time that grows with the square of its size.
+#[derive(Default)]
+struct SeenUuids(HashMap<Uuid, Uuid>);
+
+impl SeenUuids {
+    /// Adds a UUID, increased until it is one not yet read. Returns whether it changed.
+    fn add(&mut self, uuid: &mut Uuid) -> bool {
+        let read = *uuid;
+
+        while let Some(&next) = self.0.get(uuid) {
+            *uuid = next;
+        }
+
+        let free = *uuid;
+        let mut next = free;
+        next.increment();
+        self.0.insert(free, next);
+
+        // All those passed on the way lead here now.
+        let mut passed = read;
+
+        while passed != free {
+            passed = self.0.insert(passed, next).unwrap_or(free);
+        }
+
+        read != free
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use crate::{Item, Schematic};
+    use {
+        crate::{Item, Junction, Schematic},
+        kanga_kicad_common::Uuid,
+        std::collections::HashSet,
+    };
 
     #[test]
     fn repeated_uuids() {
@@ -116,6 +146,43 @@ mod tests {
                 "00000000-0000-0000-0000-000000000102",
             ]
         );
+        assert!(!schematic.make_uuids_unique());
+    }
+
+    /// Many UUIDs that repeat, in files that would take minutes if each were counted up from the
+    /// start.
+    #[test]
+    fn many_repeated_uuids() {
+        const COUNT: u32 = 100_000;
+
+        let mut schematic = Schematic::new();
+        schematic.uuid = Uuid::from_legacy_timestamp(1);
+        // Two that repeat, of which the first runs into the second, and one that is as high as they
+        // get.
+        let uuid = |index| [10, COUNT / 2, u32::MAX][index as usize % 3];
+        let junction = |index| {
+            Item::Junction(Junction {
+                uuid: Uuid::from_legacy_timestamp(uuid(index)),
+                ..Junction::default()
+            })
+        };
+        schematic.items = (0..COUNT).map(junction).collect();
+        // The simple way, for a few.
+        let few = Schematic { items: schematic.items[..3_000].to_vec(), ..schematic.clone() };
+        let mut seen = HashSet::from([few.uuid]);
+        let expected = few.items.iter().filter_map(Item::uuid).map(|uuid| {
+            let mut uuid = *uuid;
+            while !seen.insert(uuid) {
+                uuid.increment();
+            }
+            uuid
+        });
+        let expected: Vec<_> = expected.collect();
+
+        assert!(schematic.make_uuids_unique());
+        let uuids: Vec<_> = schematic.items.iter().filter_map(Item::uuid).copied().collect();
+        assert_eq!(uuids[..3_000], expected);
+        assert_eq!(uuids.iter().collect::<HashSet<_>>().len(), COUNT as usize);
         assert!(!schematic.make_uuids_unique());
     }
 

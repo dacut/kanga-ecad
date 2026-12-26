@@ -15,7 +15,7 @@ use {
         INSTANCE_HEADER, PROTOCOL_VERSION, Permission, Position, ProjectEntry, ProjectInfo,
         REVISION_HEADER, SessionInfo, SheetInfo,
     },
-    serde::Deserialize,
+    serde::{Deserialize, Serialize},
 };
 
 #[derive(Debug, Deserialize)]
@@ -82,16 +82,28 @@ pub(crate) async fn session() -> Json<SessionInfo> {
     Json(SessionInfo { protocol_version: PROTOCOL_VERSION, permissions })
 }
 
-pub(crate) async fn projects(
-    State(server): State<Server>,
-) -> Result<Json<Vec<ProjectEntry>>, ApiError> {
-    let paths = server.listing.projects().await?;
+pub(crate) async fn projects(State(server): State<Server>) -> Result<Response, ApiError> {
+    Ok(json_response(server.listing.projects().await?))
+}
+
+/// A list of [`ProjectEntry`] as JSON, for the projects with these paths.
+pub(crate) fn project_entries(paths: Vec<String>) -> Bytes {
     let entry = |path: String| {
         let file = path.rsplit('/').next().unwrap_or(&path);
         let name = file.rsplit_once('.').map_or(file, |(name, _)| name).to_owned();
         ProjectEntry { path, name }
     };
-    Ok(Json(paths.into_iter().map(entry).collect()))
+    json(&paths.into_iter().map(entry).collect::<Vec<_>>())
+}
+
+/// What is sent to many is only turned into JSON once. Those who are slow to accept it then do not
+/// each take memory for all of it.
+pub(crate) fn json(value: &impl Serialize) -> Bytes {
+    serde_json::to_vec(value).expect("what the protocol has is valid JSON").into()
+}
+
+fn json_response(json: Bytes) -> Response {
+    ([(header::CONTENT_TYPE, "application/json")], json).into_response()
 }
 
 pub(crate) async fn open(
@@ -104,8 +116,8 @@ pub(crate) async fn open(
 pub(crate) async fn project(
     State(server): State<Server>,
     query: Parameters<ProjectQuery>,
-) -> Result<Json<ProjectInfo>, ApiError> {
-    Ok(Json(project_info(open(&server, query).await?.latest())))
+) -> Result<Response, ApiError> {
+    Ok(json_response(open(&server, query).await?.latest().info.clone()))
 }
 
 pub(crate) async fn scene(
@@ -113,12 +125,11 @@ pub(crate) async fn scene(
     query: Parameters<SceneQuery>,
 ) -> Result<Response, ApiError> {
     let SceneQuery { project, sheet } = parameters(query)?;
-    let project = server.projects.open(&project).await?;
-    let project = project.latest();
+    let project = &server.projects.open(&project).await?.latest().live;
     let Some(sheet) = project.sheet(&sheet) else {
         return Err(ApiError::new(StatusCode::NOT_FOUND, "there is no such sheet"));
     };
-    let Position { instance, revision } = position(project);
+    let Position { instance, revision } = position(project.position());
     let headers = [
         (header::CONTENT_TYPE.as_str(), "application/octet-stream".to_owned()),
         (INSTANCE_HEADER, instance),
@@ -127,8 +138,7 @@ pub(crate) async fn scene(
     Ok((headers, Bytes::from_owner(sheet.scene().clone())).into_response())
 }
 
-fn position(project: &LiveProject) -> Position {
-    let position = project.position();
+pub(crate) fn position(position: kanga_live::Position) -> Position {
     Position { instance: position.instance.to_string(), revision: position.revision }
 }
 
@@ -145,7 +155,7 @@ pub(crate) fn project_info(project: &LiveProject) -> ProjectInfo {
         }
     });
     ProjectInfo {
-        position: position(project),
+        position: position(project.position()),
         name: project.name().to_owned(),
         error: project.error().map(str::to_owned),
         problems: project.problems().to_vec(),

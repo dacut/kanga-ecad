@@ -2,33 +2,7 @@
   {
     "type": "project",
     "instance": "0b2f6a52-52a1-4a0e-a2f4-3c4d1d4f6a10",
-    "revision": 7,
-    "name": "demo",
-    "error": "invalid project file",
-    "problems": [
-      "demo/none.kicad_sch (used by demo/demo.kicad_sch) does not exist"
-    ],
-    "sheets": [
-      {
-        "id": "demo/demo.kicad_sch",
-        "name": "demo",
-        "page": "1",
-        "file": "demo/demo.kicad_sch",
-        "parent": null,
-        "size": [
-          297.0,
-          210.0
-        ]
-      },
-      {
-        "id": "demo/demo.kicad_sch/5c0f6ac6-5e0c-4c8c-9a6b-2f8d3b3f6a7e",
-        "name": "Power",
-        "page": "2",
-        "file": "demo/none.kicad_sch",
-        "parent": "demo/demo.kicad_sch",
-        "size": null
-      }
-    ]
+    "revision": 7
   },
   {
     "type": "reload",
