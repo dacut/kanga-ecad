@@ -1,0 +1,16 @@
+[package]
+name = "kanga-kicad-scene-compare"
+description = "Comparing drawings with KiCad's SVG files, for tests"
+keywords = ["kicad", "eda", "schematic", "drawing"]
+categories = ["graphics"]
+authors.workspace = true
+edition.workspace = true
+homepage.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+publish = false
+
+[dependencies]
+kanga-scene.workspace = true

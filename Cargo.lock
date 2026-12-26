@@ -12,6 +12,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "base64"
+version = "0.22.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
+
+[[package]]
 name = "bitflags"
 version = "2.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -241,6 +247,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "kanga-image-header"
+version = "0.1.0"
+
+[[package]]
 name = "kanga-kicad-annotate"
 version = "0.1.0"
 dependencies = [
@@ -284,6 +294,10 @@ dependencies = [
  "kanga-kicad-symbol",
  "regex",
 ]
+
+[[package]]
+name = "kanga-kicad-cli"
+version = "0.1.0"
 
 [[package]]
 name = "kanga-kicad-common"
@@ -390,7 +404,33 @@ dependencies = [
 ]
 
 [[package]]
-name = "kanga-kicad-scene-symbol"
+name = "kanga-kicad-scene-compare"
+version = "0.1.0"
+dependencies = [
+ "kanga-scene",
+]
+
+[[package]]
+name = "kanga-kicad-scene-schematic"
+version = "0.1.0"
+dependencies = [
+ "kanga-image-header",
+ "kanga-kicad-cli",
+ "kanga-kicad-common",
+ "kanga-kicad-connectivity",
+ "kanga-kicad-design",
+ "kanga-kicad-project",
+ "kanga-kicad-scene-compare",
+ "kanga-kicad-scene-shape",
+ "kanga-kicad-scene-symbol",
+ "kanga-kicad-schematic",
+ "kanga-kicad-symbol",
+ "kanga-scene",
+ "kanga-stroke-font",
+]
+
+[[package]]
+name = "kanga-kicad-scene-shape"
 version = "0.1.0"
 dependencies = [
  "kanga-kicad-common",
@@ -400,9 +440,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "kanga-kicad-scene-symbol"
+version = "0.1.0"
+dependencies = [
+ "kanga-kicad-cli",
+ "kanga-kicad-common",
+ "kanga-kicad-scene-compare",
+ "kanga-kicad-scene-shape",
+ "kanga-kicad-symbol",
+ "kanga-scene",
+ "kanga-stroke-font",
+]
+
+[[package]]
 name = "kanga-kicad-schematic"
 version = "0.1.0"
 dependencies = [
+ "base64",
+ "kanga-image-header",
  "kanga-kicad-common",
  "kanga-kicad-sexpr",
  "kanga-kicad-symbol",
@@ -428,6 +483,7 @@ version = "0.1.0"
 name = "kanga-scene-svg"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "kanga-scene",
 ]
 
@@ -435,6 +491,7 @@ dependencies = [
 name = "kanga-stroke-font"
 version = "0.1.0"
 dependencies = [
+ "kanga-kicad-cli",
  "kanga-kicad-common",
  "kanga-kicad-symbol",
 ]

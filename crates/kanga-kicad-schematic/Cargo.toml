@@ -12,6 +12,8 @@ rust-version.workspace = true
 version.workspace = true
 
 [dependencies]
+base64.workspace = true
+kanga-image-header.workspace = true
 kanga-kicad-common.workspace = true
 kanga-kicad-sexpr.workspace = true
 kanga-kicad-symbol.workspace = true

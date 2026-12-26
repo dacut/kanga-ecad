@@ -9,13 +9,14 @@ use {
         names::{PinNameFact, PinNameReference, escape_net_name, pin_net_name, uuid_hash},
     },
     kanga_kicad_common::{Uuid, sort_leniently, str_num_cmp},
-    kanga_kicad_design::Design,
+    kanga_kicad_design::{Design, Nets, is_label_operating_point},
     kanga_kicad_schematic::LabelKind,
     kanga_kicad_symbol::{PinType, Power, unescape},
     std::{
         cmp::Ordering,
         collections::{BTreeMap, BTreeSet, HashMap},
         rc::Rc,
+        sync::Arc,
     },
 };
 
@@ -155,6 +156,10 @@ pub(crate) struct Component {
     anchor: Node,
     best: Option<Claim>,
     pub items: Vec<ItemKey>,
+
+    /// The indexes of the records in it.
+    records: Vec<usize>,
+
     slots: Vec<SlotKey>,
     name_slot: Option<SlotKey>,
     base_name: String,
@@ -299,6 +304,9 @@ pub(crate) struct Graph {
 
     /// The symbol pins in each sheet use.
     pub pins: HashMap<ItemKey, PinInfo>,
+
+    /// The names items' nets have on their own sheets, without a path.
+    pub short_names: HashMap<ItemKey, Arc<str>>,
 }
 
 /// A symbol pin in one sheet use.
@@ -435,7 +443,83 @@ pub(crate) fn build(design: &Design<'_>, aliases: &BusAliases) -> Graph {
     }
 
     name_components(&mut components, &slots, &slot_index, &order);
-    Graph { components, pins }
+    let mut short_names = HashMap::new();
+
+    for component in &components {
+        add_short_names(component, &records, &slots, &slot_index, &order, &mut short_names);
+    }
+
+    Graph { components, pins, short_names }
+}
+
+/// Finds the names that the items of a net or bus know it by on their own sheets (the `localName`
+/// of KiCad's `ITEM_RESULT`), which can differ from the one it has in the whole design.
+fn add_short_names(
+    component: &Component,
+    records: &[Record],
+    slots: &[Slot],
+    slot_index: &HashMap<SlotKey, usize>,
+    order: &Order,
+    names: &mut HashMap<ItemKey, Arc<str>>,
+) {
+    let Some(best) = &component.best else { return };
+
+    // Islands that share a name on a sheet all have the strongest one's.
+    let mut parents: Vec<usize> = (0..component.records.len()).collect();
+    let root = |parents: &[usize], mut at: usize| {
+        while parents[at] != at {
+            at = parents[at];
+        }
+        at
+    };
+
+    if component.kind == NetKind::Signal {
+        let mut named: HashMap<(usize, &str), usize> = HashMap::new();
+
+        for (position, &index) in component.records.iter().enumerate() {
+            for edge in &records[index].edges {
+                let NameKey::Sheet(sheet, name) = edge else { continue };
+                let first = *named.entry((*sheet, name)).or_insert(position);
+                let (from, to) = (root(&parents, position), root(&parents, first));
+                parents[from] = to;
+            }
+        }
+    }
+
+    let mut strongest: HashMap<usize, &Claim> = HashMap::new();
+
+    for (position, &index) in component.records.iter().enumerate() {
+        let Some(claim) = records[index].claims.first() else { continue };
+        let group = strongest.entry(root(&parents, position)).or_insert(claim);
+
+        if order.claim_less(group, claim) {
+            *group = claim;
+        }
+    }
+
+    for (position, &index) in component.records.iter().enumerate() {
+        let record = &records[index];
+        let name = match record.claims.first() {
+            Some(claim) if claim.priority == Priority::Pin && best.priority == Priority::Pin => {
+                &component.base_name
+            }
+            Some(_) => &strongest[&root(&parents, position)].name,
+            None => {
+                let slot = component.name_slot.and_then(|key| slot_index.get(&key));
+                slot.map_or(&best.name, |&slot| &slots[slot].local_name)
+            }
+        };
+        let name: Arc<str> = name.as_str().into();
+        let sheet = record.sheet;
+        names.extend(record.items.iter().map(|&uuid| (ItemKey { uuid, sheet }, name.clone())));
+
+        // What names an island keeps its own name.
+        if let Some(claim) = record.claims.first()
+            && claim.priority != Priority::Pin
+        {
+            names.insert(claim.source, claim.name.as_str().into());
+        }
+    }
 }
 
 /// KiCad's `SCH_SHEET_PATH::PathHumanReadable( true, false, true )`: `/`, then the names of the
@@ -467,7 +551,7 @@ fn sheet_path_text(design: &Design<'_>, sheet: usize) -> String {
             continue;
         }
 
-        let name = design.resolve_sheet_text(index, &unescape(&use_.path.name));
+        let name = design.text(Nets::Pending).resolve_sheet_text(index, &unescape(&use_.path.name));
         text.push_str(&escape_net_name(&name));
         text.push('/');
     }
@@ -579,7 +663,10 @@ fn sheet_sources(
 
                     let (priority, name, nc_name, drives) = if global || local {
                         let name = if global_parent || local_parent {
-                            escape_net_name(&design.shown_field(index, "Value").unwrap_or_default())
+                            {
+                                let value = design.text(Nets::Pending).shown_field(index, "Value");
+                                escape_net_name(&value.unwrap_or_default())
+                            }
                         } else {
                             escape_net_name(&pin.name)
                         };
@@ -635,7 +722,7 @@ fn sheet_sources(
                 };
 
                 let claim = priority.map(|priority| {
-                    let name = label_name(design, sheet, &item.text);
+                    let name = label_name(design, sheet, &item.text, &item.fields);
                     let mut claim = claim(priority, item.id, name.clone(), name);
 
                     if priority == Priority::HierLabel {
@@ -650,7 +737,7 @@ fn sheet_sources(
             }
             Kind::SheetPin => {
                 let child = item.sheet.and_then(|uuid| children[sheet].get(&uuid).copied());
-                let name = label_name(design, child.unwrap_or(sheet), &item.text);
+                let name = label_name(design, child.unwrap_or(sheet), &item.text, &[]);
                 let claim = Claim {
                     output_shape: item.output_shape,
                     port_sheet: child,
@@ -674,12 +761,26 @@ fn sheet_sources(
     sources
 }
 
-/// A label's name: its text with variables resolved, escaped for nets.
-fn label_name(design: &Design<'_>, sheet: usize, text: &str) -> String {
+/// A label's name: its text with variables resolved, including those for its fields, escaped for
+/// nets.
+fn label_name(
+    design: &Design<'_>,
+    sheet: usize,
+    text: &str,
+    fields: &[(String, String)],
+) -> String {
     let text = unescape(text);
 
     let shown = if text.contains("${") || text.contains("@{") {
-        design.resolve_sheet_text(sheet, &text)
+        design.text(Nets::Pending).resolve_sheet_text_with(sheet, &text, |name| match name {
+            // These depend on the net, which the label's name is needed to find.
+            "NET_NAME" | "SHORT_NET_NAME" | "NET_CLASS" => Some(String::new()),
+            name if is_label_operating_point(name) => Some(String::new()),
+            name => {
+                let (_, value) = fields.iter().find(|(field, _)| field == name)?;
+                Some(unescape(value))
+            }
+        })
     } else {
         text
     };
@@ -856,6 +957,7 @@ fn bind_bundle(
     order: &Order,
 ) -> (Component, Vec<Slot>) {
     let mut items = Vec::new();
+    let mut own_records = Vec::new();
     let mut claims: Vec<BundleClaim<'_>> = Vec::new();
 
     for (node, _) in partition {
@@ -863,6 +965,7 @@ fn bind_bundle(
         let Some(&index) = record_index.get(&(*sheet, *anchor)) else { continue };
         let record = &records[index];
         items.extend(record.items.iter().map(|&uuid| ItemKey { uuid, sheet: *sheet }));
+        own_records.push(index);
 
         for (position, claim) in record.claims.iter().enumerate() {
             if let Some(schema) = &claim.schema {
@@ -893,6 +996,7 @@ fn bind_bundle(
         anchor: partition[0].0.clone(),
         best: None,
         items,
+        records: own_records,
         slots: Vec::new(),
         name_slot: None,
         base_name: String::new(),
@@ -1068,6 +1172,7 @@ fn derive_signal(
 ) -> Component {
     let mut summary = Summary::default();
     let mut items = Vec::new();
+    let mut own_records = Vec::new();
     let mut component_slots = Vec::new();
     let mut name_slot: Option<SlotKey> = None;
     let mut no_connect_marker = false;
@@ -1078,6 +1183,7 @@ fn derive_signal(
                 let Some(&index) = record_index.get(&(*sheet, *anchor)) else { continue };
                 let record = &records[index];
                 items.extend(record.items.iter().map(|&uuid| ItemKey { uuid, sheet: *sheet }));
+                own_records.push(index);
                 no_connect_marker |= record.no_connect.is_some();
                 let witnesses: Vec<ItemKey> =
                     record.witnesses.iter().map(|&uuid| ItemKey { uuid, sheet: *sheet }).collect();
@@ -1147,6 +1253,7 @@ fn derive_signal(
         anchor: partition[0].0.clone(),
         best: summary.best,
         items,
+        records: own_records,
         slots: component_slots,
         name_slot,
         collision_base: base_name.clone(),

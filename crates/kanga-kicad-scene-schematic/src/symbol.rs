@@ -1,0 +1,272 @@
+//! Symbols and their fields.
+
+use {
+    crate::{
+        Drawing, SchematicLayer, SheetPart, position,
+        sheet::cross,
+        text::{measured_style, with_name},
+        vector,
+    },
+    kanga_kicad_common::{Angle, HorizontalAlign, Property, SchCoord, VerticalAlign},
+    kanga_kicad_scene_shape::{
+        Bezier, Canvas, Vector, draw_text, is_vertical, paint, polyline, text_bounds,
+    },
+    kanga_kicad_scene_symbol::{
+        DrawOptions, LineOptions, SymbolBounds, SymbolItem, SymbolLayer, placed_symbol,
+    },
+    kanga_kicad_schematic::{PlacedPin, PlacedSymbol},
+    kanga_kicad_symbol::{DrawItem, PinType, Placement, Power, Symbol, unescape},
+    kanga_scene::{Bounds, Geometry, ItemId, Paint, Shape, Stroke},
+    std::collections::VecDeque,
+};
+
+impl Drawing<'_> {
+    /// Adds a symbol: the one at an index in the design's.
+    pub(crate) fn symbol(&mut self, index: usize) {
+        let design = self.design;
+        let use_ = &design.symbols[index];
+        let placed = use_.symbol;
+        let placement = placed.placement();
+
+        // Unlike this, those that are only in a sheet that is not to be fitted look normal.
+        let not_fitted = use_.own_attributes.dnp;
+
+        if let Some(definition) = use_.variant_lib_symbol.or(use_.lib_symbol) {
+            let unit = u32::try_from(use_.unit).unwrap_or(0);
+            let body_style = u32::try_from(placed.body_style).unwrap_or(0);
+            let mut symbol = definition.clone();
+            let pins = self.resolve(&mut symbol, index, unit, body_style);
+
+            let options = DrawOptions {
+                // KiCad does not use the schematic's width here.
+                lines: LineOptions { width: SchCoord::from_mils(6), ..self.options.lines },
+                text_width: self.options.lines.width,
+                text_offset_ratio: self.options.text_offset_ratio,
+                pin_symbol_size: self.options.pin_symbol_size,
+                hidden_pins: self.options.hidden_pins,
+                hidden_fields: self.options.hidden_fields,
+            };
+            let parts = placed_symbol(&symbol, unit, body_style, &placement, &options);
+
+            let mut body = Vec::new();
+            let mut pin_parts = Vec::new();
+            let mut pins = pins.into_iter();
+            for (part, mut shapes) in parts {
+                for shape in &mut shapes {
+                    shape.layer =
+                        SchematicLayer::from(SymbolLayer::ALL[shape.layer as usize]).into();
+                }
+                match part {
+                    SymbolItem::Drawing(unit, item)
+                        if symbol.units[unit as usize].items[item as usize].as_pin().is_some() =>
+                    {
+                        pin_parts.extend(pins.next().map(|id| (id, shapes)));
+                    }
+                    _ => body.extend(shapes),
+                }
+            }
+
+            self.push_part(ItemId(placed.uuid.0), None, not_fitted, body);
+            for (id, shapes) in pin_parts {
+                self.push_part(id, Some(placed.uuid), not_fitted, shapes);
+            }
+
+            if not_fitted
+                && self.options.not_fitted_markers
+                && let Some(area) = SymbolBounds::new(definition, unit, body_style, &placement)
+            {
+                // Not faded, unlike the rest.
+                let cross = cross(area.body, area.with_pins);
+                let id = SheetPart::Cross.id(placed.uuid);
+                self.push_part(id, Some(placed.uuid), false, vec![cross]);
+            }
+        }
+
+        let is_label = use_.lib_symbol.is_some_and(is_like_label);
+        for (field_index, field) in placed.properties.iter().enumerate() {
+            if field.hidden && !self.options.hidden_fields {
+                continue;
+            }
+            let text = self.text().shown_field(index, &field.name).unwrap_or_default();
+            let text = with_name(field, text);
+            let mut shapes = self.symbol_field(placed, &placement, field, &text);
+            if is_label && field.name == "Value" {
+                let area = placed_field_bounds(placed, &placement, field, &text);
+                let upright = is_vertical(field.angle) == placement.swaps_axes();
+                shapes.extend(label_icon(area, upright));
+            }
+            let id = SheetPart::Field(field_index as u32).id(placed.uuid);
+            self.push_part(id, Some(placed.uuid), not_fitted, shapes);
+        }
+    }
+
+    /// Gives the pins of a symbol's definition the names and functions they have where it is
+    /// placed, and resolves its text. Returns the pins' IDs.
+    fn resolve(
+        &self,
+        symbol: &mut Symbol,
+        index: usize,
+        unit: u32,
+        body_style: u32,
+    ) -> Vec<ItemId> {
+        // Pins are recorded for the usual definition. A variant's may have them in another order.
+        let use_ = &self.design.symbols[index];
+        let placed = use_.symbol;
+        let definition = use_.lib_symbol.or(use_.variant_lib_symbol);
+        let mut usual_pins: VecDeque<_> = definition
+            .into_iter()
+            .flat_map(|definition| placed.placed_pins(definition))
+            .filter(|pin| pin.part.is_part_of(unit, body_style))
+            .collect();
+
+        let mut pins = Vec::new();
+        // KiCad unescapes the result once more when it draws it, but not text without variables.
+        let resolve = |text: &mut String| {
+            if text.contains("${") || text.contains("@{") {
+                *text = self.text().resolve_symbol_text(index, &unescape(text));
+            }
+        };
+
+        for part in &mut symbol.units {
+            if !part.is_part_of(unit, body_style) {
+                continue;
+            }
+            let part_of = (part.unit, part.body_style);
+
+            for item in &mut part.items {
+                match item {
+                    DrawItem::Text(text) => resolve(&mut text.text),
+                    DrawItem::TextBox(text_box) => resolve(&mut text_box.text),
+                    DrawItem::Pin(pin) => {
+                        let is_same = |usual: &PlacedPin<'_>| {
+                            (usual.part.unit, usual.part.body_style) == part_of
+                                && usual.pin.number == pin.number
+                                && usual.pin.position == pin.position
+                                && usual.pin.electrical_type == pin.electrical_type
+                        };
+                        let found = usual_pins.iter().position(is_same);
+                        let Some(usual) = found.and_then(|index| usual_pins.remove(index)) else {
+                            // KiCad does not use such definitions.
+                            let key = pin.number.bytes().chain((pins.len() as u32).to_be_bytes());
+                            pins.push(ItemId(placed.uuid.derive(key).0));
+                            continue;
+                        };
+
+                        pin.name.clone_from(&usual.pin.name);
+                        pin.shape = usual.pin.shape;
+                        if let (Some(name), Some(function)) = (usual.alternate, usual.function()) {
+                            pin.electrical_type = function.electrical_type;
+                            pin.shape = function.shape;
+                            pin.name = name.to_owned();
+                        }
+                        pins.push(ItemId(usual.uuid.0));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        pins
+    }
+
+    fn symbol_field(
+        &self,
+        placed: &PlacedSymbol,
+        placement: &Placement,
+        field: &Property,
+        text: &str,
+    ) -> Vec<Shape> {
+        let layer = match field.name.as_str() {
+            "Reference" => SchematicLayer::Reference,
+            "Value" => SchematicLayer::Value,
+            _ => SchematicLayer::Field,
+        };
+        let angle = match (placement.swaps_axes(), is_vertical(field.angle)) {
+            (false, _) => field.angle,
+            (true, true) => Angle::ZERO,
+            (true, false) => Angle(90.0),
+        };
+
+        // Fields turn with the symbol but stay readable. For that, KiCad finds the area the text
+        // covers if it is turned, and centers it there.
+        let area = placed_field_bounds(placed, placement, field, text);
+        let center = [area.left + area.width() / 2, area.top + area.height() / 2];
+        let mut style = self.field_style(field, angle);
+        style.justify.horizontal = HorizontalAlign::Center;
+        style.justify.vertical = VerticalAlign::Center;
+
+        let mut canvas = Canvas::default();
+        let paint = paint(field.effects.font.color);
+        draw_text(&mut canvas, layer, paint, text, vector(center), &style);
+        canvas.shapes
+    }
+}
+
+/// The area that a field of a symbol covers on the sheet.
+fn placed_field_bounds(
+    placed: &PlacedSymbol,
+    placement: &Placement,
+    field: &Property,
+    text: &str,
+) -> Bounds {
+    // The position is on the sheet, but what the text covers around it turns with the symbol.
+    let area = text_bounds(text, &measured_style(field), is_vertical(field.angle));
+    let [x1, y1] = placement.turn([area.left, area.top]);
+    let [x2, y2] = placement.turn([area.right, area.bottom]);
+    let [x, y] = position(field.position);
+    debug_assert_eq!(placement.origin, placed.position);
+    Bounds {
+        left: x + x1.min(x2),
+        top: y + y1.min(y2),
+        right: x + x1.max(x2),
+        bottom: y + y1.max(y2),
+    }
+}
+
+/// Whether a symbol works like a local label: a power symbol with one pin that is only for its own
+/// sheet.
+fn is_like_label(symbol: &Symbol) -> bool {
+    let items = symbol.units.iter().flat_map(|unit| &unit.items);
+    let mut pins = items.filter_map(DrawItem::as_pin);
+    symbol.power == Some(Power::Local)
+        && pins.next().is_some_and(|pin| pin.electrical_type == PinType::PowerIn)
+        && pins.next().is_none()
+}
+
+/// The icon in front of a name that is only for its own sheet: a pin as on maps.
+fn label_icon(area: Bounds, upright: bool) -> Vec<Shape> {
+    let [left, right, bottom] = [area.left, area.right, area.bottom].map(|v| v as f64);
+    let [width, height] = [area.width(), area.height()].map(|v| v as f64);
+    let (origin, size) = if upright {
+        ([left - height / 2.0, bottom - height / 6.0], height / 1.5)
+    } else {
+        ([right - width / 6.0, bottom + width / 2.0], width / 1.5)
+    };
+
+    // As wide as a golden rectangle that is one unit high.
+    let across = 0.618_034;
+    let place = |[x, y]: Vector| {
+        let [x, y] = [(x * size).trunc(), (y * size).trunc()];
+        let [x, y] = if upright { [x, y] } else { [y, -x] };
+        [origin[0] + x, origin[1] + y]
+    };
+    let shoulder = -2.0 / 3.0;
+    let curves = [
+        [[across / 2.0, 0.0], [across / 2.0, -0.25], [0.0, -0.4], [0.0, shoulder]],
+        [[0.0, shoulder], [0.0, -1.15], [across, -1.15], [across, shoulder]],
+        [[across, shoulder], [across, -0.4], [across / 2.0, -0.25], [across / 2.0, 0.0]],
+    ];
+
+    let mut canvas = Canvas::default();
+    let layer = SchematicLayer::Value;
+    let width = (size / 10.0) as u32;
+    for curve in curves {
+        let points = Bezier(curve.map(place)).flatten();
+        canvas.stroke(layer, width, Paint::Layer, polyline(&points, false));
+    }
+    let center = kanga_kicad_scene_shape::point(place([across / 2.0, shoulder]));
+    let radius = (size / 15.0) as u32;
+    let circle = Geometry::Circle { center, radius };
+    let stroke = Stroke { width, paint: Paint::Layer, dashes: Vec::new() };
+    canvas.shape(layer, Some(stroke), Some(Paint::Layer), circle);
+    canvas.shapes
+}

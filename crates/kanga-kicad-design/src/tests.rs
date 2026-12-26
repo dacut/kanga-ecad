@@ -2,6 +2,7 @@
 
 use {
     super::*,
+    crate::text::MAX_EXPANSION,
     kanga_kicad_common::Uuid,
     kanga_kicad_project::{LoadOptions, MemoryFiles},
     kanga_kicad_schematic::InstancePath,
@@ -684,6 +685,12 @@ fn text_variables() {
         "U1B B U1"
     );
     assert_eq!(design.resolve_sheet_text(0, "${SHEETPATH} ${VALUE}"), "/ ${VALUE}");
+
+    // What text of its own something has counts once towards the limit.
+    let long = "x".repeat(MAX_EXPANSION / 2 + 1);
+    let own = |name: &str| (name == "OWN").then(|| long.clone());
+    let shown = design.text(Nets::Unknown).resolve_sheet_text_with(0, "${OWN}", own);
+    assert!(shown == long);
 }
 
 #[test]

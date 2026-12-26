@@ -13,7 +13,8 @@
 //! ```
 
 use {
-    kanga_scene::{Bounds, Color, Geometry, Layer, Paint, Point, Scene, Shape, Stroke},
+    base64::{display::Base64Display, engine::general_purpose::STANDARD},
+    kanga_scene::{Bounds, Color, Geometry, Image, Layer, Paint, Point, Scene, Shape, Stroke},
     std::{
         f64::consts::PI,
         fmt::{self, Write},
@@ -26,7 +27,11 @@ use {
 /// single straight line of width zero, so leave a margin around it.
 ///
 /// Each layer is a group with the layer's name in its `data-layer` attribute. Shapes on layers that
-/// do not exist are left out.
+/// do not exist are left out, as are images that do not.
+///
+/// What is faded hides what is below it, as it would if it were not. Its colors are mixed with
+/// white, since most images without a background are shown on that. Images are only made
+/// transparent.
 pub fn to_svg(scene: &Scene, area: Bounds) -> String {
     let mut out = String::new();
     write_svg(&mut out, scene, area).expect("writing to a string does not fail");
@@ -50,17 +55,19 @@ fn write_svg(out: &mut String, scene: &Scene, area: Bounds) -> fmt::Result {
     )?;
     writeln!(out, r#"<g fill="none" stroke-linecap="round" stroke-linejoin="round">"#)?;
 
-    let mut shapes: Vec<Vec<&Shape>> = vec![Vec::new(); scene.layers.len()];
-    for shape in scene.items.iter().flat_map(|item| &item.shapes) {
-        if let Some(shapes) = shapes.get_mut(shape.layer as usize) {
-            shapes.push(shape);
+    let mut shapes: Vec<Vec<(&Shape, bool)>> = vec![Vec::new(); scene.layers.len()];
+    for item in &scene.items {
+        for shape in &item.shapes {
+            if let Some(shapes) = shapes.get_mut(shape.layer as usize) {
+                shapes.push((shape, item.faded));
+            }
         }
     }
 
     for (layer, shapes) in scene.layers.iter().zip(shapes) {
         writeln!(out, r#"<g data-layer="{}">"#, escape(&layer.name))?;
-        for shape in shapes {
-            write_shape(out, shape, layer)?;
+        for (shape, faded) in shapes {
+            write_shape(out, shape, layer, &scene.images, faded)?;
         }
         writeln!(out, "</g>")?;
     }
@@ -68,7 +75,19 @@ fn write_svg(out: &mut String, scene: &Scene, area: Bounds) -> fmt::Result {
     writeln!(out, "</g>\n</svg>")
 }
 
-fn write_shape(out: &mut String, shape: &Shape, layer: &Layer) -> fmt::Result {
+fn write_shape(
+    out: &mut String,
+    shape: &Shape,
+    layer: &Layer,
+    images: &[Image],
+    faded: bool,
+) -> fmt::Result {
+    if let Geometry::Image { image, corners, opacity } = &shape.geometry {
+        let image = images.get(*image as usize);
+        let opacity = if faded { opacity / 2 } else { *opacity };
+        return image.map_or(Ok(()), |image| write_image(out, image, *corners, opacity));
+    }
+
     match &shape.geometry {
         // SVG does not draw circles without a radius, but it does draw points.
         Geometry::Circle { center, radius: radius @ 1.. } => {
@@ -84,11 +103,11 @@ fn write_shape(out: &mut String, shape: &Shape, layer: &Layer) -> fmt::Result {
     if let Some(fill) = shape.fill
         && !matches!(shape.geometry, Geometry::Lines(_))
     {
-        write_paint(out, "fill", fill, layer)?;
+        write_paint(out, "fill", fill, layer, faded)?;
     }
 
     if let Some(Stroke { width, paint, dashes }) = &shape.stroke {
-        write_paint(out, "stroke", *paint, layer)?;
+        write_paint(out, "stroke", *paint, layer, faded)?;
 
         if *width == 0 {
             // One pixel, at any zoom.
@@ -109,11 +128,38 @@ fn write_shape(out: &mut String, shape: &Shape, layer: &Layer) -> fmt::Result {
     writeln!(out, "/>")
 }
 
-fn write_paint(out: &mut String, attribute: &str, paint: Paint, layer: &Layer) -> fmt::Result {
+/// Writes an image as one of size 1, moved to where it goes.
+fn write_image(
+    out: &mut String,
+    image: &Image,
+    [start, across, down]: [Point; 3],
+    opacity: u8,
+) -> fmt::Result {
+    let side = |end: Point| {
+        [(end.x, start.x), (end.y, start.y)].map(|(to, from)| i64::from(to) - i64::from(from))
+    };
+    let ([a, b], [c, d]) = (side(across), side(down));
+    out.push_str(r#"<image width="1" height="1" preserveAspectRatio="none""#);
+    write!(out, r#" transform="matrix({a} {b} {c} {d} {} {})""#, start.x, start.y)?;
+    if opacity < 255 {
+        write!(out, r#" opacity="{:.3}""#, f64::from(opacity) / 255.0)?;
+    }
+    let data = Base64Display::new(&image.data, &STANDARD);
+    writeln!(out, r#" href="data:{};base64,{data}"/>"#, escape(&image.media_type))
+}
+
+fn write_paint(
+    out: &mut String,
+    attribute: &str,
+    paint: Paint,
+    layer: &Layer,
+    faded: bool,
+) -> fmt::Result {
     let Color { r, g, b, a } = match paint {
         Paint::Layer => layer.color,
         Paint::Color(color) => color,
     };
+    let [r, g, b] = [r, g, b].map(|v| if faded { v.midpoint(255) } else { v });
 
     write!(out, r##" {attribute}="#{r:02x}{g:02x}{b:02x}""##)?;
     if a < 255 {
@@ -144,6 +190,8 @@ fn write_path(out: &mut String, geometry: &Geometry) -> fmt::Result {
         },
         // Any with a radius is drawn as an element of its own.
         Geometry::Circle { center, .. } => write_line(out, &[*center]),
+        // As are these.
+        Geometry::Image { .. } => Ok(()),
     }
 }
 
@@ -185,14 +233,15 @@ mod tests {
 
     /// Draws one shape and returns its element.
     fn draw(stroke: Option<Stroke>, fill: Option<Paint>, geometry: Geometry) -> String {
+        draw_item(false, Shape { layer: 0, stroke, fill, geometry })
+    }
+
+    fn draw_item(faded: bool, shape: Shape) -> String {
         let scene = Scene {
             units_per_mm: 10,
             layers: vec![Layer { name: "a<\"&\n\0".to_owned(), color: Color::rgb(1, 2, 255) }],
-            items: vec![Item {
-                id: ItemId::NONE,
-                parent: None,
-                shapes: vec![Shape { layer: 0, stroke, fill, geometry }],
-            }],
+            images: vec![Image { media_type: "image/png".to_owned(), data: b"file".to_vec() }],
+            items: vec![Item { id: ItemId::NONE, parent: None, faded, shapes: vec![shape] }],
         };
         let svg = to_svg(&scene, Bounds { left: -5, top: 0, right: 10, bottom: 20 });
         let lines: Vec<&str> = svg.lines().collect();
@@ -258,6 +307,33 @@ mod tests {
         let thinnest = Stroke { width: 0, paint: Paint::Layer, dashes: vec![4, 2] };
         let line = Geometry::Polyline { points: points(&[[0, 0], [9, 0]]), closed: false };
         assert!(!draw(Some(thinnest), None, line).contains("dash"));
+    }
+
+    #[test]
+    fn faded() {
+        let circle = Geometry::Circle { center: Point { x: 3, y: 4 }, radius: 5 };
+        let red = Paint::Color(Color { r: 255, g: 0, b: 0, a: 51 });
+        let shape = Shape { layer: 0, stroke: stroke(1), fill: Some(red), geometry: circle };
+        assert_eq!(
+            draw_item(true, shape),
+            concat!(
+                r##"<circle cx="3" cy="4" r="5" fill="#ff7f7f" fill-opacity="0.200" "##,
+                r##"stroke="#8080ff" stroke-width="1"/>"##
+            )
+        );
+    }
+
+    #[test]
+    fn images() {
+        let corners = [[5, 6], [5, -4], [25, 6]].map(|[x, y]| Point { x, y });
+        assert_eq!(
+            draw(None, None, Geometry::Image { image: 0, corners, opacity: 51 }),
+            concat!(
+                r#"<image width="1" height="1" preserveAspectRatio="none" "#,
+                r#"transform="matrix(0 -10 20 0 5 6)" opacity="0.200" "#,
+                r#"href="data:image/png;base64,ZmlsZQ=="/>"#
+            )
+        );
     }
 
     #[test]

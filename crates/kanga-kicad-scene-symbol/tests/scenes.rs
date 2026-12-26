@@ -2,7 +2,7 @@
 
 use {
     kanga_kicad_common::{SCHEMATIC_VERSION, SchCoord},
-    kanga_kicad_scene_symbol::{DrawOptions, SymbolItem, SymbolLayer, symbol_scene},
+    kanga_kicad_scene_symbol::{DrawOptions, LineOptions, SymbolItem, SymbolLayer, symbol_scene},
     kanga_kicad_symbol::SymbolLib,
     kanga_scene::{Color, Geometry, ItemId, Paint, Point, Scene, Shape, Stroke},
 };
@@ -267,7 +267,8 @@ fn extreme_sizes() {
     let large = SchCoord(i32::MAX);
     for (text_offset_ratio, size) in [(0.15, SchCoord(1)), (1e300, large), (f64::NAN, large)] {
         let options = DrawOptions {
-            line_width: size,
+            lines: LineOptions { width: size, ..LineOptions::default() },
+            text_width: size,
             text_offset_ratio,
             pin_symbol_size: size,
             hidden_pins: true,

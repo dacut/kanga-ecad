@@ -17,9 +17,11 @@
 //! let scene = Scene {
 //!     units_per_mm: 10_000,
 //!     layers: vec![Layer { name: "Wires".to_owned(), ..Layer::default() }],
+//!     images: Vec::new(),
 //!     items: vec![Item {
 //!         id: ItemId([1; 16]),
 //!         parent: None,
+//!         faded: false,
 //!         shapes: vec![Shape {
 //!             layer: 0,
 //!             stroke: Some(Stroke { width: 1_524, paint: Paint::Layer, dashes: Vec::new() }),
@@ -50,6 +52,9 @@ pub struct Scene {
     /// The layers, from the one drawn first (at the back) to the one drawn last.
     pub layers: Vec<Layer>,
 
+    /// The pictures that [`Geometry::Image`] shows, each of which can be in several places.
+    pub images: Vec<Image>,
+
     /// The items. Within a layer, shapes are drawn in the order of their items, and then in their
     /// order in the item.
     pub items: Vec<Item>,
@@ -64,6 +69,16 @@ pub struct Layer {
     /// The color of shapes with [`Paint::Layer`]. A viewer may use another, to suit its background
     /// or the user's taste.
     pub color: Color,
+}
+
+/// A picture, as the bytes of a file.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Image {
+    /// The kind of file, such as `image/png`.
+    pub media_type: String,
+
+    /// The file.
+    pub data: Vec<u8>,
 }
 
 /// Identifies an item. These are the bytes of a UUID in most formats.
@@ -83,6 +98,10 @@ pub struct Item {
 
     /// The item this is part of and moves with, such as the symbol that a pin belongs to.
     pub parent: Option<ItemId>,
+
+    /// Whether the item is drawn faded, halfway to the background, such as a part that is not to be
+    /// fitted.
+    pub faded: bool,
 
     /// The item's shapes.
     pub shapes: Vec<Shape>,
@@ -208,5 +227,17 @@ pub enum Geometry {
 
         /// The other end.
         end: Point,
+    },
+
+    /// A picture, stretched to a parallelogram. It has no use for a stroke or fill.
+    Image {
+        /// The picture's index in [`Scene::images`].
+        image: u32,
+
+        /// Where its top left, top right, and bottom left corners are.
+        corners: [Point; 3],
+
+        /// Opacity: 0 is invisible and 255 opaque.
+        opacity: u8,
     },
 }

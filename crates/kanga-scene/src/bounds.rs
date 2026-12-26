@@ -91,6 +91,16 @@ impl Geometry {
                 Some(Bounds::of_point(*center).inflate(i64::from(*radius)))
             }
             Self::Arc { start, mid, end } => Some(arc_bounds(*start, *mid, *end)),
+            Self::Image { corners, .. } => {
+                let corners @ [start, across, down] = corners.map(Bounds::of_point);
+                let fourth = Bounds {
+                    left: across.left + down.left - start.left,
+                    top: across.top + down.top - start.top,
+                    right: across.left + down.left - start.left,
+                    bottom: across.top + down.top - start.top,
+                };
+                corners.into_iter().chain([fourth]).reduce(Bounds::union)
+            }
         }
     }
 
@@ -303,6 +313,12 @@ mod tests {
             geometry: Geometry::Circle { center: point(10, 0), radius: 4 },
         };
         assert_eq!(shape.bounds(), Some(Bounds { left: 3, top: -7, right: 17, bottom: 7 }));
+    }
+
+    #[test]
+    fn images() {
+        let corners = [point(10, 0), point(40, 30), point(0, 10)];
+        assert_eq!(sides(&Geometry::Image { image: 0, corners, opacity: 255 }), [0, 0, 40, 40]);
     }
 
     #[test]

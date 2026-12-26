@@ -28,12 +28,21 @@ kanga-kicad-bom = { path = "crates/kanga-kicad-bom", version = "0.1.0" }
 kanga-kicad-annotate = { path = "crates/kanga-kicad-annotate", version = "0.1.0" }
 kanga-kicad-connectivity = { path = "crates/kanga-kicad-connectivity", version = "0.1.0" }
 kanga-kicad-netlist = { path = "crates/kanga-kicad-netlist", version = "0.1.0" }
+kanga-image-header = { path = "crates/kanga-image-header", version = "0.1.0" }
 kanga-stroke-font = { path = "crates/kanga-stroke-font", version = "0.1.0" }
 kanga-scene = { path = "crates/kanga-scene", version = "0.1.0" }
+kanga-kicad-scene-schematic = { path = "crates/kanga-kicad-scene-schematic", version = "0.1.0" }
+kanga-kicad-scene-shape = { path = "crates/kanga-kicad-scene-shape", version = "0.1.0" }
 kanga-kicad-scene-symbol = { path = "crates/kanga-kicad-scene-symbol", version = "0.1.0" }
 kanga-scene-svg = { path = "crates/kanga-scene-svg", version = "0.1.0" }
 
+# These are only for tests and not published. Without a version, Cargo leaves them out of the
+# published manifests of the crates that use them.
+kanga-kicad-cli = { path = "crates/kanga-kicad-cli" }
+kanga-kicad-scene-compare = { path = "crates/kanga-kicad-scene-compare" }
+
 # Third-party crates.
+base64 = { version = "0.22.1", default-features = false, features = ["std"] }
 regex = { version = "1.13.2", default-features = false, features = ["std", "unicode"] }
 serde = { version = "1.0.228", default-features = false, features = ["std", "derive"] }
 serde_json = { version = "1.0.145", default-features = false, features = ["std"] }

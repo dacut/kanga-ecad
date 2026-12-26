@@ -51,9 +51,9 @@
 //!
 //! # Not yet resolved
 //!
-//! - Text variables that need the design's connectivity (`${NET_NAME(1)}`), simulation results
-//!   (`${OP}`), or object properties (`${PROPERTY.*}`), and expressions (`@{...}`), are left as
-//!   written.
+//! - Text variables that need object properties (`${PROPERTY.*}`), and expressions (`@{...}`), are
+//!   left as written. So are those that need the design's nets (`${NET_NAME(1)}`) or simulation
+//!   results (`${OP}`), unless [`Design::text`] is given the [nets](Nets).
 //! - Rule areas' attributes (such as a rule area marking what it covers as not populated) are
 //!   not applied to the symbols in them.
 //! - A variant's replacement symbol is found only in the schematic's `lib_symbols`, not in
@@ -68,7 +68,13 @@ mod vars;
 
 use {kanga_kicad_project::Project, std::collections::BTreeMap};
 
-pub use {component::Component, sheet::DesignSheet, symbol::DesignSymbol, units::UnitNaming};
+pub use {
+    component::Component,
+    sheet::DesignSheet,
+    symbol::DesignSymbol,
+    units::UnitNaming,
+    vars::{DesignText, ItemNets, Nets, is_label_operating_point},
+};
 
 /// How to resolve a design.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]

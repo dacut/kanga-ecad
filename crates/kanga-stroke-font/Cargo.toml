@@ -16,4 +16,5 @@ version.workspace = true
 kanga-kicad-common.workspace = true
 
 [dev-dependencies]
+kanga-kicad-cli.workspace = true
 kanga-kicad-symbol.workspace = true

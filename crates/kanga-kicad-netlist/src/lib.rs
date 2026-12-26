@@ -61,6 +61,7 @@
 //! # Not yet handled
 //!
 //! - Net classes: every net is in the `Default` class.
+//! - Text variables that show nets (`${NET_NAME(1)}`) in fields, which are left as written.
 //! - Pin-to-pad maps and stacked pin numbers (`[1-3]`): a pin's pad is its number. KiCad also
 //!   checks pins against their footprints' pads, which needs the footprint libraries.
 //! - Component classes from rule areas: only those in symbols' own `Component Class` fields are

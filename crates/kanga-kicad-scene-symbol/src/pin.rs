@@ -1,18 +1,14 @@
 //! Pins: their lines, decorations, names, and numbers.
 
 use {
-    crate::{
-        DrawOptions,
-        curve::Vector,
-        layer::{Canvas, SymbolLayer, point, polyline},
-        text::{HORIZONTAL, VERTICAL, draw_text},
-    },
-    kanga_kicad_common::{HorizontalAlign, Justify, SchCoord, VerticalAlign},
+    crate::{DrawOptions, SymbolLayer},
+    kanga_kicad_common::{Angle, HorizontalAlign, Justify, SchCoord, VerticalAlign},
+    kanga_kicad_scene_shape::{Canvas, Vector, draw_text, point, polyline},
     kanga_kicad_symbol::{
-        Pin, PinNumberDisplay, PinOrientation, PinShape, PinType, StackedSummary, Symbol,
-        stacked_items,
+        Pin, PinNumberDisplay, PinOrientation, PinShape, PinType, Placement, StackedSummary,
+        Symbol, stacked_items,
     },
-    kanga_scene::{Geometry, Paint},
+    kanga_scene::{Geometry, Paint, Shape},
     kanga_stroke_font::{TextStyle, line_size},
 };
 
@@ -37,13 +33,35 @@ struct Place {
     /// Where the pin meets the symbol.
     root: [i64; 2],
 
-    /// The direction from the root to the end, as a unit vector.
+    /// The direction from the end to the root.
+    orientation: PinOrientation,
+
+    /// The other direction, as a unit vector.
     outward: [i64; 2],
 
     line_width: i64,
 }
 
 impl Place {
+    fn new(pin: &Pin, placement: &Placement, options: &DrawOptions) -> Self {
+        let end = placement.place(pin.position);
+        let orientation = placement.orient(pin.orientation);
+        let outward = match orientation {
+            PinOrientation::Right => [-1, 0],
+            PinOrientation::Left => [1, 0],
+            PinOrientation::Up => [0, 1],
+            PinOrientation::Down => [0, -1],
+        };
+        let length = pin.length.to_i64();
+        Self {
+            end,
+            root: [0, 1].map(|axis| end[axis] - outward[axis] * length),
+            orientation,
+            outward,
+            line_width: options.lines.width.to_i64().max(0),
+        }
+    }
+
     fn vertical(&self) -> bool {
         self.outward[0] == 0
     }
@@ -63,32 +81,38 @@ impl Place {
     }
 }
 
-pub(crate) fn draw_pin(canvas: &mut Canvas, pin: &Pin, symbol: &Symbol, options: &DrawOptions) {
+pub(crate) fn draw_pin(
+    canvas: &mut Canvas,
+    pin: &Pin,
+    symbol: &Symbol,
+    placement: &Placement,
+    options: &DrawOptions,
+) {
     if pin.hidden && !options.hidden_pins {
         return;
     }
 
-    let end = [pin.position.x.to_i64(), -pin.position.y.to_i64()];
-    let outward = match pin.orientation {
-        PinOrientation::Right => [-1, 0],
-        PinOrientation::Left => [1, 0],
-        PinOrientation::Up => [0, 1],
-        PinOrientation::Down => [0, -1],
-    };
-    let length = pin.length.to_i64();
-    let place = Place {
-        end,
-        root: [0, 1].map(|axis| end[axis] - outward[axis] * length),
-        outward,
-        line_width: options.line_width.to_i64().max(0),
-    };
-
+    let place = Place::new(pin, placement, options);
     draw_line(canvas, pin, &place, options);
     PinText { pin, symbol, place, options }.draw(canvas);
 }
 
+/// The lines of a pin without its text.
+pub(crate) fn pin_lines(pin: &Pin, placement: &Placement, options: &DrawOptions) -> Vec<Shape> {
+    let mut canvas = Canvas::default();
+    draw_line(&mut canvas, pin, &Place::new(pin, placement, options), options);
+    canvas.shapes
+}
+
+/// Where wires connect to a pin, and where it meets the symbol.
+pub(crate) fn pin_ends(pin: &Pin, placement: &Placement) -> [[i64; 2]; 2] {
+    let place = Place::new(pin, placement, &DrawOptions::default());
+    [place.end, place.root]
+}
+
 fn draw_line(canvas: &mut Canvas, pin: &Pin, place: &Place, options: &DrawOptions) {
-    let width = place.line_width as u32;
+    // Unlike the lines, the text has no least width in KiCad.
+    let width = options.lines.pen_width(place.line_width as u32);
     let mut stroke = |geometry| canvas.stroke(SymbolLayer::Pin, width, Paint::Layer, geometry);
     let line = |points: &[Vector]| polyline(points, false);
 
@@ -238,7 +262,7 @@ impl PinText<'_> {
 
             if inside != 0 {
                 // Inside the symbol, starting or ending next to the pin.
-                let horizontal = match pin.orientation {
+                let horizontal = match place.orientation {
                     PinOrientation::Right | PinOrientation::Up => HorizontalAlign::Left,
                     PinOrientation::Left | PinOrientation::Down => HorizontalAlign::Right,
                 };
@@ -271,7 +295,7 @@ impl PinText<'_> {
         size: i32,
         justify: Justify,
     ) {
-        let angle = if self.place.vertical() { VERTICAL } else { HORIZONTAL };
+        let angle = if self.place.vertical() { Angle(90.0) } else { Angle::ZERO };
         let style = TextStyle {
             justify,
             angle,
@@ -365,7 +389,7 @@ impl PinText<'_> {
         // What is longer than the pin sticks out at its free end. Positions are in the direction of
         // reading, which is up for vertical text.
         let shift = ((width - self.pin.length.to_i64()) / 2).max(0);
-        let shift = match self.pin.orientation {
+        let shift = match self.place.orientation {
             PinOrientation::Left | PinOrientation::Down => shift,
             PinOrientation::Right | PinOrientation::Up => -shift,
         };
@@ -402,7 +426,7 @@ impl PinText<'_> {
             // On the side of the symbol for pins to the left and up, and otherwise the other.
             let [x, y] = self.place.beside(-gap - height / 2);
             let along = width / 2 + reach;
-            match self.pin.orientation {
+            match self.place.orientation {
                 PinOrientation::Left => [x + along, y],
                 PinOrientation::Right => [x - along, y],
                 PinOrientation::Up => [x, y + along],

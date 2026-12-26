@@ -1,0 +1,29 @@
+[package]
+name = "kanga-kicad-scene-schematic"
+description = "Drawing KiCad schematics"
+keywords = ["kicad", "eda", "schematic", "drawing"]
+categories = ["graphics"]
+authors.workspace = true
+edition.workspace = true
+homepage.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[dependencies]
+kanga-image-header.workspace = true
+kanga-kicad-common.workspace = true
+kanga-kicad-connectivity.workspace = true
+kanga-kicad-design.workspace = true
+kanga-kicad-project.workspace = true
+kanga-kicad-scene-shape.workspace = true
+kanga-kicad-scene-symbol.workspace = true
+kanga-kicad-schematic.workspace = true
+kanga-kicad-symbol.workspace = true
+kanga-scene.workspace = true
+kanga-stroke-font.workspace = true
+
+[dev-dependencies]
+kanga-kicad-cli.workspace = true
+kanga-kicad-scene-compare.workspace = true
