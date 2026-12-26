@@ -1,0 +1,139 @@
+//! A server for viewers of electronic designs.
+//!
+//! [`router`] answers the requests that [`kanga_protocol`] describes, for the projects in a
+//! [`Storage`]. When files of an open project change, its viewers get the changes.
+//!
+//! Projects are opened when somebody first asks for them and closed when nobody has for a while.
+//!
+//! # Security
+//!
+//! There is no way to sign in yet: whoever can reach the server can see all projects in the
+//! storage. It only answers requests for the names in [`ServerOptions::hosts`], and WebSockets only
+//! from its own pages. Without that, any web page that its user visits could read the projects.
+//!
+//! Projects can come from strangers. [`Limits`] keep them from using too much memory in most ways,
+//! but not in all yet: a design with very many large buses can still use a lot.
+
+mod api;
+mod error;
+mod live_socket;
+mod load;
+mod open;
+
+use {
+    crate::open::Projects,
+    axum::{
+        Router,
+        http::{HeaderName, HeaderValue, header},
+        middleware,
+        routing::get,
+    },
+    kanga_kicad_project::DesignLimits,
+    kanga_storage::Storage,
+    std::{sync::Arc, time::Duration},
+    tokio::sync::Semaphore,
+    tower_http::{compression::CompressionLayer, set_header::SetResponseHeaderLayer},
+};
+
+/// How a server works.
+#[derive(Clone, Debug)]
+pub struct ServerOptions {
+    /// The names or addresses, without ports, by which browsers can reach the server. IPv6 addresses
+    /// are in brackets.
+    pub hosts: Vec<String>,
+
+    /// How often to look for changes to the files of open projects. A change is shown once the
+    /// files stay the same for as long, so that they are not read while a program is still writing
+    /// them.
+    pub poll_interval: Duration,
+
+    /// How long to keep a project open that nobody looks at.
+    pub idle_time: Duration,
+
+    /// How much projects can use.
+    pub limits: Limits,
+}
+
+/// How much projects can use.
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    /// The most bytes in the files of a project.
+    pub project_bytes: usize,
+
+    /// The most files of a project.
+    pub project_files: usize,
+
+    /// The largest design.
+    pub design: DesignLimits,
+
+    /// The most projects that are open at the same time.
+    pub open_projects: usize,
+
+    /// The most projects that are loaded at the same time.
+    pub loading_projects: usize,
+
+    /// The most viewers that can follow projects at the same time.
+    pub viewers: usize,
+}
+
+/// For a server that only the computer it runs on can reach.
+impl Default for ServerOptions {
+    fn default() -> Self {
+        Self {
+            hosts: ["localhost", "127.0.0.1", "[::1]"].map(str::to_owned).into(),
+            poll_interval: Duration::from_millis(500),
+            idle_time: Duration::from_secs(60),
+            limits: Limits::default(),
+        }
+    }
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            project_bytes: 256 << 20,
+            project_files: 10_000,
+            design: DesignLimits { bytes: 512 << 20, sheets: 2_000, depth: 100 },
+            open_projects: 64,
+            loading_projects: 2,
+            viewers: 1_000,
+        }
+    }
+}
+
+/// What all requests share.
+#[derive(Clone)]
+struct Server {
+    storage: Arc<dyn Storage>,
+    projects: Projects,
+    hosts: Arc<[String]>,
+
+    /// One for each viewer that can still connect.
+    viewers: Arc<Semaphore>,
+}
+
+/// A server for the projects in `storage`. It has to run in a Tokio runtime with a clock.
+pub fn router(storage: Arc<dyn Storage>, options: ServerOptions) -> Router {
+    let hosts = options.hosts.clone().into();
+    let viewers = Arc::new(Semaphore::new(options.limits.viewers));
+    let projects = Projects::new(storage.clone(), options);
+    let server = Server { storage, projects, hosts, viewers };
+    let same_origin = HeaderName::from_static("cross-origin-resource-policy");
+    let header =
+        |name, value| SetResponseHeaderLayer::overriding(name, HeaderValue::from_static(value));
+    Router::new()
+        .route("/api/session", get(api::session))
+        .route("/api/projects", get(api::projects))
+        .route("/api/project", get(api::project))
+        .route("/api/scene", get(api::scene))
+        .route("/api/live", get(live_socket::live))
+        .fallback(api::not_found)
+        .method_not_allowed_fallback(api::method_not_allowed)
+        .layer(middleware::from_fn_with_state(server.clone(), api::check_host))
+        // The next request may get another answer.
+        .layer(header(header::CACHE_CONTROL, "no-store"))
+        .layer(header(header::X_CONTENT_TYPE_OPTIONS, "nosniff"))
+        .layer(header(same_origin, "same-origin"))
+        .layer(CompressionLayer::new())
+        .with_state(server)
+}

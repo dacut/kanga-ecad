@@ -1,0 +1,12 @@
+[
+  {
+    "type": "watch",
+    "sheet": "demo/demo.kicad_sch",
+    "instance": "0b2f6a52-52a1-4a0e-a2f4-3c4d1d4f6a10",
+    "revision": 7
+  },
+  {
+    "type": "unwatch",
+    "sheet": "demo/demo.kicad_sch"
+  }
+]

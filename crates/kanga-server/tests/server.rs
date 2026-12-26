@@ -1,0 +1,508 @@
+//! Tests of the server with designs in memory.
+
+use {
+    axum::{
+        Router,
+        body::{Body, to_bytes},
+        http::{Request, Response, StatusCode},
+    },
+    futures_util::{SinkExt as _, StreamExt as _},
+    kanga_kicad_project::{DesignLimits, FileError, FileErrorKind},
+    kanga_protocol::{
+        ClientMessage, ErrorInfo, INSTANCE_HEADER, Permission, Position, ProjectEntry, ProjectInfo,
+        REVISION_HEADER, SceneUpdate, ServerMessage, SessionInfo,
+    },
+    kanga_scene::{Scene, SceneChange},
+    kanga_server::{ServerOptions, router},
+    kanga_storage::{BoxFuture, MemoryStorage, Storage, StoredFile, Version},
+    serde::de::DeserializeOwned,
+    std::{
+        sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        },
+        time::Duration,
+    },
+    tokio::{
+        net::{TcpListener, TcpStream},
+        time::{sleep, timeout},
+    },
+    tokio_tungstenite::{
+        MaybeTlsStream, WebSocketStream, connect_async,
+        tungstenite::{Message, client::IntoClientRequest as _},
+    },
+    tower::ServiceExt as _,
+};
+
+const PROJECT: &str = "demo/demo.kicad_pro";
+const ROOT: &str = "demo/demo.kicad_sch";
+
+/// How many wires there are. A viewer has to load a sheet with few again after a change or two, as
+/// that is less than the changes.
+const WIRES: usize = 90;
+
+/// Longer than anything here takes.
+const LONG: Duration = Duration::from_secs(20);
+
+/// A schematic with wires that end at these places.
+fn schematic(ends: &[u32]) -> String {
+    let wires = ends.iter().enumerate().map(|(index, end)| {
+        format!(
+            r#"(wire (pts (xy 0 {index}) (xy {end} {index})) (stroke (width 0) (type default))
+                (uuid "00000000-0000-0000-0000-0000000001{index:02}"))"#
+        )
+    });
+    let wires: String = wires.collect();
+    format!(
+        r#"(kicad_sch (version 20261123) (generator "eeschema")
+            (uuid "00000000-0000-0000-0000-000000000001") (paper "A4") (lib_symbols) {wires}
+            (sheet_instances (path "/" (page "1"))))"#
+    )
+}
+
+fn storage() -> Arc<MemoryStorage> {
+    let schematic = schematic(&[10; WIRES]);
+    let files = [(PROJECT, "{}"), (ROOT, schematic.as_str()), ("bad/bad.kicad_pro", "{")];
+    Arc::new(files.into_iter().collect())
+}
+
+/// Options for a server that is quick to notice things.
+fn options() -> ServerOptions {
+    ServerOptions { poll_interval: Duration::from_millis(5), ..ServerOptions::default() }
+}
+
+async fn request(server: &Router, path: &str, host: &str) -> Response<Body> {
+    let request = Request::get(path).header("host", host).body(Body::empty()).unwrap();
+    server.clone().oneshot(request).await.unwrap()
+}
+
+async fn body(response: Response<Body>) -> Vec<u8> {
+    to_bytes(response.into_body(), usize::MAX).await.unwrap().to_vec()
+}
+
+async fn get<T: DeserializeOwned>(server: &Router, path: &str) -> T {
+    let response = request(server, path, "localhost").await;
+    assert_eq!(response.status(), StatusCode::OK, "{path}");
+    serde_json::from_slice(&body(response).await).unwrap()
+}
+
+/// The status and message of a request that fails.
+async fn get_error(server: &Router, path: &str) -> (u16, String) {
+    let response = request(server, path, "localhost").await;
+    let status = response.status().as_u16();
+    let error: ErrorInfo = serde_json::from_slice(&body(response).await).unwrap();
+    (status, error.error)
+}
+
+async fn get_scene(server: &Router) -> (Scene, Position) {
+    let path = format!("/api/scene?project={PROJECT}&sheet={ROOT}");
+    let response = request(server, &path, "localhost").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let headers = response.headers().clone();
+    let header = |name| headers[name].to_str().unwrap().to_owned();
+    let position = Position {
+        instance: header(INSTANCE_HEADER),
+        revision: header(REVISION_HEADER).parse().unwrap(),
+    };
+    (Scene::decode(&body(response).await).unwrap(), position)
+}
+
+#[tokio::test]
+async fn requests() {
+    let server = router(storage(), options());
+    let session: SessionInfo = get(&server, "/api/session").await;
+    assert_eq!((session.protocol_version, session.permissions), (1, vec![Permission::View]));
+
+    let projects: Vec<ProjectEntry> = get(&server, "/api/projects").await;
+    let projects: Vec<_> = projects.iter().map(|p| (p.path.as_str(), p.name.as_str())).collect();
+    assert_eq!(projects, [("bad/bad.kicad_pro", "bad"), (PROJECT, "demo")]);
+
+    let project: ProjectInfo = get(&server, &format!("/api/project?project={PROJECT}")).await;
+    assert_eq!((project.name.as_str(), project.position.revision), ("demo", 1));
+    assert_eq!((project.sheets.len(), project.sheets[0].id.as_str()), (1, ROOT));
+    assert_eq!(project.sheets[0].size, Some([297.0, 210.0]));
+
+    let (scene, position) = get_scene(&server).await;
+    assert_eq!((scene.items.len(), position), (WIRES, project.position));
+}
+
+#[tokio::test]
+async fn errors() {
+    let server = router(storage(), options());
+    for (path, status) in [
+        ("/", 404),
+        ("/api/none", 404),
+        ("/api/project", 400),
+        ("/api/project?project=../x.kicad_pro", 400),
+        ("/api/project?project=demo/demo.kicad_sch", 404),
+        ("/api/project?project=none.kicad_pro", 404),
+        ("/api/project?project=bad/bad.kicad_pro", 422),
+        ("/api/scene?project=demo/demo.kicad_pro", 400),
+        ("/api/scene?project=demo/demo.kicad_pro&sheet=none", 404),
+    ] {
+        let (actual, message) = get_error(&server, path).await;
+        assert_eq!(actual, status, "{path}: {message}");
+        assert!(!message.is_empty());
+    }
+
+    // Those that never get to what they are for say why in the same way.
+    let live = format!("/api/live?project={PROJECT}");
+    assert!(!get_error(&server, &live).await.1.is_empty());
+    let post = Request::post("/api/session").header("host", "localhost").body(Body::empty());
+    let response = server.clone().oneshot(post.unwrap()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+    let error: ErrorInfo = serde_json::from_slice(&body(response).await).unwrap();
+    assert!(!error.error.is_empty());
+
+    // Other names could be those of a page that wants to read the projects.
+    for (host, status) in [
+        ("localhost:8017", 200),
+        ("LOCALHOST", 200),
+        ("127.0.0.1", 200),
+        ("[::1]:80", 200),
+        ("example.com", 421),
+        ("localhost.example.com", 421),
+        ("", 421),
+    ] {
+        assert_eq!(request(&server, "/api/session", host).await.status(), status, "{host}");
+    }
+}
+
+/// A project that failed to open can be opened once it is repaired.
+#[tokio::test]
+async fn repaired_projects() {
+    let storage = storage();
+    let server = router(storage.clone(), options());
+    let path = "/api/project?project=bad/bad.kicad_pro";
+    assert_eq!(get_error(&server, path).await.0, 422);
+    storage.insert("bad/bad.kicad_pro", "{}");
+    let project: ProjectInfo = get(&server, path).await;
+    assert_eq!(project.problems.len(), 1, "{:?}", project.problems);
+}
+
+#[tokio::test]
+async fn limits() {
+    let path = format!("/api/project?project={PROJECT}");
+    let limited = |change: fn(&mut ServerOptions)| {
+        let mut options = options();
+        change(&mut options);
+        router(storage(), options)
+    };
+    let bytes = limited(|options| options.limits.project_bytes = 1_000);
+    assert_eq!(get_error(&bytes, &path).await.0, 413);
+    let files = limited(|options| options.limits.project_files = 1);
+    assert_eq!(get_error(&files, &path).await.0, 413);
+    let design = limited(|options| {
+        options.limits.design = DesignLimits { bytes: 1_000, sheets: 100, depth: 100 }
+    });
+    assert_eq!(get_error(&design, &path).await.0, 413);
+
+    // Projects make room for others once nobody looks at them.
+    let storage = storage();
+    storage.insert("other.kicad_pro", "{}");
+    let mut options = options();
+    options.limits.open_projects = 1;
+    options.idle_time = Duration::from_millis(50);
+    let server = router(storage, options);
+    let first: ProjectInfo = get(&server, &path).await;
+    let other = "/api/project?project=other.kicad_pro";
+    assert_eq!(get_error(&server, other).await.0, 503);
+    let wait = async {
+        while request(&server, other, "localhost").await.status() != StatusCode::OK {
+            sleep(Duration::from_millis(5)).await;
+        }
+        while request(&server, &path, "localhost").await.status() != StatusCode::OK {
+            sleep(Duration::from_millis(5)).await;
+        }
+    };
+    timeout(LONG, wait).await.unwrap();
+    // Its revisions are not those from before.
+    let again: ProjectInfo = get(&server, &path).await;
+    assert_ne!(again.position.instance, first.position.instance);
+}
+
+/// Everybody who asks for a project at the same time gets the same one.
+#[tokio::test(flavor = "multi_thread")]
+async fn opened_once() {
+    let server = router(storage(), options());
+    let tasks: Vec<_> = (0..20)
+        .map(|_| {
+            let server = server.clone();
+            tokio::spawn(async move { get_scene(&server).await.1 })
+        })
+        .collect();
+    let mut positions = Vec::new();
+    for task in tasks {
+        positions.push(task.await.unwrap());
+    }
+    positions.dedup();
+    assert_eq!(positions.len(), 1);
+}
+
+type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+/// Starts a server that can be connected to, and gives its address.
+async fn listen(server: Router) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+    address
+}
+
+/// Connects as a page with this origin would.
+async fn connect(address: &str, origin: Option<&str>) -> Result<Socket, u16> {
+    let url = format!("ws://{address}/api/live?project={PROJECT}");
+    let mut request = url.into_client_request().unwrap();
+    if let Some(origin) = origin {
+        request.headers_mut().insert("origin", origin.parse().unwrap());
+    }
+    match connect_async(request).await {
+        Ok((socket, _)) => Ok(socket),
+        Err(tokio_tungstenite::tungstenite::Error::Http(response)) => Err(response.status().into()),
+        Err(error) => panic!("{error}"),
+    }
+}
+
+/// The next message that is not a ping.
+async fn receive(socket: &mut Socket) -> Message {
+    let next = async {
+        loop {
+            match socket.next().await.unwrap().unwrap() {
+                Message::Ping(_) | Message::Pong(_) => {}
+                message => return message,
+            }
+        }
+    };
+    timeout(LONG, next).await.expect("a message in time")
+}
+
+async fn receive_message(socket: &mut Socket) -> ServerMessage {
+    match receive(socket).await {
+        Message::Text(text) => serde_json::from_str(&text).unwrap(),
+        other => panic!("{other:?}"),
+    }
+}
+
+async fn receive_project(socket: &mut Socket) -> ProjectInfo {
+    match receive_message(socket).await {
+        ServerMessage::Project(project) => project,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Applies the next update, and gives the revision it leads to.
+async fn receive_update(socket: &mut Socket, scene: &mut Scene) -> u64 {
+    let Message::Binary(message) = receive(socket).await else { panic!("not an update") };
+    let update = SceneUpdate::decode(&message).unwrap();
+    assert_eq!(update.header.sheet, ROOT);
+    SceneChange::decode(update.change).unwrap().apply(scene).unwrap();
+    update.header.revision
+}
+
+async fn send(socket: &mut Socket, message: &ClientMessage) {
+    let text = serde_json::to_string(message).unwrap();
+    socket.send(Message::Text(text.into())).await.unwrap();
+}
+
+async fn watch(socket: &mut Socket, position: &Position) {
+    let position = position.clone();
+    send(socket, &ClientMessage::Watch { sheet: ROOT.to_owned(), position }).await;
+}
+
+#[tokio::test]
+async fn following_a_project() {
+    let storage = storage();
+    let server = router(storage.clone(), options());
+    let address = listen(server.clone()).await;
+    let mut socket = connect(&address, Some(&format!("http://{address}"))).await.unwrap();
+    let project = receive_project(&mut socket).await;
+    let (mut scene, position) = get_scene(&server).await;
+    assert_eq!(position, project.position);
+    watch(&mut socket, &position).await;
+
+    let mut ends = [10; WIRES];
+    for revision in 2..6 {
+        ends[revision as usize] = 20;
+        storage.insert(ROOT, schematic(&ends));
+        assert_eq!(receive_update(&mut socket, &mut scene).await, revision);
+        assert_eq!(scene, get_scene(&server).await.0);
+    }
+
+    // One who comes back gets all that changed in the meantime.
+    let mut late = connect(&address, None).await.unwrap();
+    receive_project(&mut late).await;
+    let mut old = {
+        let first = router(self::storage(), options());
+        get_scene(&first).await.0
+    };
+    watch(&mut late, &position).await;
+    for revision in 2..6 {
+        assert_eq!(receive_update(&mut late, &mut old).await, revision);
+    }
+    assert_eq!(old, scene);
+
+    // A file that cannot be read says why, and leaves what there was.
+    storage.insert(PROJECT, "{");
+    let failed = receive_project(&mut socket).await;
+    assert!(failed.error.is_some());
+    assert_eq!((failed.position.revision, failed.sheets), (6, project.sheets));
+    storage.insert(PROJECT, "{}");
+    let repaired = receive_project(&mut socket).await;
+    assert_eq!((repaired.position.revision, repaired.error), (7, None));
+
+    // A change to all of the sheet.
+    storage.insert(ROOT, schematic(&[33; WIRES]));
+    let reload = ServerMessage::Reload { sheet: ROOT.to_owned() };
+    assert_eq!(receive_message(&mut socket).await, reload);
+    // The server waits for the viewer to have the new scene.
+    let (mut scene, position) = get_scene(&server).await;
+    watch(&mut socket, &position).await;
+    let mut ends = [33; WIRES];
+    ends[0] = 10;
+    storage.insert(ROOT, schematic(&ends));
+    receive_update(&mut socket, &mut scene).await;
+    assert_eq!(scene, get_scene(&server).await.0);
+
+    // The file is gone, but the project still has the sheet.
+    storage.remove(ROOT);
+    let without = receive_project(&mut socket).await;
+    assert_eq!(without.problems.len(), 1, "{:?}", without.problems);
+}
+
+/// A storage that can be gone, and with a file that cannot be read.
+#[derive(Default)]
+struct BadStorage {
+    storage: Arc<MemoryStorage>,
+    is_gone: AtomicBool,
+    unreadable: &'static str,
+    reads: AtomicUsize,
+}
+
+impl BadStorage {
+    fn check(&self) -> Result<(), FileError> {
+        if self.is_gone.load(Ordering::Relaxed) {
+            return Err(FileError::new("", FileErrorKind::Unavailable, "gone"));
+        }
+        Ok(())
+    }
+}
+
+impl Storage for BadStorage {
+    fn projects(&self) -> BoxFuture<'_, Result<Vec<String>, FileError>> {
+        self.storage.projects()
+    }
+
+    fn read<'a>(
+        &'a self,
+        path: &'a str,
+        max_bytes: usize,
+    ) -> BoxFuture<'a, Result<Option<StoredFile>, FileError>> {
+        Box::pin(async move {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            self.check()?;
+            if path == self.unreadable {
+                return Err(FileError::new(path, FileErrorKind::PermissionDenied, "not yours"));
+            }
+            self.storage.read(path, max_bytes).await
+        })
+    }
+
+    fn version<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<Option<Version>, FileError>> {
+        Box::pin(async move {
+            self.check()?;
+            self.storage.version(path).await
+        })
+    }
+}
+
+#[tokio::test]
+async fn storage_that_is_gone_for_a_while() {
+    let storage = Arc::new(BadStorage { storage: storage(), ..BadStorage::default() });
+    let server = router(storage.clone(), options());
+    let mut socket = connect(&listen(server.clone()).await, None).await.unwrap();
+    let first = receive_project(&mut socket).await;
+    assert_eq!(first.error, None);
+
+    storage.is_gone.store(true, Ordering::Relaxed);
+    let gone = receive_project(&mut socket).await;
+    assert!(gone.error.is_some());
+    assert_eq!(gone.sheets, first.sheets);
+    // Nothing changed when it is back, but there is no longer an error.
+    storage.is_gone.store(false, Ordering::Relaxed);
+    let back = receive_project(&mut socket).await;
+    assert_eq!((back.error, back.position.revision), (None, 3));
+}
+
+/// A file that cannot be read is not tried again until it changes.
+#[tokio::test]
+async fn unreadable_file() {
+    let storage =
+        Arc::new(BadStorage { storage: storage(), unreadable: ROOT, ..BadStorage::default() });
+    let server = router(storage.clone(), options());
+    let mut socket = connect(&listen(server).await, None).await.unwrap();
+    let project = receive_project(&mut socket).await;
+    assert_eq!(project.problems.len(), 1, "{:?}", project.problems);
+
+    let reads = || storage.reads.load(Ordering::Relaxed);
+    let before = reads();
+    sleep(options().poll_interval * 20).await;
+    assert_eq!(reads(), before);
+    storage.storage.insert(ROOT, "");
+    let wait = async {
+        while reads() == before {
+            sleep(options().poll_interval).await;
+        }
+    };
+    timeout(LONG, wait).await.unwrap();
+}
+
+#[tokio::test]
+async fn viewer_limit() {
+    let mut options = options();
+    options.limits.viewers = 1;
+    let address = listen(router(storage(), options)).await;
+    let first = connect(&address, None).await.unwrap();
+    assert_eq!(connect(&address, None).await.unwrap_err(), 503);
+    drop(first);
+    let wait = async {
+        while connect(&address, None).await.is_err() {
+            sleep(Duration::from_millis(5)).await;
+        }
+    };
+    timeout(LONG, wait).await.unwrap();
+}
+
+#[tokio::test]
+async fn odd_messages() {
+    let server = router(storage(), options());
+    let address = listen(server.clone()).await;
+
+    // Pages of others are not let in.
+    let port = address.rsplit(':').next().unwrap();
+    let other_port = format!("http://127.0.0.1:{}", port.parse::<u16>().unwrap() ^ 1);
+    for origin in ["http://example.com", "null", other_port.as_str()] {
+        assert_eq!(connect(&address, Some(origin)).await.unwrap_err(), 403, "{origin}");
+    }
+
+    let mut socket = connect(&address, None).await.unwrap();
+    let project = receive_project(&mut socket).await;
+    let sheet = "none".to_owned();
+    let position = project.position.clone();
+    send(&mut socket, &ClientMessage::Watch { sheet: sheet.clone(), position }).await;
+    assert_eq!(receive_message(&mut socket).await, ServerMessage::Gone { sheet });
+    let mut other = project.position;
+    other.instance = "something else".to_owned();
+    watch(&mut socket, &other).await;
+    let reload = ServerMessage::Reload { sheet: ROOT.to_owned() };
+    assert_eq!(receive_message(&mut socket).await, reload);
+    send(&mut socket, &ClientMessage::Unwatch { sheet: ROOT.to_owned() }).await;
+
+    // What is not a message ends the connection.
+    socket.send(Message::Text("what".into())).await.unwrap();
+    let end = timeout(LONG, async {
+        while let Some(Ok(message)) = socket.next().await {
+            assert!(message.is_ping() || message.is_close(), "{message:?}");
+        }
+    });
+    end.await.unwrap();
+}

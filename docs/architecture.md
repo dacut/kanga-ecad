@@ -53,8 +53,8 @@ The cost is a server with state. Open projects live in memory, so they need evic
 recovery after a crash, and, with more than one server process, routing to the process that has
 them. A server that opens files from strangers also needs limits on size, memory, and time.
 
-All core crates still build for WebAssembly, and CI checks it. That keeps open the option of
-running commands in the browser too, if waiting for the server ever feels slow.
+All crates but the server still build for WebAssembly, and CI checks it. That keeps open the option
+of running commands in the browser too, if waiting for the server ever feels slow.
 
 ## Crates
 
@@ -71,6 +71,7 @@ UUIDs from their caller, so that the same input always gives the same result.
 | `kanga-kicad-edit` | Commands, how they apply, and undo |
 | `kanga-live` | Projects as viewers see them, drawn, with numbered revisions and the changes between them |
 | `kanga-storage` | The async storage interface, with local disk (`kanga-storage-disk`) and S3 in crates of their own |
+| `kanga-protocol` | What the server and its viewers send each other, with examples that both sides are tested with |
 | `kanga-server` | HTTP and live updates, sessions, sign-in hook, and permissions |
 | `web/` | The TypeScript UI, including an embeddable viewer |
 
@@ -193,7 +194,8 @@ Electron can run the server as a separate process instead.
    widths, and dashes of net classes, and SVG output compared with `kicad-cli`'s. The frame around
    the page is still missing.
 3. **Viewer.** A read-only server on local disk and the web viewer. The protocol has revision numbers
-   and live changes from the start. Try Tauri on Linux here.
+   and live changes from the start. Try Tauri on Linux here. *Done:* the server, which has no
+   sign-in yet and so only listens on its own computer unless told otherwise.
 4. **Footprints and boards** in the viewer.
 5. **Editing.** Commands, the log, undo, saving, and conflicts, for schematics: moving, properties,
    and wires first, then placing symbols from libraries. Tests run several simulated clients with

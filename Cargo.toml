@@ -37,6 +37,7 @@ kanga-kicad-scene-schematic = { path = "crates/kanga-kicad-scene-schematic", ver
 kanga-kicad-scene-shape = { path = "crates/kanga-kicad-scene-shape", version = "0.1.0" }
 kanga-kicad-scene-symbol = { path = "crates/kanga-kicad-scene-symbol", version = "0.1.0" }
 kanga-live = { path = "crates/kanga-live", version = "0.1.0" }
+kanga-protocol = { path = "crates/kanga-protocol", version = "0.1.0" }
 kanga-storage = { path = "crates/kanga-storage", version = "0.1.0" }
 kanga-storage-disk = { path = "crates/kanga-storage-disk", version = "0.1.0" }
 kanga-scene-svg = { path = "crates/kanga-scene-svg", version = "0.1.0" }
@@ -47,13 +48,28 @@ kanga-kicad-cli = { path = "crates/kanga-kicad-cli" }
 kanga-kicad-scene-compare = { path = "crates/kanga-kicad-scene-compare" }
 
 # Third-party crates.
+axum = { version = "0.8.9", default-features = false, features = [
+    "http1",
+    "json",
+    "query",
+    "tokio",
+    "ws",
+] }
 base64 = { version = "0.22.1", default-features = false, features = ["std"] }
+futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
+getrandom = "0.4.3"
 regex = { version = "1.13.2", default-features = false, features = ["std", "unicode"] }
 regex-automata = { version = "0.4.19", default-features = false, features = ["meta", "std", "unicode"] }
 serde = { version = "1.0.228", default-features = false, features = ["std", "derive"] }
 serde_json = { version = "1.0.145", default-features = false, features = ["std"] }
 time = { version = "0.3.47", default-features = false, features = ["std"] }
 tokio = { version = "1.55.0", default-features = false }
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect"] }
+tower = { version = "0.5.3", default-features = false, features = ["util"] }
+tower-http = { version = "0.7.1", default-features = false, features = [
+    "compression-gzip",
+    "set-header",
+] }
 zip = { version = "9.9.0", default-features = false, features = [
     "bzip2",
     "deflate",
