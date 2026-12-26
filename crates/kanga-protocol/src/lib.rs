@@ -111,8 +111,8 @@ pub struct ProjectInfo {
     /// The project's name.
     pub name: String,
 
-    /// Why the project could not be loaded when it last changed, or `null`. All else is then from
-    /// before that.
+    /// Why the project, or a schematic that could be read before, could not be loaded when it last
+    /// changed, or `null`. All else is then from before that.
     pub error: Option<String>,
 
     /// What went wrong while the project was loaded, for people. The rest of it did load.

@@ -4,14 +4,14 @@ use {
     crate::{
         ServerOptions,
         error::ApiError,
-        load::{Files, compute, load},
+        load::{Files, Loaded, compute, load},
     },
     axum::http::StatusCode,
     kanga_kicad_common::Uuid,
     kanga_live::{LiveProject, View},
     kanga_storage::{Storage, check_path, is_project},
     std::{
-        collections::HashMap,
+        collections::{BTreeSet, HashMap},
         sync::{Arc, Mutex, MutexGuard, PoisonError},
     },
     tokio::{
@@ -127,11 +127,13 @@ impl Entry {
     async fn run(mut self, state: watch::Sender<State>) {
         let shared = self.shared.clone();
         let turn = shared.loading.acquire().await;
-        let (mut files, view) = self.load().await;
+        let (mut files, loaded) = self.load().await;
         drop(turn);
-        let first = view.and_then(|view| Ok(LiveProject::new(new_instance()?, view)));
-        let mut live = match first {
-            Ok(live) => Arc::new(live),
+        let first = loaded
+            .and_then(|loaded| Ok((LiveProject::new(new_instance()?, loaded.view), loaded.read)));
+        // The files that were read are those of the last revision without an error.
+        let (mut live, mut read) = match first {
+            Ok((live, read)) => (Arc::new(live), read),
             Err(error) => {
                 // Whoever comes after this tries again.
                 drop(self);
@@ -168,9 +170,10 @@ impl Entry {
                     changed = None;
                     // Until it is compared with the last revision, which takes time as well.
                     let _turn = shared.loading.acquire().await;
-                    let (now, view) = self.load().await;
+                    let (now, loaded) = self.load().await;
                     files = now;
-                    try_again = view.as_ref().is_err_and(ApiError::is_temporary);
+                    try_again = loaded.as_ref().is_err_and(ApiError::is_temporary);
+                    let view = loaded.and_then(|loaded| check(loaded, &mut read));
                     next_revision(live.clone(), view).await
                 }
                 Err(error) => {
@@ -185,7 +188,7 @@ impl Entry {
         }
     }
 
-    async fn load(&self) -> (Files, Result<View, ApiError>) {
+    async fn load(&self) -> (Files, Result<Loaded, ApiError>) {
         let Shared { storage, options, .. } = &*self.shared;
         load(&**storage, &self.path, &options.limits).await
     }
@@ -209,6 +212,17 @@ impl Entry {
         self.is_listed = false;
         true
     }
+}
+
+/// Refuses a project with a file that could be read before, but no longer can. Otherwise, its
+/// sheets would be empty until somebody repairs it. `read` has the files that could be read, and
+/// has those of `loaded` afterwards unless that is refused.
+fn check(loaded: Loaded, read: &mut BTreeSet<String>) -> Result<View, ApiError> {
+    if let Some((_, problem)) = loaded.broken.iter().find(|(file, _)| read.contains(file)) {
+        return Err(ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, problem));
+    }
+    *read = loaded.read;
+    Ok(loaded.view)
 }
 
 /// The revision after `live`, if there is something new.
@@ -236,20 +250,22 @@ fn new_instance() -> Result<Uuid, ApiError> {
 }
 
 impl OpenProject {
-    /// The latest revision that [`changed`](Self::changed) told of, or at first, that it was opened
-    /// with.
+    /// The revision that was the latest when this was opened or last [refreshed](Self::refresh).
     pub(crate) fn latest(&self) -> &Arc<LiveProject> {
         &self.latest
     }
 
-    /// Waits for a revision after [`latest`](Self::latest). Gives whether there will be more.
-    pub(crate) async fn changed(&mut self) -> bool {
-        if self.state.changed().await.is_err() {
-            return false;
-        }
+    /// The latest revision that there is.
+    pub(crate) fn refresh(&mut self) -> &Arc<LiveProject> {
         if let State::Open(latest) = &*self.state.borrow_and_update() {
             self.latest = latest.clone();
         }
-        true
+        &self.latest
+    }
+
+    /// Waits for a revision after the last one that this was refreshed to. Gives whether there will
+    /// be more.
+    pub(crate) async fn changed(&mut self) -> bool {
+        self.state.changed().await.is_ok()
     }
 }

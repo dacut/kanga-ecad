@@ -85,7 +85,7 @@ pub(crate) async fn session() -> Json<SessionInfo> {
 pub(crate) async fn projects(
     State(server): State<Server>,
 ) -> Result<Json<Vec<ProjectEntry>>, ApiError> {
-    let paths = server.storage.projects().await?;
+    let paths = server.listing.projects().await?;
     let entry = |path: String| {
         let file = path.rsplit('/').next().unwrap_or(&path);
         let name = file.rsplit_once('.').map_or(file, |(name, _)| name).to_owned();

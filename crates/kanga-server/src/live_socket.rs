@@ -17,7 +17,7 @@ use {
     },
     kanga_live::{Position, SheetChanges},
     kanga_protocol::{ClientMessage, SceneUpdate, ServerMessage, UpdateHeader},
-    std::{collections::BTreeMap, time::Duration},
+    std::{collections::BTreeMap, future::ready, time::Duration},
     tokio::{
         select,
         time::{MissedTickBehavior, interval, timeout},
@@ -46,7 +46,7 @@ pub(crate) async fn live(
     upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Result<Response, ApiError> {
     // Browsers let any page open a WebSocket to anywhere, and say which page it is.
-    if !is_own_page(&headers) {
+    if !is_own_page(&headers, server.https) {
         let message = "only the server's own pages can use this";
         return Err(ApiError::new(StatusCode::FORBIDDEN, message));
     }
@@ -65,12 +65,12 @@ pub(crate) async fn live(
     }))
 }
 
-/// Whether a request is from a page of this server, or not from a browser.
-fn is_own_page(headers: &HeaderMap) -> bool {
+/// Whether a request is from a page of this server, or not from a browser. With HTTPS, a page that
+/// came with HTTP could be from anybody on the way.
+fn is_own_page(headers: &HeaderMap, https: bool) -> bool {
     let Some(origin) = headers.get(header::ORIGIN) else { return true };
-    let origin = origin.to_str().ok().and_then(|origin| {
-        origin.strip_prefix("http://").or_else(|| origin.strip_prefix("https://"))
-    });
+    let scheme = if https { "https://" } else { "http://" };
+    let origin = origin.to_str().ok().and_then(|origin| origin.strip_prefix(scheme));
     match (origin, host(headers)) {
         (Some(origin), Some(host)) => origin.eq_ignore_ascii_case(host),
         _ => false,
@@ -96,22 +96,25 @@ impl Viewer {
     async fn run(mut self) -> Result<(), Closed> {
         let mut pings = interval(PING_INTERVAL);
         pings.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        // Not how long the viewer was silent, since it is not listened to while it is sent much.
+        // Not how long the viewer was silent, since a slow one may still be busy with what it got.
         let mut unanswered = 0;
         loop {
-            self.update().await?;
+            // One at a time, so that the viewer is listened to in between, and so that a slow one
+            // gets what is the latest by then.
+            let is_sending = self.send_next().await?;
+            if is_sending {
+                unanswered = 0;
+            }
             select! {
-                has_more = self.project.changed() => {
-                    if !has_more {
-                        return self.send(Message::Close(None)).await;
-                    }
-                }
+                biased;
                 message = self.socket.recv() => {
                     unanswered = 0;
                     match message {
                         Some(Ok(Message::Text(text))) => self.receive(&text)?,
-                        Some(Ok(Message::Binary(_) | Message::Ping(_) | Message::Pong(_))) => {}
-                        Some(Ok(Message::Close(_)) | Err(_)) | None => return Err(Closed),
+                        Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                        Some(Ok(Message::Binary(_) | Message::Close(_)) | Err(_)) | None => {
+                            return Err(Closed);
+                        }
                     }
                 }
                 _ = pings.tick() => {
@@ -120,6 +123,12 @@ impl Viewer {
                     }
                     unanswered += 1;
                     self.send(Message::Ping(Default::default())).await?;
+                }
+                () = ready(()), if is_sending => {}
+                has_more = self.project.changed() => {
+                    if !has_more {
+                        return self.send(Message::Close(None)).await;
+                    }
                 }
             }
         }
@@ -142,43 +151,42 @@ impl Viewer {
         Ok(())
     }
 
-    /// Sends what the viewer is missing of the latest revision.
-    async fn update(&mut self) -> Result<(), Closed> {
-        let project = self.project.latest().clone();
+    /// Sends the first thing that the viewer is missing of the latest revision. Gives whether there
+    /// was any.
+    async fn send_next(&mut self) -> Result<bool, Closed> {
+        // The viewer may already know of it from another request.
+        let project = self.project.refresh().clone();
         if self.info_revision != Some(project.info_revision()) {
             self.tell(&ServerMessage::Project(project_info(&project))).await?;
             self.info_revision = Some(project.info_revision());
+            return Ok(true);
         }
 
-        let position = project.position();
-        for (sheet, seen) in self.watched.clone() {
-            match project.changes_since(&sheet, seen) {
-                Some(SheetChanges::None) => {
-                    self.watched.insert(sheet, position);
-                }
-                Some(SheetChanges::Steps(steps)) => {
-                    for step in steps {
-                        let header = UpdateHeader {
-                            sheet: sheet.clone(),
-                            from: step.from,
-                            revision: step.revision,
-                        };
-                        let update = SceneUpdate { header, change: &step.change };
-                        self.send(Message::Binary(update.encode().into())).await?;
-                    }
-                    self.watched.insert(sheet, position);
-                }
-                Some(SheetChanges::Reload) => {
-                    self.watched.remove(&sheet);
-                    self.tell(&ServerMessage::Reload { sheet }).await?;
-                }
-                None => {
-                    self.watched.remove(&sheet);
-                    self.tell(&ServerMessage::Gone { sheet }).await?;
-                }
+        let missing = self.watched.iter().find_map(|(sheet, &seen)| {
+            let changes = project.changes_since(sheet, seen);
+            (changes != Some(SheetChanges::None)).then(|| (sheet.clone(), changes))
+        });
+        let Some((sheet, changes)) = missing else { return Ok(false) };
+        match changes {
+            Some(SheetChanges::Steps([step, ..])) => {
+                let (from, revision) = (step.from, step.revision);
+                let header = UpdateHeader { sheet: sheet.clone(), from, revision };
+                let update = SceneUpdate { header, change: &step.change };
+                self.send(Message::Binary(update.encode().into())).await?;
+                let instance = project.position().instance;
+                self.watched.insert(sheet, Position { instance, revision });
+            }
+            // There are no steps without any, but the scene is always right.
+            Some(SheetChanges::Reload | SheetChanges::Steps([]) | SheetChanges::None) => {
+                self.watched.remove(&sheet);
+                self.tell(&ServerMessage::Reload { sheet }).await?;
+            }
+            None => {
+                self.watched.remove(&sheet);
+                self.tell(&ServerMessage::Gone { sheet }).await?;
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     async fn tell(&mut self, message: &ServerMessage) -> Result<(), Closed> {

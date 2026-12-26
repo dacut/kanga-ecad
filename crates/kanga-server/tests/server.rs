@@ -63,7 +63,9 @@ fn schematic(ends: &[u32]) -> String {
 fn storage() -> Arc<MemoryStorage> {
     let schematic = schematic(&[10; WIRES]);
     let files = [(PROJECT, "{}"), (ROOT, schematic.as_str()), ("bad/bad.kicad_pro", "{")];
-    Arc::new(files.into_iter().collect())
+    let storage: MemoryStorage = files.into_iter().collect();
+    storage.insert("binary/binary.kicad_pro", vec![0xff]);
+    Arc::new(storage)
 }
 
 /// Options for a server that is quick to notice things.
@@ -115,7 +117,8 @@ async fn requests() {
 
     let projects: Vec<ProjectEntry> = get(&server, "/api/projects").await;
     let projects: Vec<_> = projects.iter().map(|p| (p.path.as_str(), p.name.as_str())).collect();
-    assert_eq!(projects, [("bad/bad.kicad_pro", "bad"), (PROJECT, "demo")]);
+    let binary = ("binary/binary.kicad_pro", "binary");
+    assert_eq!(projects, [("bad/bad.kicad_pro", "bad"), binary, (PROJECT, "demo")]);
 
     let project: ProjectInfo = get(&server, &format!("/api/project?project={PROJECT}")).await;
     assert_eq!((project.name.as_str(), project.position.revision), ("demo", 1));
@@ -137,6 +140,7 @@ async fn errors() {
         ("/api/project?project=demo/demo.kicad_sch", 404),
         ("/api/project?project=none.kicad_pro", 404),
         ("/api/project?project=bad/bad.kicad_pro", 422),
+        ("/api/project?project=binary/binary.kicad_pro", 422),
         ("/api/scene?project=demo/demo.kicad_pro", 400),
         ("/api/scene?project=demo/demo.kicad_pro&sheet=none", 404),
     ] {
@@ -350,6 +354,16 @@ async fn following_a_project() {
     let repaired = receive_project(&mut socket).await;
     assert_eq!((repaired.position.revision, repaired.error), (7, None));
 
+    // Neither does a schematic that no longer can be read.
+    storage.insert(ROOT, "(");
+    let failed = receive_project(&mut socket).await;
+    assert!(failed.error.unwrap().contains(ROOT));
+    assert_eq!((failed.position.revision, failed.problems.len()), (8, 0));
+    assert_eq!(get_scene(&server).await.0, scene);
+    storage.insert(ROOT, schematic(&ends));
+    let repaired = receive_project(&mut socket).await;
+    assert_eq!((repaired.position.revision, repaired.error), (9, None));
+
     // A change to all of the sheet.
     storage.insert(ROOT, schematic(&[33; WIRES]));
     let reload = ServerMessage::Reload { sheet: ROOT.to_owned() };
@@ -369,6 +383,34 @@ async fn following_a_project() {
     assert_eq!(without.problems.len(), 1, "{:?}", without.problems);
 }
 
+/// Somebody who has the scene of a revision can follow it, even if the connection has not told of
+/// that revision yet.
+#[tokio::test(flavor = "multi_thread")]
+async fn following_the_newest_revision() {
+    let storage = storage();
+    let server = router(storage.clone(), options());
+    let mut socket = connect(&listen(server.clone()).await, None).await.unwrap();
+    receive_project(&mut socket).await;
+    let mut last = get_scene(&server).await.1;
+    for end in 11..40 {
+        storage.insert(ROOT, schematic(&[end; WIRES]));
+        let next = async {
+            loop {
+                let position = get_scene(&server).await.1;
+                if position != last {
+                    return position;
+                }
+            }
+        };
+        last = timeout(LONG, next).await.unwrap();
+        watch(&mut socket, &last).await;
+        send(&mut socket, &ClientMessage::Unwatch { sheet: ROOT.to_owned() }).await;
+    }
+    // Nothing had to be loaded again.
+    storage.insert(PROJECT, "{");
+    assert!(receive_project(&mut socket).await.error.is_some());
+}
+
 /// A storage that can be gone, and with a file that cannot be read.
 #[derive(Default)]
 struct BadStorage {
@@ -376,6 +418,7 @@ struct BadStorage {
     is_gone: AtomicBool,
     unreadable: &'static str,
     reads: AtomicUsize,
+    searches: AtomicUsize,
 }
 
 impl BadStorage {
@@ -389,7 +432,11 @@ impl BadStorage {
 
 impl Storage for BadStorage {
     fn projects(&self) -> BoxFuture<'_, Result<Vec<String>, FileError>> {
-        self.storage.projects()
+        Box::pin(async move {
+            self.searches.fetch_add(1, Ordering::Relaxed);
+            sleep(Duration::from_millis(50)).await;
+            self.storage.projects().await
+        })
     }
 
     fn read<'a>(
@@ -456,6 +503,31 @@ async fn unreadable_file() {
     timeout(LONG, wait).await.unwrap();
 }
 
+/// Many who ask for the projects at the same time are answered together.
+#[tokio::test]
+async fn projects_are_looked_for_once() {
+    let storage = Arc::new(BadStorage { storage: storage(), ..BadStorage::default() });
+    let server = router(storage.clone(), options());
+    let tasks: Vec<_> = (0..20)
+        .map(|_| {
+            let server = server.clone();
+            tokio::spawn(async move { get::<Vec<ProjectEntry>>(&server, "/api/projects").await })
+        })
+        .collect();
+    for task in tasks {
+        assert_eq!(task.await.unwrap().len(), 3);
+    }
+    // The first may have started before the others asked.
+    assert!(storage.searches.load(Ordering::Relaxed) <= 2);
+
+    // Whoever asks later sees what is new, even if somebody gave up in the meantime.
+    let given_up = request(&server, "/api/projects", "localhost");
+    assert!(timeout(Duration::from_millis(10), given_up).await.is_err());
+    storage.storage.insert("new.kicad_pro", "{}");
+    assert_eq!(get::<Vec<ProjectEntry>>(&server, "/api/projects").await.len(), 4);
+    assert!(storage.searches.load(Ordering::Relaxed) <= 4);
+}
+
 #[tokio::test]
 async fn viewer_limit() {
     let mut options = options();
@@ -477,7 +549,11 @@ async fn odd_messages() {
     let server = router(storage(), options());
     let address = listen(server.clone()).await;
 
-    // Pages of others are not let in.
+    // Pages of others are not let in, nor those that somebody on the way could have changed.
+    let https = listen(router(storage(), ServerOptions { https: true, ..options() })).await;
+    assert_eq!(connect(&https, Some(&format!("http://{https}"))).await.unwrap_err(), 403);
+    assert!(connect(&https, Some(&format!("https://{https}"))).await.is_ok());
+    assert_eq!(connect(&address, Some(&format!("https://{address}"))).await.unwrap_err(), 403);
     let port = address.rsplit(':').next().unwrap();
     let other_port = format!("http://127.0.0.1:{}", port.parse::<u16>().unwrap() ^ 1);
     for origin in ["http://example.com", "null", other_port.as_str()] {
@@ -498,11 +574,15 @@ async fn odd_messages() {
     send(&mut socket, &ClientMessage::Unwatch { sheet: ROOT.to_owned() }).await;
 
     // What is not a message ends the connection.
-    socket.send(Message::Text("what".into())).await.unwrap();
-    let end = timeout(LONG, async {
-        while let Some(Ok(message)) = socket.next().await {
-            assert!(message.is_ping() || message.is_close(), "{message:?}");
-        }
-    });
-    end.await.unwrap();
+    for bad in [Message::Text("what".into()), Message::Binary(vec![1].into())] {
+        let mut socket = connect(&address, None).await.unwrap();
+        receive_project(&mut socket).await;
+        socket.send(bad).await.unwrap();
+        let end = timeout(LONG, async {
+            while let Some(Ok(message)) = socket.next().await {
+                assert!(message.is_ping() || message.is_close(), "{message:?}");
+            }
+        });
+        end.await.unwrap();
+    }
 }

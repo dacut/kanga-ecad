@@ -32,6 +32,7 @@ impl From<FileError> for ApiError {
             FileErrorKind::InvalidPath => StatusCode::BAD_REQUEST,
             FileErrorKind::PermissionDenied => StatusCode::FORBIDDEN,
             FileErrorKind::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            FileErrorKind::NotText => StatusCode::UNPROCESSABLE_ENTITY,
             FileErrorKind::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };

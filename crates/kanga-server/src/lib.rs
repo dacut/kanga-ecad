@@ -16,12 +16,13 @@
 
 mod api;
 mod error;
+mod listing;
 mod live_socket;
 mod load;
 mod open;
 
 use {
-    crate::open::Projects,
+    crate::{listing::Listing, open::Projects},
     axum::{
         Router,
         http::{HeaderName, HeaderValue, header},
@@ -41,6 +42,10 @@ pub struct ServerOptions {
     /// The names or addresses, without ports, by which browsers can reach the server. IPv6 addresses
     /// are in brackets.
     pub hosts: Vec<String>,
+
+    /// Whether browsers reach the server with HTTPS, through a proxy, as it only has HTTP itself.
+    /// Only pages from there can then follow projects, and only those with HTTP otherwise.
+    pub https: bool,
 
     /// How often to look for changes to the files of open projects. A change is shown once the
     /// files stay the same for as long, so that they are not read while a program is still writing
@@ -81,6 +86,7 @@ impl Default for ServerOptions {
     fn default() -> Self {
         Self {
             hosts: ["localhost", "127.0.0.1", "[::1]"].map(str::to_owned).into(),
+            https: false,
             poll_interval: Duration::from_millis(500),
             idle_time: Duration::from_secs(60),
             limits: Limits::default(),
@@ -104,9 +110,10 @@ impl Default for Limits {
 /// What all requests share.
 #[derive(Clone)]
 struct Server {
-    storage: Arc<dyn Storage>,
+    listing: Listing,
     projects: Projects,
     hosts: Arc<[String]>,
+    https: bool,
 
     /// One for each viewer that can still connect.
     viewers: Arc<Semaphore>,
@@ -116,8 +123,10 @@ struct Server {
 pub fn router(storage: Arc<dyn Storage>, options: ServerOptions) -> Router {
     let hosts = options.hosts.clone().into();
     let viewers = Arc::new(Semaphore::new(options.limits.viewers));
-    let projects = Projects::new(storage.clone(), options);
-    let server = Server { storage, projects, hosts, viewers };
+    let https = options.https;
+    let listing = Listing::new(storage.clone());
+    let projects = Projects::new(storage, options);
+    let server = Server { listing, projects, hosts, https, viewers };
     let same_origin = HeaderName::from_static("cross-origin-resource-policy");
     let header =
         |name, value| SetResponseHeaderLayer::overriding(name, HeaderValue::from_static(value));

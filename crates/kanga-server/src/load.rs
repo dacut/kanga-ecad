@@ -4,10 +4,10 @@ use {
     crate::{Limits, error::ApiError},
     axum::http::StatusCode,
     kanga_kicad_design::DesignOptions,
-    kanga_kicad_project::{FileError, FileErrorKind, LoadOptions, ProjectLoader},
+    kanga_kicad_project::{FileError, FileErrorKind, LoadOptions, Problem, ProjectLoader},
     kanga_live::View,
     kanga_storage::{Storage, Version, too_large},
-    std::collections::BTreeMap,
+    std::collections::{BTreeMap, BTreeSet},
     tokio::task::spawn_blocking,
 };
 
@@ -38,15 +38,26 @@ async fn version(
     }
 }
 
+/// A project that was read and drawn.
+pub(crate) struct Loaded {
+    pub(crate) view: View,
+
+    /// The schematics that could be read.
+    pub(crate) read: BTreeSet<String>,
+
+    /// The schematics that are there but could not be read, and why.
+    pub(crate) broken: Vec<(String, String)>,
+}
+
 /// Reads a project and draws it. Gives the files that this depended on, even if it failed.
 pub(crate) async fn load(
     storage: &dyn Storage,
     path: &str,
     limits: &Limits,
-) -> (Files, Result<View, ApiError>) {
+) -> (Files, Result<Loaded, ApiError>) {
     let mut files = Files::default();
-    let view = load_files(storage, path, limits, &mut files).await;
-    (files, view)
+    let loaded = load_files(storage, path, limits, &mut files).await;
+    (files, loaded)
 }
 
 async fn load_files(
@@ -54,7 +65,7 @@ async fn load_files(
     path: &str,
     limits: &Limits,
     files: &mut Files,
-) -> Result<View, ApiError> {
+) -> Result<Loaded, ApiError> {
     // A sheet that is not quite right should not keep the others from being seen.
     let options = LoadOptions::default().lenient(true).limits(limits.design);
     let mut loader = ProjectLoader::new(path, &options);
@@ -104,7 +115,17 @@ async fn load_files(
 
     compute(move || {
         let project = loader.finish()?;
-        Ok(View::new(&project, &DesignOptions::default()))
+        let broken = project.problems.iter().filter_map(|problem| match problem {
+            Problem::Unreadable { file, .. } | Problem::Invalid { file, .. } => {
+                Some((file.clone(), problem.to_string()))
+            }
+            _ => None,
+        });
+        Ok(Loaded {
+            view: View::new(&project, &DesignOptions::default()),
+            read: project.schematics.keys().cloned().collect(),
+            broken: broken.collect(),
+        })
     })
     .await?
 }

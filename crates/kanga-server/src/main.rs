@@ -13,7 +13,7 @@ use {
 };
 
 const USAGE: &str = "\
-Usage: kanga-server [--listen ADDRESS:PORT] [--host NAME]... DIRECTORY
+Usage: kanga-server [--listen ADDRESS:PORT] [--host NAME]... [--https] DIRECTORY
 
 Serves the KiCad projects in DIRECTORY to web viewers. Files are only read.
 
@@ -22,18 +22,21 @@ Serves the KiCad projects in DIRECTORY to web viewers. Files are only read.
   --host NAME            Another name by which browsers reach the server, such as that of this
                          computer, without a port. Requests for other names are refused, except
                          for localhost and the address to listen on.
+  --https                Browsers reach the server with HTTPS, through a proxy. It only has HTTP
+                         itself.
 ";
 
 struct Arguments {
     listen: SocketAddr,
     hosts: Vec<String>,
+    https: bool,
     directory: String,
 }
 
 /// Reads the arguments, or gives `None` if they ask for help.
 fn arguments(mut arguments: impl Iterator<Item = String>) -> Result<Option<Arguments>, String> {
     let mut listen = SocketAddr::from(([127, 0, 0, 1], 8017));
-    let (mut hosts, mut directory) = (Vec::new(), None);
+    let (mut hosts, mut https, mut directory) = (Vec::new(), false, None);
     while let Some(argument) = arguments.next() {
         let mut value = || arguments.next().ok_or(format!("{argument} needs a value"));
         match argument.as_str() {
@@ -50,13 +53,14 @@ fn arguments(mut arguments: impl Iterator<Item = String>) -> Result<Option<Argum
                 }
                 hosts.push(value);
             }
+            "--https" => https = true,
             option if option.starts_with('-') => return Err(format!("unknown option: {option}")),
             _ if directory.is_some() => return Err("only one directory can be served".to_owned()),
             _ => directory = Some(argument),
         }
     }
     let directory = directory.ok_or("no directory given")?;
-    Ok(Some(Arguments { listen, hosts, directory }))
+    Ok(Some(Arguments { listen, hosts, https, directory }))
 }
 
 /// An address as it is in the URLs that lead to it.
@@ -92,10 +96,10 @@ async fn main() -> ExitCode {
 }
 
 async fn serve(arguments: Arguments) -> Result<(), String> {
-    let Arguments { listen, hosts, directory } = arguments;
+    let Arguments { listen, hosts, https, directory } = arguments;
     let storage = DiskStorage::new(&directory).map_err(|e| format!("{directory}: {e}"))?;
     let root = storage.root().display().to_string();
-    let mut options = ServerOptions::default();
+    let mut options = ServerOptions { https, ..ServerOptions::default() };
     options.hosts.push(host(listen.ip()));
     options.hosts.extend(hosts);
 
@@ -122,6 +126,7 @@ mod tests {
         let all = read_all("--host a --listen [::]:80 designs --host b");
         assert_eq!((all.listen.to_string(), all.directory), ("[::]:80".into(), "designs".into()));
         assert_eq!(all.hosts, ["a", "b"]);
+        assert!(!all.https && read_all("--https a").https);
         assert_eq!(read_all("--host [::2] a").hosts, ["[::2]"]);
         assert_eq!(host(all.listen.ip()), "[::]");
         assert_eq!(host(plain.listen.ip()), "127.0.0.1");
