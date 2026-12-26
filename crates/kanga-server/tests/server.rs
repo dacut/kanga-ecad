@@ -405,8 +405,21 @@ async fn following_the_newest_revision() {
         last = timeout(LONG, next).await.unwrap();
         watch(&mut socket, &last).await;
         send(&mut socket, &ClientMessage::Unwatch { sheet: ROOT.to_owned() }).await;
+
+        // The answer comes once the server is done with these. If the file changed before that, the
+        // scene would rightly have to be loaded again. Nothing has to be here.
+        socket.send(Message::Ping(Default::default())).await.unwrap();
+        let answer = async {
+            loop {
+                match socket.next().await.unwrap().unwrap() {
+                    Message::Ping(_) => {}
+                    Message::Pong(_) => return,
+                    other => panic!("{other:?}"),
+                }
+            }
+        };
+        timeout(LONG, answer).await.unwrap();
     }
-    // Nothing had to be loaded again.
     storage.insert(PROJECT, "{");
     assert!(receive_project(&mut socket).await.error.is_some());
 }
