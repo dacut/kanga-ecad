@@ -6,6 +6,7 @@
 //! format, and nothing about how it will be shown.
 //!
 //! [`Scene::encode`] turns a scene into bytes for a viewer, and [`Scene::decode`] reads them back.
+//! When the drawing changes, a [`SceneChange`] has only what is different.
 //!
 //! ```
 //! use kanga_scene::{Geometry, Item, ItemId, Layer, Paint, Point, Scene, Shape, Stroke};
@@ -35,10 +36,12 @@
 //! ```
 
 mod bounds;
+mod change;
 mod codec;
 
 pub use {
     bounds::{ArcCircle, Bounds},
+    change::{ChangeMismatch, ImageSource, ItemsChange, SceneChange},
     codec::{DecodeError, VERSION},
 };
 

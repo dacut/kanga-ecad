@@ -63,7 +63,7 @@ UUIDs from their caller, so that the same input always gives the same result.
 
 | Crate | Purpose |
 |---|---|
-| `kanga-scene` | A drawing as shapes on layers, with the ID of the item each belongs to, and a compact, versioned transfer format |
+| `kanga-scene` | A drawing as shapes on layers, with the ID of the item each belongs to, what differs between two drawings, and a compact, versioned transfer format for both |
 | `kanga-stroke-font` | KiCad's text shapes and measurements |
 | `kanga-kicad-scene-*` | Scenes from symbols, schematics, footprints, and boards |
 | `kanga-image-header` | The size and resolution of images, without decoding them |

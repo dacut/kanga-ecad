@@ -27,20 +27,32 @@
 //! | 6 | Has a fill |
 //! | 7 | The fill has its own color |
 //!
+//! A [change](SceneChange) to a scene is the bytes `KSCC` and the format's version, followed by the new
+//! [`Scene::units_per_mm`], all the new layers, the new images, and the changes to the items. Each
+//! image is a byte, which is 0 for one that is kept and 1 for a new one, and then its old index or the
+//! image. Each change to the items is how many are kept, how many are removed, and those added.
+//!
 //! It is meant to be sent with ordinary compression, such as gzip, on top.
 
 use {
-    crate::{Color, Geometry, Image, Item, ItemId, Layer, Paint, Point, Scene, Shape, Stroke},
+    crate::{
+        Color, Geometry, Image, ImageSource, Item, ItemId, ItemsChange, Layer, Paint, Point, Scene,
+        SceneChange, Shape, Stroke,
+    },
     std::{
         error::Error,
         fmt::{self, Display, Formatter},
     },
 };
 
-/// The version of the transfer format. Only this version can be decoded.
+/// The version of the transfer format, for scenes and changes. Only this version can be decoded.
 pub const VERSION: u8 = 2;
 
 const MAGIC: [u8; 4] = *b"KSCN";
+const CHANGE_MAGIC: [u8; 4] = *b"KSCC";
+
+const KEPT_IMAGE: u8 = 0;
+const NEW_IMAGE: u8 = 1;
 
 const POLYLINE: u8 = 0;
 const CLOSED_POLYLINE: u8 = 1;
@@ -62,6 +74,9 @@ pub enum DecodeError {
     /// They do not start like a scene.
     NotAScene,
 
+    /// They do not start like a change to a scene.
+    NotAChange,
+
     /// They are in another version of the format.
     UnsupportedVersion(u8),
 
@@ -76,6 +91,7 @@ impl Display for DecodeError {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotAScene => f.write_str("not a scene"),
+            Self::NotAChange => f.write_str("not a change to a scene"),
             Self::UnsupportedVersion(version) => {
                 write!(f, "scene format version {version} is not supported (expected {VERSION})")
             }
@@ -94,24 +110,9 @@ impl Scene {
         out.extend(MAGIC);
         out.push(VERSION);
         number(&mut out, self.units_per_mm);
-
-        length(&mut out, self.layers.len());
-        for layer in &self.layers {
-            byte_string(&mut out, layer.name.as_bytes());
-            color(&mut out, layer.color);
-        }
-
-        length(&mut out, self.images.len());
-        for image in &self.images {
-            byte_string(&mut out, image.media_type.as_bytes());
-            byte_string(&mut out, &image.data);
-        }
-
-        length(&mut out, self.items.len());
-        for item in &self.items {
-            encode_item(&mut out, item);
-        }
-
+        list(&mut out, &self.layers, encode_layer);
+        list(&mut out, &self.images, encode_image);
+        list(&mut out, &self.items, encode_item);
         out
     }
 
@@ -121,27 +122,62 @@ impl Scene {
     /// The scene can take up to about a hundred times as much memory as the bytes. Limit how many
     /// bytes to accept accordingly.
     pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
-        let bytes = bytes.strip_prefix(&MAGIC).ok_or(DecodeError::NotAScene)?;
-        let mut input = Input { bytes };
-
-        let version = input.byte()?;
-        if version != VERSION {
-            return Err(DecodeError::UnsupportedVersion(version));
-        }
-
+        let mut input = Input::new(bytes, MAGIC, DecodeError::NotAScene)?;
         let units_per_mm = input.number()?;
-        let layers =
-            input.list(|input| Ok(Layer { name: input.text()?, color: input.color()? }))?;
-        let images = input.list(|input| {
-            Ok(Image { media_type: input.text()?, data: input.byte_string()?.to_vec() })
-        })?;
+        let layers = input.list(decode_layer)?;
+        let images = input.list(decode_image)?;
         let items = input.list(|input| decode_item(input, layers.len(), images.len()))?;
+        input.end()?;
+        Ok(Self { units_per_mm, layers, images, items })
+    }
+}
 
-        if input.bytes.is_empty() {
-            Ok(Self { units_per_mm, layers, images, items })
-        } else {
-            Err(DecodeError::Invalid("bytes after the end"))
-        }
+impl SceneChange {
+    /// Turns the change into bytes to send to a viewer.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend(CHANGE_MAGIC);
+        out.push(VERSION);
+        number(&mut out, self.units_per_mm);
+        list(&mut out, &self.layers, encode_layer);
+        list(&mut out, &self.images, |out, source| match source {
+            ImageSource::Kept(index) => {
+                out.push(KEPT_IMAGE);
+                number(out, *index);
+            }
+            ImageSource::New(image) => {
+                out.push(NEW_IMAGE);
+                encode_image(out, image);
+            }
+        });
+        list(&mut out, &self.items, |out, change| {
+            number(out, change.kept);
+            number(out, change.removed);
+            list(out, &change.added, encode_item);
+        });
+        out
+    }
+
+    /// Reads what [`encode`](Self::encode) wrote. As with [`Scene::decode`], the bytes may come from
+    /// anywhere, and the change can take up to about a hundred times as much memory.
+    pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
+        let mut input = Input::new(bytes, CHANGE_MAGIC, DecodeError::NotAChange)?;
+        let units_per_mm = input.number()?;
+        let layers = input.list(decode_layer)?;
+        let images = input.list(|input| match input.byte()? {
+            KEPT_IMAGE => input.number().map(ImageSource::Kept),
+            NEW_IMAGE => decode_image(input).map(ImageSource::New),
+            _ => Err(DecodeError::Invalid("unknown source of an image")),
+        })?;
+        let items = input.list(|input| {
+            Ok(ItemsChange {
+                kept: input.number()?,
+                removed: input.number()?,
+                added: input.list(|input| decode_item(input, layers.len(), images.len()))?,
+            })
+        })?;
+        input.end()?;
+        Ok(Self { units_per_mm, layers, images, items })
     }
 }
 
@@ -164,6 +200,23 @@ fn byte_string(out: &mut Vec<u8>, bytes: &[u8]) {
 
 fn color(out: &mut Vec<u8>, color: Color) {
     out.extend([color.r, color.g, color.b, color.a]);
+}
+
+fn list<T>(out: &mut Vec<u8>, elements: &[T], mut encode: impl FnMut(&mut Vec<u8>, &T)) {
+    length(out, elements.len());
+    for element in elements {
+        encode(out, element);
+    }
+}
+
+fn encode_layer(out: &mut Vec<u8>, layer: &Layer) {
+    byte_string(out, layer.name.as_bytes());
+    color(out, layer.color);
+}
+
+fn encode_image(out: &mut Vec<u8>, image: &Image) {
+    byte_string(out, image.media_type.as_bytes());
+    byte_string(out, &image.data);
 }
 
 fn encode_item(out: &mut Vec<u8>, item: &Item) {
@@ -267,6 +320,22 @@ struct Input<'a> {
 }
 
 impl<'a> Input<'a> {
+    /// Reads what every format starts with. `other` is the error if it is not `magic`.
+    fn new(bytes: &'a [u8], magic: [u8; 4], other: DecodeError) -> Result<Self, DecodeError> {
+        let bytes = bytes.strip_prefix(&magic).ok_or(other)?;
+        let mut input = Self { bytes };
+        match input.byte()? {
+            VERSION => Ok(input),
+            version => Err(DecodeError::UnsupportedVersion(version)),
+        }
+    }
+
+    /// Checks that nothing is left.
+    fn end(&self) -> Result<(), DecodeError> {
+        let is_end = self.bytes.is_empty();
+        is_end.then_some(()).ok_or(DecodeError::Invalid("bytes after the end"))
+    }
+
     fn take(&mut self, count: usize) -> Result<&'a [u8], DecodeError> {
         let (taken, rest) = self.bytes.split_at_checked(count).ok_or(DecodeError::Truncated)?;
         self.bytes = rest;
@@ -325,6 +394,14 @@ impl<'a> Input<'a> {
         }
         Ok(*last)
     }
+}
+
+fn decode_layer(input: &mut Input<'_>) -> Result<Layer, DecodeError> {
+    Ok(Layer { name: input.text()?, color: input.color()? })
+}
+
+fn decode_image(input: &mut Input<'_>) -> Result<Image, DecodeError> {
+    Ok(Image { media_type: input.text()?, data: input.byte_string()?.to_vec() })
 }
 
 fn decode_item(
@@ -533,6 +610,40 @@ mod tests {
         assert_eq!(scene.encode(), expected);
     }
 
+    /// The exact bytes of a change, for the same reason.
+    #[test]
+    fn change_format() {
+        let item = Item { id: ItemId([9; 16]), parent: None, faded: true, shapes: Vec::new() };
+        let change = SceneChange {
+            units_per_mm: 300,
+            layers: vec![Layer { name: "A".to_owned(), color: Color::rgb(1, 2, 3) }],
+            images: vec![
+                ImageSource::Kept(7),
+                ImageSource::New(Image { media_type: "B".to_owned(), data: vec![4, 5] }),
+            ],
+            items: vec![
+                ItemsChange { kept: 128, removed: 2, added: vec![item] },
+                ItemsChange { kept: 1, removed: 3, added: Vec::new() },
+            ],
+        };
+
+        let mut expected = b"KSCC\x02".to_vec();
+        expected.extend([0xac, 0x02]);
+        expected.extend([1, 1, b'A', 1, 2, 3, 255]);
+        expected.extend([2, 0, 7, 1, 1, b'B', 2, 4, 5]);
+        expected.extend([2, 0x80, 0x01, 2, 1]);
+        expected.extend([9; 16]);
+        expected.extend([2, 0]);
+        expected.extend([1, 3, 0]);
+        assert_eq!(change.encode(), expected);
+        assert_eq!(SceneChange::decode(&expected), Ok(change));
+        assert_eq!(Scene::decode(&expected), Err(DecodeError::NotAScene));
+        assert_eq!(SceneChange::decode(&scene().encode()), Err(DecodeError::NotAChange));
+        for end in CHANGE_MAGIC.len()..expected.len() {
+            assert_eq!(SceneChange::decode(&expected[..end]), Err(DecodeError::Truncated));
+        }
+    }
+
     #[test]
     fn rejects_bad_input() {
         let bytes = scene().encode();
@@ -564,6 +675,17 @@ mod tests {
                 changed[at] = value;
                 if let Ok(scene) = Scene::decode(&changed) {
                     scene.bounds();
+                }
+            }
+        }
+
+        let change = SceneChange::between(&Scene::default(), &scene()).unwrap().encode();
+        for at in CHANGE_MAGIC.len()..change.len() {
+            for value in 0..=255 {
+                let mut changed = change.clone();
+                changed[at] = value;
+                if let Ok(change) = SceneChange::decode(&changed) {
+                    let _ = change.apply(&mut scene());
                 }
             }
         }
