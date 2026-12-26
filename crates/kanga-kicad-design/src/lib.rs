@@ -226,11 +226,7 @@ impl<'a> Design<'a> {
         let variant = options.variant.clone();
         let unit_naming = UnitNaming::from_project_file(&project.file);
         let budget = options.max_bytes.map_or(Budget::unlimited(), Budget::new);
-        let mut text_variables = project.file.text_variables();
-        text_variables.extend(options.text_variables.clone());
-        let entries = text_variables.iter();
-        let entries = entries.map(|(name, text)| 2 * size_of::<String>() + name.len() + text.len());
-        let _ = budget.spend_all(entries);
+        let text_variables = text_variables(project, options, &budget);
         let sheets = sheet::resolve_sheets(project, variant.as_deref(), &budget);
         let symbols =
             symbol::resolve_symbols(project, &sheets, variant.as_deref(), &unit_naming, &budget);
@@ -276,6 +272,27 @@ impl<'a> Design<'a> {
     ) -> impl Iterator<Item = &'s DesignSymbol<'a>> + 's {
         component.units.iter().filter_map(|&index| self.symbols.get(index))
     }
+}
+
+/// The text variables of a project, with those in the options instead of its own. Some are missing if
+/// `budget` is not enough for them.
+fn text_variables(
+    project: &Project,
+    options: &DesignOptions,
+    budget: &Budget,
+) -> BTreeMap<String, String> {
+    let given = &options.text_variables;
+    let own = project.file.text_variable_entries().filter(|(name, _)| !given.contains_key(*name));
+    let all = own.chain(given.iter().map(|(name, text)| (name.as_str(), text.as_str())));
+    let mut variables = BTreeMap::new();
+
+    for (name, text) in all {
+        if budget.spend_all([2 * size_of::<String>(), name.len(), text.len()]).is_err() {
+            break;
+        }
+        variables.insert(name.to_owned(), text.to_owned());
+    }
+    variables
 }
 
 #[cfg(test)]

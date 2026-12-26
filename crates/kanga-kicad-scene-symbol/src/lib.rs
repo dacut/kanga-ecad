@@ -274,7 +274,7 @@ impl SymbolBounds {
                     }
                     DrawItem::Text(text) if text.private || text.hidden => {}
                     DrawItem::Text(text) => {
-                        let area = placed_text_bounds(text, placement);
+                        let area = placed_text_bounds(text, placement, budget);
                         add(area, area);
                     }
                     item => {

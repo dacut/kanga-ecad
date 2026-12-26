@@ -8,13 +8,14 @@ use {
         geometry::{Kind, SheetIslands, sheet_islands},
         names::{PinNameFact, PinNameReference, pin_net_name, uuid_hash},
     },
-    kanga_kicad_common::{Budget, Uuid, sort_leniently, str_num_cmp},
+    kanga_kicad_common::{Budget, OverBudget, Uuid, sort_leniently, str_num_cmp},
     kanga_kicad_design::{Design, Nets, is_label_operating_point},
     kanga_kicad_net_class::{ClassNames, ClassNamesMerger},
-    kanga_kicad_net_name::escape_net_name,
+    kanga_kicad_net_name::{escape_net_name, escaped_len},
     kanga_kicad_schematic::LabelKind,
     kanga_kicad_symbol::{PinType, Power, unescape},
     std::{
+        borrow::Cow,
         cmp::Ordering,
         collections::{BTreeMap, BTreeSet, HashMap, HashSet},
         rc::Rc,
@@ -385,8 +386,11 @@ pub(crate) fn build(design: &Design<'_>, aliases: &BusAliases) -> Graph {
             }
         }
 
-        let sources =
-            sheet_sources(design, sheet, &islands, &paths, &children, aliases, &mut schemas);
+        let Ok(sources) =
+            sheet_sources(design, sheet, &islands, &paths, &children, aliases, &mut schemas)
+        else {
+            return Graph::default();
+        };
 
         for island in &islands.islands {
             records.push(record(sheet, island, &sources, &order, budget));
@@ -588,22 +592,26 @@ fn sheet_path_text(design: &Design<'_>, sheet: usize) -> String {
     let mut text = String::from("/");
 
     for (position, &index) in chain.iter().enumerate() {
-        let use_ = &design.sheets[index];
+        let name = design.sheets[index].path.name.as_str();
+        let budget = design.budget();
 
-        let name = if position > 0 {
-            design.text(Nets::Pending).resolve_sheet_text(index, &unescape(&use_.path.name))
-        } else if design.project.top_level.len() > 1 {
-            use_.path.name.clone()
-        } else {
-            continue;
-        };
-        let name = escape_net_name(&name);
-
-        if design.budget().spend(name.len()).is_err() {
+        if budget.lend_for_text(name).is_err() {
             break;
         }
 
-        text.push_str(&name);
+        let name = if position > 0 {
+            design.text(Nets::Pending).resolve_sheet_text(index, &unescape(name)).into()
+        } else if design.project.top_level.len() > 1 {
+            Cow::Borrowed(name)
+        } else {
+            continue;
+        };
+
+        if budget.spend_each(2, escaped_len(&name)).is_err() {
+            break;
+        }
+
+        text.push_str(&escape_net_name(&name));
         text.push('/');
     }
 
@@ -612,11 +620,11 @@ fn sheet_path_text(design: &Design<'_>, sheet: usize) -> String {
 
 /// The pin numbers of symbol use `index` by the name each shows (its alternate's, if one is
 /// selected), leaving out no-connect pins.
-fn shown_pin_names<'d>(design: &Design<'d>, index: usize) -> HashMap<String, BTreeSet<&'d str>> {
+fn shown_pin_names<'d>(design: &Design<'d>, index: usize) -> HashMap<&'d str, BTreeSet<&'d str>> {
     let use_ = &design.symbols[index];
-    let mut by_name: HashMap<String, BTreeSet<&'d str>> = HashMap::new();
+    let mut by_name: HashMap<&'d str, BTreeSet<&'d str>> = HashMap::new();
     let Some(lib) = use_.lib_symbol else { return by_name };
-    let mut alternates: HashMap<&str, &str> = HashMap::new();
+    let mut alternates: HashMap<&'d str, &'d str> = HashMap::new();
 
     for pin in &use_.symbol.pins {
         if let Some(alternate) = pin.alternate.as_deref().filter(|a| !a.is_empty()) {
@@ -630,8 +638,8 @@ fn shown_pin_names<'d>(design: &Design<'d>, index: usize) -> HashMap<String, BTr
         if (unit == 0 || use_.unit == 0 || i64::from(unit) == i64::from(use_.unit))
             && crate::geometry::effective_type(pin, alternate) != PinType::NoConnect
         {
-            let shown = alternate.map_or_else(|| pin.name.clone(), str::to_owned);
-            let bytes = size_of::<(String, BTreeSet<&str>)>() + shown.len();
+            let shown = alternate.unwrap_or(&pin.name);
+            let bytes = size_of::<(&str, BTreeSet<&str>)>() + size_of::<&str>();
             if design.budget().spend(bytes).is_err() {
                 break;
             }
@@ -653,7 +661,7 @@ fn sheet_sources(
     children: &[HashMap<Uuid, usize>],
     aliases: &BusAliases,
     schemas: &mut HashMap<String, Option<Rc<BusSchema>>>,
-) -> HashMap<Uuid, Source> {
+) -> Result<HashMap<Uuid, Source>, OverBudget> {
     let budget = design.budget();
     let mut sources = HashMap::new();
     let path = &paths[sheet];
@@ -668,20 +676,19 @@ fn sheet_sources(
     let mut claim = |priority: Priority, id: Uuid, name: String, nc_name: String| {
         let unscoped =
             matches!(priority, Priority::Global | Priority::GlobalPowerPin | Priority::Pin);
-        let path = if unscoped { String::new() } else { path.clone() };
+        let path = if unscoped { "" } else { path.as_str() };
 
-        // The names are also in what joins the items, and in the nets. The loop below stops if this
-        // is too much.
-        let _ = budget.spend(2 * size_of::<Claim>());
-        for (count, text) in [(4, path.as_str()), (8, &name), (2, &nc_name)] {
-            let _ = budget.spend_each(count, text.len());
+        // The names are also in what joins the items, and in the nets.
+        budget.spend(2 * size_of::<Claim>())?;
+        for (count, text) in [(4, path), (8, &name), (2, &nc_name)] {
+            budget.spend_each(count, text.len())?;
         }
 
-        Claim {
+        Ok::<_, OverBudget>(Claim {
             priority,
             depth: if unscoped { 0 } else { depth },
             full_name: format!("{path}{name}"),
-            path,
+            path: path.to_owned(),
             has_pad: name.contains("-Pad"),
             schema: parse(&name),
             nc_name,
@@ -691,16 +698,14 @@ fn sheet_sources(
             local_power_parent: false,
             output_shape: false,
             port_sheet: None,
-        }
+        })
     };
 
     // Each symbol use's pin numbers by shown name, worked out once per symbol.
-    let mut names_of: HashMap<usize, HashMap<String, BTreeSet<&str>>> = HashMap::new();
+    let mut names_of: HashMap<usize, HashMap<&str, BTreeSet<&str>>> = HashMap::new();
 
     for item in &islands.items {
-        if budget.is_exceeded() {
-            return HashMap::new();
-        }
+        budget.check()?;
 
         match item.kind {
             Kind::Pin => {
@@ -724,9 +729,7 @@ fn sheet_sources(
                 let local_parent = lib.power == Some(Power::Local);
 
                 for pin in &item.pins {
-                    if budget.is_exceeded() {
-                        return HashMap::new();
-                    }
+                    budget.check()?;
 
                     let power_in = pin.pin_type == PinType::PowerIn;
                     let global = power_in && (global_parent || (!local_parent && pin.hidden));
@@ -736,17 +739,17 @@ fn sheet_sources(
                         let name = if global_parent || local_parent {
                             {
                                 let value = design.text(Nets::Pending).shown_field(index, "Value");
-                                escape_net_name(&value.unwrap_or_default())
+                                net_name(&value.unwrap_or_default(), budget)?
                             }
                         } else {
-                            escape_net_name(&pin.name)
+                            net_name(&pin.name, budget)?
                         };
                         let priority =
                             if global { Priority::GlobalPowerPin } else { Priority::LocalPowerPin };
                         (priority, name.clone(), name, true)
                     } else {
-                        let shown = pin.alternate.clone().unwrap_or_else(|| pin.name.clone());
-                        let duplicate = by_name.get(&shown).is_some_and(|numbers| {
+                        let shown = pin.alternate.as_ref().unwrap_or(&pin.name);
+                        let duplicate = by_name.get(shown.as_str()).is_some_and(|numbers| {
                             numbers.len() > 1 || !numbers.contains(pin.number.as_str())
                         });
                         let fact = PinNameFact {
@@ -768,11 +771,15 @@ fn sheet_sources(
                         )
                     };
 
-                    let claim = drives.then(|| Claim {
-                        global_power_parent: global_parent,
-                        local_power_parent: local_parent,
-                        ..claim(priority, pin.id, name, nc_name)
-                    });
+                    let claim = if drives {
+                        Some(Claim {
+                            global_power_parent: global_parent,
+                            local_power_parent: local_parent,
+                            ..claim(priority, pin.id, name, nc_name)?
+                        })
+                    } else {
+                        None
+                    };
 
                     sources.insert(
                         pin.id,
@@ -795,15 +802,16 @@ fn sheet_sources(
 
                 let claim = priority.map(|priority| {
                     let text = label_text(design, sheet, &item.text, &item.fields);
-                    let name = escape_net_name(&text);
-                    let mut claim = claim(priority, item.id, name.clone(), name);
+                    let name = net_name(&text, budget)?;
+                    let mut claim = claim(priority, item.id, name.clone(), name)?;
 
                     if priority == Priority::HierLabel {
                         claim.port_sheet = Some(sheet);
                     }
 
-                    claim
+                    Ok(claim)
                 });
+                let claim = claim.transpose()?;
 
                 let classes = item
                     .net_classes
@@ -817,11 +825,11 @@ fn sheet_sources(
             Kind::SheetPin => {
                 let child = item.sheet.and_then(|uuid| children[sheet].get(&uuid).copied());
                 let text = label_text(design, child.unwrap_or(sheet), &item.text, &[]);
-                let name = escape_net_name(&text);
+                let name = net_name(&text, budget)?;
                 let claim = Claim {
                     output_shape: item.output_shape,
                     port_sheet: child,
-                    ..claim(Priority::SheetPin, item.id, name.clone(), name)
+                    ..claim(Priority::SheetPin, item.id, name.clone(), name)?
                 };
 
                 let (kind, claim) = (Some(item.kind), Some(claim));
@@ -859,7 +867,14 @@ fn sheet_sources(
         }
     }
 
-    sources
+    Ok(sources)
+}
+
+/// Text as part of the name of a net.
+fn net_name(text: &str, budget: &Budget) -> Result<String, OverBudget> {
+    // Some names are copied once.
+    budget.lend(escaped_len(text).saturating_mul(2))?;
+    Ok(escape_net_name(text))
 }
 
 /// The text of a label, or of one of its fields, with variables resolved, including those for its
@@ -870,6 +885,10 @@ fn label_text(
     text: &str,
     fields: &[(String, String)],
 ) -> String {
+    if design.budget().lend_for_text(text).is_err() {
+        return String::new();
+    }
+
     let text = unescape(text);
 
     if text.contains("${") || text.contains("@{") {
@@ -879,6 +898,7 @@ fn label_text(
             name if is_label_operating_point(name) => Some(String::new()),
             name => {
                 let (_, value) = fields.iter().find(|(field, _)| field == name)?;
+                design.budget().lend_for_text(value).ok()?;
                 Some(unescape(value))
             }
         })
@@ -1087,8 +1107,9 @@ fn bind_bundle(
                     let local = 2 * (groups + leaf.local_name.len());
                     size_of::<Slot>() + size_of::<NameKey>() + 6 * leaf.name.len() + local
                 });
-                let _ = budget.spend_each(schema.leaves.len(), 2 * claim.path.len());
-                if budget.spend_all(bytes).is_err() {
+                if budget.spend_each(schema.leaves.len(), 2 * claim.path.len()).is_err()
+                    || budget.spend_all(bytes).is_err()
+                {
                     break;
                 }
 

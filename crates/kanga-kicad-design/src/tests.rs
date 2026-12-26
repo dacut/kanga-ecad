@@ -850,10 +850,11 @@ fn memory_of_long_values() {
 
     let before = design.budget().spent();
     assert_eq!(design.text(Nets::Unknown).resolve_sheet_text(0, "${LONG}"), "${LONG}");
-    assert_eq!(design.budget().spent() - before, 100_000);
+    let spent = design.budget().spent() - before;
+    assert!((100_000..100_100).contains(&spent), "{spent}");
 }
 
-/// Sheets refer to those they are in by position, so none may be missing.
+/// Sheets refer to those they are in by position, so either all are there or none.
 #[test]
 fn memory_of_sheets() {
     let sheet = |id: u32, file: &str| {
@@ -890,10 +891,12 @@ fn memory_of_sheets() {
     };
     let needed = full.budget().spent();
     assert_eq!(full.sheets.len(), 5);
-    for bytes in [0, needed / 4, needed / 2, needed - 1] {
+    for bytes in [needed / 4, needed / 2, needed - 1] {
         let design = Design::new(&project, &DesignOptions::default().max_bytes(bytes));
         assert!(design.budget().is_exceeded());
         assert_eq!(parents(&design), parents(&full), "{bytes}");
     }
+    let design = Design::new(&project, &DesignOptions::default().max_bytes(0));
+    assert!(design.budget().is_exceeded() && design.sheets.is_empty());
     assert!(full.sheets.iter().skip(1).all(|sheet| sheet.fields.len() == 3));
 }

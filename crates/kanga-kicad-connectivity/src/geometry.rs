@@ -183,7 +183,10 @@ const DIRECTIVE_REACH: i64 = 5;
 
 /// Finds what a rule area applies to (as KiCad's `ExtractScreenFacts` does).
 fn rule_area_items(area: &RuleArea, items: &[ItemFact], budget: &Budget) -> RuleAreaItems {
-    if budget.spend_each(area.outline.points.len(), size_of::<Position>()).is_err() {
+    // Even areas that nothing is in are kept.
+    if budget.spend(size_of::<RuleAreaItems>()).is_err()
+        || budget.spend_each(area.outline.points.len(), size_of::<Position>()).is_err()
+    {
         return RuleAreaItems::default();
     }
     let area = Area::new(area.outline.points.iter().map(|&point| position(point)).collect());

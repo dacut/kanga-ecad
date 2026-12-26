@@ -5,9 +5,11 @@ use {
         canvas::{Canvas, point},
         curve::Vector,
     },
-    kanga_kicad_common::{Angle, HorizontalAlign, Margins, SchCoord, TextEffects, VerticalAlign},
+    kanga_kicad_common::{
+        Angle, Budget, HorizontalAlign, Margins, SchCoord, TextEffects, VerticalAlign,
+    },
     kanga_scene::{Bounds, Paint},
-    kanga_stroke_font::{TextStyle, text_box, wrap_text},
+    kanga_stroke_font::{TextStyle, scratch_bytes, text_box, wrap_text},
 };
 
 /// Draws text that is ready to show.
@@ -19,6 +21,10 @@ pub fn draw_text(
     position: Vector,
     style: &TextStyle,
 ) {
+    if canvas.budget().lend(scratch_bytes(text)).is_err() {
+        return;
+    }
+
     let position = point(position);
     let mut lines = Vec::new();
     kanga_stroke_font::draw_text(text, (position.x, position.y), style, |stroke| {
@@ -53,8 +59,14 @@ impl TextArea<'_> {
         [left, top, right, bottom].map(|margin| f64::from(margin.iu()))
     }
 
-    /// Breaks text into lines that fit.
-    pub fn wrap(&self, text: &str, style: &TextStyle) -> String {
+    /// Breaks text into lines that fit. There are none if `budget` is not enough for that.
+    pub fn wrap(&self, text: &str, style: &TextStyle, budget: &Budget) -> String {
+        // The result can have a line break after each letter.
+        let bytes = scratch_bytes(text).saturating_add(text.len().saturating_mul(4));
+        if budget.lend(bytes).is_err() {
+            return String::new();
+        }
+
         let [[left, top], [right, bottom]] = self.corners;
         let [margin_left, margin_top, margin_right, margin_bottom] = self.margins();
         let column = if is_vertical(style.angle) {
@@ -106,8 +118,12 @@ pub fn is_vertical(angle: Angle) -> bool {
 }
 
 /// The area text covers, as positions relative to where the text is, for text at an angle that is
-/// a multiple of 90 degrees.
-pub fn text_bounds(text: &str, style: &TextStyle, vertical: bool) -> Bounds {
+/// a multiple of 90 degrees. It is empty if `budget` is not enough to find it.
+pub fn text_bounds(text: &str, style: &TextStyle, vertical: bool, budget: &Budget) -> Bounds {
+    if budget.lend(scratch_bytes(text)).is_err() {
+        return Bounds { left: 0, top: 0, right: 0, bottom: 0 };
+    }
+
     let area = text_box(text, (0, 0), style);
     let [left, top, right, bottom] = [area.left, area.top, area.right, area.bottom].map(i64::from);
     if vertical {

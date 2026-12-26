@@ -1,12 +1,12 @@
 use {
-    kanga_kicad_common::OverBudget,
+    kanga_kicad_common::{Budget, OverBudget},
     kanga_kicad_connectivity::Connectivity,
     kanga_kicad_design::{Design, DesignOptions, Nets},
     kanga_kicad_project::Project,
     kanga_kicad_scene_schematic::{SheetOptions, SheetScenes},
     kanga_kicad_schematic::SHEET_NAME_FIELD,
     kanga_kicad_sexpr::Location,
-    std::{collections::HashSet, sync::Arc},
+    std::{borrow::Cow, collections::HashSet, sync::Arc},
 };
 
 /// The most problems that are described. A broken file can have one for each of its items.
@@ -59,8 +59,9 @@ impl View {
     pub fn new(project: &Project, options: &DesignOptions) -> Result<Self, OverBudget> {
         let design = Design::new(project, options);
         let connectivity = Connectivity::new(&design);
-        design.budget().check()?;
-        let sheet_options = SheetOptions::from_project_file(&project.file);
+        let budget = design.budget();
+        budget.check()?;
+        let sheet_options = SheetOptions::from_project_file(&project.file, design.budget());
         let text = design.text(Nets::Known(&connectivity));
 
         let scenes = SheetScenes::new(&design, &connectivity, &sheet_options);
@@ -68,30 +69,37 @@ impl View {
 
         let sheets = design.sheets.iter().enumerate().map(|(index, sheet)| {
             // Top-level sheets have no fields.
+            let path = sheet.path;
             let mut name = match sheet.sheet {
-                Some(_) => text.shown_sheet_field(index, SHEET_NAME_FIELD),
-                None => sheet.path.name.clone(),
+                Some(_) => Cow::Owned(text.shown_sheet_field(index, SHEET_NAME_FIELD)),
+                None => Cow::Borrowed(path.name.as_str()),
             };
             if name.is_empty() {
-                name = file_stem(&sheet.path.file).to_owned();
+                name = Cow::Borrowed(file_stem(&path.file));
             }
             // Each use of a file has a copy of this. The IDs are charged already.
-            let text = [name.len(), sheet.path.page.len(), sheet.path.file.len()];
-            design.budget().spend_all(text.into_iter().chain([size_of::<SheetInfo>()]))?;
+            let text = [name.len(), path.page.len(), path.file.len()];
+            budget.spend_all(text.into_iter().chain([size_of::<SheetInfo>()]))?;
             let info = SheetInfo {
                 id: ids[index].clone(),
-                name,
-                page: sheet.path.page.clone(),
-                file: sheet.path.file.clone(),
+                name: name.into_owned(),
+                page: path.page.clone(),
+                file: path.file.clone(),
                 parent: sheet.parent.map(|parent| ids[parent].clone()),
                 size_mm: sheet.schematic.map(|schematic| schematic.paper.size_mm()),
             };
             let scene = scenes.scene(index);
-            design.budget().check()?;
+            budget.check()?;
+
+            // This is encoded first, and then copied to be shared.
+            let length = scene.encoded_len();
+            budget.lend(length)?;
+            budget.spend(length)?;
             Ok((info, scene.encode().into()))
         });
         let sheets = sheets.collect::<Result<_, _>>()?;
-        Ok(Self { name: project.name.clone(), problems: problems(project), sheets })
+        budget.spend(project.name.len())?;
+        Ok(Self { name: project.name.clone(), problems: problems(project, budget)?, sheets })
     }
 }
 
@@ -132,7 +140,7 @@ fn sheet_ids(design: &Design<'_>) -> Result<Vec<String>, OverBudget> {
 
 /// What went wrong while the project was loaded, including what could not be read in files that
 /// were otherwise read.
-fn problems(project: &Project) -> Vec<String> {
+fn problems(project: &Project, budget: &Budget) -> Result<Vec<String>, OverBudget> {
     let in_files = project.schematics.iter().flat_map(|(file, schematic)| {
         let at = move |location: Option<Location>| match location {
             Some(location) => format!("{file}:{location}"),
@@ -150,12 +158,17 @@ fn problems(project: &Project) -> Vec<String> {
     });
 
     let mut all = project.problems.iter().map(ToString::to_string).chain(in_files);
-    let mut problems: Vec<String> = all.by_ref().take(MAX_PROBLEMS).collect();
+    let mut problems = Vec::new();
+    for problem in all.by_ref().take(MAX_PROBLEMS) {
+        // Each can have the text of what could not be read in it.
+        budget.spend(size_of::<String>() + problem.len())?;
+        problems.push(problem);
+    }
     let more = all.count();
     if more > 0 {
         problems.push(format!("and {more} more"));
     }
-    problems
+    Ok(problems)
 }
 
 /// The name of a file without directories and extension.

@@ -421,6 +421,92 @@ fn large_projects() -> Vec<Files> {
             ),
             none(),
         ),
+        (
+            "a net with a long name to escape",
+            empty(),
+            schematic("", &label("label", 1, &"/".repeat(1_000_000))),
+            none(),
+        ),
+        (
+            "a bus with many members",
+            empty(),
+            schematic("", &label("label", 1, &format!("{{{}}}", "A ".repeat(500_000)))),
+            none(),
+        ),
+        (
+            "an alias of a bus with many members",
+            format!(
+                r#"{{"schematic": {{"bus_aliases": {{"A": ["x"{}]}}}}}}"#,
+                r#","x""#.repeat(800_000),
+            ),
+            schematic("", ""),
+            none(),
+        ),
+        (
+            "a long text variable",
+            format!(r#"{{"text_variables": {{"LONG": "{}"}}}}"#, long.repeat(400)),
+            schematic("", ""),
+            none(),
+        ),
+        (
+            "a long prefix for the pages of labels",
+            format!(
+                r#"{{"schematic": {{"drawing": {{
+                    "intersheets_ref_show": true, "intersheets_ref_prefix": "{}"}}}}}}"#,
+                long.repeat(400),
+            ),
+            schematic("", ""),
+            none(),
+        ),
+        (
+            "a long reference",
+            empty(),
+            schematic(
+                &definition("U", "", ""),
+                &symbol(1, "V").replace(
+                    r#""Reference" """#,
+                    &format!(r#""Reference" "{}""#, long.repeat(400)),
+                ),
+            ),
+            none(),
+        ),
+        (
+            "text with many escapes",
+            empty(),
+            schematic("", &label("text", 1, &"{".repeat(1_000_000))),
+            none(),
+        ),
+        (
+            "text with many marks",
+            empty(),
+            schematic("", &label("text", 1, &"a_{b}".repeat(200_000))),
+            none(),
+        ),
+        (
+            "a box with many spaces",
+            empty(),
+            schematic("", &{
+                let (id, spaces) = (uuid(100), " ".repeat(1_000_000));
+                format!(r#"(text_box "{spaces}" (at 0 0 0) (size 1 1) (uuid "{id}"))"#)
+            }),
+            none(),
+        ),
+        (
+            "many stacked pins",
+            empty(),
+            schematic(
+                &definition(
+                    "U",
+                    "",
+                    &pin(1, "passive").replace(
+                        r#"(number "1")"#,
+                        &format!(r#"(number "[{}]")"#, ",".repeat(2_000_000)),
+                    ),
+                ),
+                &symbol(1, "V"),
+            ),
+            none(),
+        ),
     ]
 }
 
@@ -468,7 +554,7 @@ fn small_projects() -> Vec<Files> {
             empty(),
             schematic(
                 "",
-                &(label("global_label", 0, &long)
+                &(label("global_label", 0, &long[..25_000])
                     + &label("label", 1, "N").replace("(at 1 20 0)", "(at 0 21 0)")
                     + &wire(99, [0, 20], [0, 21])
                     + &repeat(500, |index| {

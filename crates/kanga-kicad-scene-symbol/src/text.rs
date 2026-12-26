@@ -5,7 +5,7 @@ use {
         DrawOptions,
         layer::{SHAPE_LAYERS, SymbolLayer},
     },
-    kanga_kicad_common::{Angle, HorizontalAlign, Property, SchCoord, VerticalAlign},
+    kanga_kicad_common::{Angle, Budget, HorizontalAlign, Property, SchCoord, VerticalAlign},
     kanga_kicad_scene_shape::{
         Body, Canvas, TextArea, Vector, corners, draw_shape, draw_text, is_vertical, paint,
         text_bounds, text_style,
@@ -25,7 +25,7 @@ pub(crate) fn draw_free_text(
     options: &DrawOptions,
 ) {
     // KiCad keeps hidden text as a field, which plots do not show.
-    if text.private || text.hidden {
+    if text.private || text.hidden || canvas.budget().lend_for_text(&text.text).is_err() {
         return;
     }
 
@@ -58,9 +58,9 @@ pub(crate) fn draw_free_text(
 
 /// The area KiCad takes text in a symbol to cover on the sheet, which it measures as the file has it:
 /// without resolving variables, and with escapes such as `{slash}` written out.
-pub(crate) fn placed_text_bounds(text: &Text, placement: &Placement) -> Bounds {
+pub(crate) fn placed_text_bounds(text: &Text, placement: &Placement, budget: &Budget) -> Bounds {
     let style = text_style(&text.effects, HORIZONTAL, SchCoord(0));
-    let area = text_bounds(&text.text, &style, text.angle != HORIZONTAL);
+    let area = text_bounds(&text.text, &style, text.angle != HORIZONTAL, budget);
     let [x, y] = placement.place(text.position);
     let [x1, y1] = placement.turn([area.left, area.top]);
     let [x2, y2] = placement.turn([area.right, area.bottom]);
@@ -95,7 +95,7 @@ pub(crate) fn draw_text_box(
     placement: &Placement,
     options: &DrawOptions,
 ) {
-    if text_box.private {
+    if text_box.private || canvas.budget().lend_for_text(&text_box.text).is_err() {
         return;
     }
 
@@ -107,7 +107,7 @@ pub(crate) fn draw_text_box(
     let style = text_style(&text_box.effects, text_box.angle, options.text_width);
     let margins = &text_box.margins;
     let area = TextArea { corners: corners(vector(position), vector(opposite)), margins };
-    let text = area.wrap(&unescape(&text_box.text), &style);
+    let text = area.wrap(&unescape(&text_box.text), &style, canvas.budget());
 
     let [position, opposite] = [position, opposite].map(|p| vector(placement.move_to_sheet(p)));
     let area = TextArea { corners: corners(position, opposite), margins };
@@ -134,7 +134,10 @@ pub(crate) fn draw_field(
     unit: u32,
     options: &DrawOptions,
 ) {
-    if field.hidden && !options.hidden_fields {
+    let written = [&field.name, &field.value];
+    if field.hidden && !options.hidden_fields
+        || written.into_iter().any(|text| canvas.budget().lend_for_text(text).is_err())
+    {
         return;
     }
 

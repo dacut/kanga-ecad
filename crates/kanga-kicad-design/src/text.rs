@@ -1,6 +1,9 @@
 //! Text variable references (`${NAME}`), expanded as KiCad's `ExpandTextVars` does.
 
-use {kanga_kicad_common::Budget, std::cell::Cell};
+use {
+    kanga_kicad_common::Budget,
+    std::{borrow::Cow, cell::Cell},
+};
 
 /// How deeply references inside references are expanded (KiCad's default
 /// `ResolveTextRecursionDepth`).
@@ -59,41 +62,39 @@ pub(crate) fn expand_text_vars(
     depth: usize,
     resolve: &dyn Fn(&str) -> Option<String>,
 ) -> String {
-    let chars: Vec<char> = source.chars().collect();
     let mut out = String::with_capacity(source.len());
-    let mut i = 0;
+    let mut rest = source;
 
-    while i < chars.len() {
-        let c = chars[i];
-        let opens =
-            |at: usize| matches!(chars.get(at), Some('$' | '@')) && chars.get(at + 1) == Some(&'{');
+    while let Some(at) = rest.find(['\\', '$', '@']) {
+        let (before, found) = rest.split_at(at);
+        out.push_str(before);
 
         // An escaped reference is copied through its closing brace.
-        if c == '\\' && opens(i + 1) {
-            let end = closing_brace(&chars, i + 3).map_or(chars.len(), |end| end + 1);
-            out.extend(&chars[i..end]);
-            i = end;
+        if let Some(inner) = found.strip_prefix('\\').and_then(strip_opening) {
+            let end =
+                closing_brace(inner).map_or(found.len(), |end| found.len() - inner.len() + end + 1);
+            out.push_str(&found[..end]);
+            rest = &found[end..];
             continue;
         }
 
-        if !opens(i) {
-            out.push(c);
-            i += 1;
+        let Some(inner) = strip_opening(found) else {
+            out.push_str(&found[..1]);
+            rest = &found[1..];
             continue;
-        }
+        };
 
-        let is_expression = c == '@';
-        let start = i + 2;
-        let end = closing_brace(&chars, start);
-        let mut token: String = chars[start..end.unwrap_or(chars.len())].iter().collect();
-        i = end.map_or(chars.len(), |end| end + 1);
+        let is_expression = found.starts_with('@');
+        let end = closing_brace(inner);
+        let mut token = Cow::Borrowed(&inner[..end.unwrap_or(inner.len())]);
+        rest = end.map_or("", |end| &inner[end + 1..]);
 
         if token.is_empty() {
             continue;
         }
 
         if (token.contains("${") || token.contains("@{")) && depth < MAX_DEPTH {
-            token = expand_text_vars(&token, depth + 1, resolve);
+            token = Cow::Owned(expand_text_vars(&token, depth + 1, resolve));
         }
 
         if is_expression {
@@ -112,28 +113,27 @@ pub(crate) fn expand_text_vars(
         }
     }
 
+    out.push_str(rest);
     out
 }
 
-/// The index of the brace closing one opened just before `start`, counting nested braces.
-fn closing_brace(chars: &[char], start: usize) -> Option<usize> {
-    let mut depth = 1;
+/// What comes after the `${` or `@{` that `text` starts with, if it does.
+fn strip_opening(text: &str) -> Option<&str> {
+    text.strip_prefix("${").or_else(|| text.strip_prefix("@{"))
+}
 
-    for (at, c) in chars.iter().enumerate().skip(start) {
-        match c {
-            '{' => depth += 1,
-            '}' => {
-                depth -= 1;
+/// Where the brace is closed that was opened just before `text`, counting nested ones.
+fn closing_brace(text: &str) -> Option<usize> {
+    let mut nesting = 1;
 
-                if depth == 0 {
-                    return Some(at);
-                }
-            }
+    text.bytes().position(|byte| {
+        match byte {
+            b'{' => nesting += 1,
+            b'}' => nesting -= 1,
             _ => {}
         }
-    }
-
-    None
+        nesting == 0
+    })
 }
 
 /// Expands references in passes until none are left or `depth` exceeds [`MAX_DEPTH`], as
@@ -154,7 +154,7 @@ pub(crate) fn resolve_text_vars(
     while (text.contains("${") || text.contains("@{")) && !budget.is_used_up() {
         depth += 1;
 
-        if depth > MAX_DEPTH {
+        if depth > MAX_DEPTH || budget.all().lend_for_text(&text).is_err() {
             break;
         }
 
@@ -208,6 +208,9 @@ mod tests {
         assert_eq!(expand("${A"), "1");
         assert_eq!(expand("${C"), "${C}");
         assert_eq!(expand("$A {A}"), "$A {A}");
+        assert_eq!(expand(r"é\${ü"), r"é\${ü");
+        assert_eq!(expand(r"\é$@${A}\"), r"\é$@1\");
+        assert_eq!(expand("${é${A}}ü"), "${é1}ü");
     }
 
     #[test]

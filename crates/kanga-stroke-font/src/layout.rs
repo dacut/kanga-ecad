@@ -105,6 +105,19 @@ impl TextStyle {
     }
 }
 
+/// About the most bytes that drawing, measuring, or wrapping a text takes for a while, besides the
+/// result.
+pub fn scratch_bytes(text: &str) -> usize {
+    // Marks and web addresses divide text into pieces, and spaces into words. Lists can take three
+    // times as much as is in them while they grow.
+    const BREAK_BYTES: usize = 3 * (4 * size_of::<Piece<'_>>() + 2 * size_of::<String>());
+
+    let breaks = text.bytes().filter(|byte| matches!(byte, b' ' | b'{')).count() + 1;
+    let has_marks = text.contains('{');
+    let letter_bytes = 4 + if has_marks { 2 * size_of::<usize>() } else { 0 };
+    text.len().saturating_mul(letter_bytes).saturating_add(breaks.saturating_mul(BREAK_BYTES))
+}
+
 /// Draws text by calling `stroke` with the points of each stroke in turn, to be joined with lines
 /// by a round pen of the style's width.
 pub fn draw_text(

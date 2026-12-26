@@ -45,7 +45,7 @@ impl Drawing<'_> {
 
         let style = self.options.text_style(&text_box.effects, text_box.angle);
         let area = TextArea { corners, margins: &text_box.margins };
-        let text = area.wrap(&self.shown(&text_box.text), &style);
+        let text = area.wrap(&self.shown(&text_box.text), &style, canvas.budget());
         let paint = paint(text_box.effects.font.color);
         draw_text(canvas, SchematicLayer::Graphic, paint, &text, area.position(&style), &style);
     }
@@ -176,9 +176,4 @@ impl Drawing<'_> {
 /// The style in which KiCad measures text, which does not depend on the default width of lines.
 pub(crate) fn measured_style(field: &Property) -> TextStyle {
     text_style(&field.effects, Angle::ZERO, SchCoord(0))
-}
-
-/// The text of a field with its name, if that is shown.
-pub(crate) fn with_name(field: &Property, text: String) -> String {
-    if field.show_name { format!("{}: {text}", field.name) } else { text }
 }

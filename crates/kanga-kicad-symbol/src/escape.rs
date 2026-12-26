@@ -15,89 +15,80 @@ const MAX_DEPTH: usize = 32;
 /// assert_eq!(unescape("A{slash}B{space}${X}"), "A/B ${X}");
 /// ```
 pub fn unescape(source: &str) -> String {
-    unescape_at_depth(source, 0)
+    let mut out = String::with_capacity(source.len());
+    unescape_into(&mut out, source, 0);
+    out
 }
 
-fn unescape_at_depth(source: &str, depth: usize) -> String {
-    let chars: Vec<char> = source.chars().collect();
-
+/// Adds the text that `source` stands for. Only that is made, however deeply braces are nested.
+fn unescape_into(out: &mut String, source: &str, depth: usize) {
     // The shortest escape is three characters.
-    if chars.len() <= 2 || depth >= MAX_DEPTH {
-        return source.to_owned();
+    if depth >= MAX_DEPTH || source.chars().nth(2).is_none() {
+        out.push_str(source);
+        return;
     }
 
-    let mut out = String::with_capacity(source.len());
-    let mut ch = '\0';
-    let mut i = 0;
+    let mut start = 0;
 
-    while i < chars.len() {
-        let prev = ch;
-        ch = chars[i];
+    while let Some(open) = source[start..].find('{').map(|at| start + at) {
+        out.push_str(&source[start..open]);
 
-        if ch == '{' {
-            let mut token = String::new();
-            let mut nesting = 1;
-            let mut terminated = false;
-            i += 1;
+        let inner = &source[open + 1..];
+        let end = closing_brace(inner);
+        let token = &inner[..end.unwrap_or(inner.len())];
+        let is_kept = matches!(source[..open].bytes().last(), Some(b'$' | b'~' | b'^' | b'_'));
 
-            while i < chars.len() {
-                ch = chars[i];
-
-                match ch {
-                    '{' => nesting += 1,
-                    '}' => nesting -= 1,
-                    _ => {}
-                }
-
-                if nesting <= 0 {
-                    terminated = true;
-                    break;
-                }
-
-                token.push(ch);
-                i += 1;
-            }
-
-            let inner = || unescape_at_depth(&token, depth + 1);
-
-            if !terminated {
+        match escaped(token).filter(|_| end.is_some() && !is_kept) {
+            Some(c) => out.push(c),
+            None => {
                 out.push('{');
-                out.push_str(&inner());
-            } else if matches!(prev, '$' | '~' | '^' | '_') {
-                out.push('{');
-                out.push_str(&inner());
-                out.push('}');
-            } else {
-                match token.as_str() {
-                    "dblquote" => out.push('"'),
-                    "quote" => out.push('\''),
-                    "lt" => out.push('<'),
-                    "gt" => out.push('>'),
-                    "backslash" => out.push('\\'),
-                    "slash" => out.push('/'),
-                    "bar" => out.push('|'),
-                    "comma" => out.push(','),
-                    "colon" => out.push(':'),
-                    "space" => out.push(' '),
-                    "dollar" => out.push('$'),
-                    "tab" => out.push('\t'),
-                    "return" => out.push('\n'),
-                    "brace" => out.push('{'),
-                    _ => {
-                        out.push('{');
-                        out.push_str(&inner());
-                        out.push('}');
-                    }
+                unescape_into(out, token, depth + 1);
+
+                if end.is_some() {
+                    out.push('}');
                 }
             }
-        } else {
-            out.push(ch);
         }
 
-        i += 1;
+        start = open + 1 + token.len() + usize::from(end.is_some());
     }
 
-    out
+    out.push_str(&source[start..]);
+}
+
+/// Where the brace is closed that was opened just before `text`, counting nested ones.
+fn closing_brace(text: &str) -> Option<usize> {
+    let mut nesting = 1;
+
+    text.bytes().position(|byte| {
+        match byte {
+            b'{' => nesting += 1,
+            b'}' => nesting -= 1,
+            _ => {}
+        }
+        nesting == 0
+    })
+}
+
+/// The character that an escape stands for, given the text between its braces.
+fn escaped(token: &str) -> Option<char> {
+    Some(match token {
+        "dblquote" => '"',
+        "quote" => '\'',
+        "lt" => '<',
+        "gt" => '>',
+        "backslash" => '\\',
+        "slash" => '/',
+        "bar" => '|',
+        "comma" => ',',
+        "colon" => ':',
+        "space" => ' ',
+        "dollar" => '$',
+        "tab" => '\t',
+        "return" => '\n',
+        "brace" => '{',
+        _ => return None,
+    })
 }
 
 /// Escapes a footprint filter for the space-separated `ki_fp_filters` field, so that it reads back
@@ -157,6 +148,8 @@ mod tests {
         assert_eq!(unescape("{a{space}b}"), "{a b}");
         assert_eq!(unescape("open{space"), "open{space");
         assert_eq!(unescape("ab"), "ab");
+        assert_eq!(unescape("é{{slash}ü}{lt}~{{gt}}{bar"), "é{/ü}<~{>}{bar");
+        assert_eq!(unescape("{}"), "{}");
     }
 
     #[test]

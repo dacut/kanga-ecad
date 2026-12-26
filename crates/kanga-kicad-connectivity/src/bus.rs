@@ -4,7 +4,8 @@
 use {
     kanga_kicad_common::Budget,
     kanga_kicad_net_name::{
-        GroupBus, MAX_MEMBER_BYTES, MAX_MEMBERS, escape_net_name, parse_group, parse_vector,
+        GroupBus, MAX_MEMBER_BYTES, MAX_MEMBERS, escape_net_name, escaped_len, parse_group,
+        parse_vector,
     },
     kanga_kicad_symbol::unescape,
     std::collections::{BTreeMap, BTreeSet},
@@ -143,9 +144,13 @@ struct Parser<'a> {
 
 impl Parser<'_> {
     fn expand(&mut self, text: &str, prefix: &str, path: &[String], root: bool) -> bool {
+        if self.budget.lend_for_text(text).is_err() {
+            return false;
+        }
+
         let plain = unescape(text);
 
-        if let Some(vector) = parse_vector(&plain) {
+        if let Some(vector) = parse_vector(&plain, self.budget) {
             // A range too long to expand makes the whole bus invalid, rather than a plain member.
             let Ok(vector) = vector else { return false };
 
@@ -158,7 +163,7 @@ impl Parser<'_> {
             return vector.members().all(|member| self.add_leaf(&member, prefix, path));
         }
 
-        if let Some(group) = parse_group(&plain) {
+        if let Some(group) = parse_group(&plain, self.budget) {
             let GroupBus { prefix: group_prefix, members, prefix_end } = group;
             let mut path = path.to_vec();
 
@@ -180,6 +185,11 @@ impl Parser<'_> {
                 format!("{prefix}{group_prefix}.")
             };
 
+            // This stays while the members are expanded, which can be groups themselves.
+            if self.budget.spend_all([prefix.len(), size_of_val(path.as_slice())]).is_err() {
+                return false;
+            }
+
             for member in members {
                 if !self.expand_member(&member, &prefix, &path) {
                     return false;
@@ -197,20 +207,31 @@ impl Parser<'_> {
     }
 
     fn expand_member(&mut self, text: &str, prefix: &str, path: &[String]) -> bool {
+        if self.budget.lend_for_text(text).is_err() {
+            return false;
+        }
+
         let key = unescape(text).replace("\\ ", " ").trim().to_owned();
 
         let Some(members) = self.aliases.get(key.as_str()).copied() else {
             return self.expand(text, prefix, path, false);
         };
 
-        if !self.step() || self.active.len() >= MAX_DEPTH || !self.active.insert(key.clone()) {
+        if !self.step()
+            || self.active.len() >= MAX_DEPTH
+            || self.budget.spend_each(2, size_of::<String>() + key.len()).is_err()
+            || !self.active.insert(key.clone())
+        {
             return false;
         }
 
         for member in members {
             let member = member.trim();
 
-            if !member.is_empty() && !self.expand_member(&escape_net_name(member), prefix, path) {
+            if !member.is_empty()
+                && (self.budget.spend(escaped_len(member)).is_err()
+                    || !self.expand_member(&escape_net_name(member), prefix, path))
+            {
                 return false;
             }
         }
@@ -251,28 +272,23 @@ impl Parser<'_> {
     }
 }
 
-/// The most bytes that text has once it is escaped for nets.
-fn escaped_len(text: &str) -> usize {
-    text.len() + text.matches('/').count() * ("{slash}".len() - 1)
-}
-
 /// Where a root group's prefix ends in its escaped text, in characters (KiCad's
 /// `BUS_SCHEMA::prefixEnd`).
 fn find_prefix_end(escaped: &str, plain: &str, plain_end: usize) -> Option<usize> {
-    let source: String = plain.chars().take(plain_end).collect();
-    let chars: Vec<char> = escaped.chars().collect();
-    let matches = |offset: usize| {
-        chars.get(offset) == Some(&'{')
-            && unescape(&chars[..offset].iter().collect::<String>()) == source
+    let end = plain.char_indices().nth(plain_end).map_or(plain.len(), |(at, _)| at);
+    let prefix = &plain[..end];
+    let is_end = |at: usize| {
+        escaped.get(at..).is_some_and(|rest| rest.starts_with('{'))
+            && unescape(&escaped[..at]) == prefix
     };
 
-    let guess = escape_net_name(&source).chars().count();
-
-    if matches(guess) {
-        return Some(guess);
-    }
-
-    (0..chars.len()).find(|&offset| matches(offset))
+    let guess = escape_net_name(prefix).len();
+    let end = if is_end(guess) {
+        guess
+    } else {
+        escaped.match_indices('{').map(|(at, _)| at).find(|&at| is_end(at))?
+    };
+    Some(escaped[..end].chars().count())
 }
 
 #[cfg(test)]
@@ -349,8 +365,9 @@ mod tests {
         };
         // Escaped names take more than those that were given.
         for text in ["D[0..99]", "{slash}{slash}{slash}[0..99]", "{A B}"] {
+            // Reading the text also takes some.
             let (spent, taken) = spent(text);
-            assert_eq!(spent, taken, "{text}");
+            assert!((taken..taken + 400).contains(&spent), "{text}: {spent} for {taken}");
         }
 
         let budget = Budget::new(1_000);

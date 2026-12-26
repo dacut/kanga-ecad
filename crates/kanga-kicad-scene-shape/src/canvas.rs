@@ -42,6 +42,11 @@ impl<'a> Canvas<'a> {
         Self { shapes: Vec::new(), budget }
     }
 
+    /// What the canvas takes its memory from.
+    pub fn budget(&self) -> &'a Budget {
+        self.budget
+    }
+
     /// Draws lines with a solid pen.
     pub fn stroke(&mut self, layer: impl Into<u32>, width: u32, paint: Paint, geometry: Geometry) {
         let stroke = Stroke { width, paint, dashes: Vec::new() };

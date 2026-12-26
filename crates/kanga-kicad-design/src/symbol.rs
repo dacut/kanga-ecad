@@ -8,7 +8,10 @@ use {
         InstancePath, PlacedPin, PlacedSymbol, Schematic, SymbolInstance, Variant,
     },
     kanga_kicad_symbol::{PinType, Symbol},
-    std::collections::{BTreeMap, BTreeSet, HashMap},
+    std::{
+        borrow::Cow,
+        collections::{BTreeMap, BTreeSet, HashMap},
+    },
 };
 
 /// One use of a placed symbol: the symbol on one use of its sheet.
@@ -155,10 +158,7 @@ pub(crate) fn resolve_symbols<'a>(
 
     for (index, symbol) in symbols.iter_mut().enumerate() {
         let suffix = package_suffixes.get(&index).copied();
-        compose_references(symbol, &sheets[symbol.sheet], suffix, naming);
-
-        // The suffixes of sheets and the names of units can be long.
-        if budget.spend_all([2 * symbol.reference.len(), symbol.unit_reference.len()]).is_err() {
+        if compose_references(symbol, &sheets[symbol.sheet], suffix, naming, budget).is_err() {
             break;
         }
     }
@@ -181,7 +181,7 @@ fn resolve_symbol<'a>(
     let variant_data: Option<&Variant> = variant.and_then(|name| instance?.variants.get(name));
 
     let variant_lib_symbol = variant_lib_symbol(schematic, symbol, lib_symbol, variant_data);
-    let base_reference = base_reference(symbol, instance, lib_symbol);
+    let (reference, end) = base_reference(symbol, instance, lib_symbol);
     let own_attributes = symbol_attributes(symbol, variant_data);
 
     // Definitions give some of the text, and can be used by many symbols. Most of it is also in the
@@ -190,7 +190,8 @@ fn resolve_symbol<'a>(
         size_of::<DesignSymbol<'_>>() + size_of::<Component>(),
         size_of_val(sheet.path.path.0.as_slice()) + size_of_val(&symbol.uuid),
     ])?;
-    budget.spend_each(4, base_reference.len())?;
+    budget.spend_each(4, reference.len() + end.len())?;
+    let base_reference = reference.into_owned() + end;
     let fields = symbol.properties.iter().map(|property| {
         let value = field_text(property, &base_reference, variant_data, variant_lib_symbol);
         budget.spend_each(2, size_of::<Field>() + property.name.len() + value.len())?;
@@ -301,33 +302,32 @@ pub(crate) fn find_symbol_instance<'a>(
 }
 
 /// KiCad's `refFor` without composing: the instance's reference, else the `Reference` field's,
-/// else the prefix and `?`.
-fn base_reference(
-    symbol: &PlacedSymbol,
-    instance: Option<&SymbolInstance>,
-    lib_symbol: Option<&Symbol>,
-) -> String {
+/// else the prefix and `?`, which is given apart.
+fn base_reference<'a>(
+    symbol: &'a PlacedSymbol,
+    instance: Option<&'a SymbolInstance>,
+    lib_symbol: Option<&'a Symbol>,
+) -> (Cow<'a, str>, &'static str) {
     let field = symbol.reference().unwrap_or_default();
 
     match instance.map(|instance| instance.reference.as_str()).filter(|r| !r.is_empty()) {
-        Some(reference) => reference.to_owned(),
-        None if !field.is_empty() => field.to_owned(),
+        Some(reference) => (reference.into(), ""),
+        None if !field.is_empty() => (field.into(), ""),
         None => {
             let prefix = lib_symbol.and_then(Symbol::reference).map(prefix).unwrap_or_default();
-            let prefix = if prefix.is_empty() { "U".to_owned() } else { prefix };
-            format!("{prefix}?")
+            (if prefix.is_empty() { "U".into() } else { prefix }, "?")
         }
     }
 }
 
 /// A reference's prefix, as KiCad's `UpdatePrefix` takes it: without trailing digits, `?`, or
 /// `*`, with `~` read as a space, and trimmed.
-fn prefix(reference: &str) -> String {
-    reference
-        .replace('~', " ")
+fn prefix(reference: &str) -> Cow<'_, str> {
+    let is_space = |c: char| c == '~' || c.is_whitespace();
+    let prefix = reference
         .trim_end_matches(|c: char| c.is_ascii_digit() || c == '?' || c == '*')
-        .trim()
-        .to_owned()
+        .trim_matches(is_space);
+    if prefix.contains('~') { prefix.replace('~', " ").into() } else { prefix.into() }
 }
 
 /// For each symbol with several units whose package is spread over sheet uses with different
@@ -386,28 +386,35 @@ fn compose_references(
     sheet: &DesignSheet<'_>,
     package_suffix: Option<&str>,
     naming: &UnitNaming,
-) {
+    budget: &Budget,
+) -> Result<(), OverBudget> {
     let on_path = symbol.instance.is_some();
     let compose = on_path && !symbol.base_reference.ends_with('?');
     let multi_unit = symbol.unit_count() > 1;
     let own_suffix = if compose { sheet.ref_suffix.as_str() } else { "" };
 
-    symbol.reference = if multi_unit && compose {
-        format!("{}{}", symbol.base_reference, package_suffix.unwrap_or(own_suffix))
-    } else {
-        format!("{}{own_suffix}", symbol.base_reference)
-    };
+    // The suffixes of sheets and the names of units can be long. The reference is also in the
+    // component.
+    let suffix = package_suffix.filter(|_| multi_unit && compose).unwrap_or(own_suffix);
+    let base = symbol.base_reference.as_str();
+    budget.spend_each(2, base.len() + suffix.len())?;
+    let reference = format!("{base}{suffix}");
 
-    symbol.unit_reference = if multi_unit {
+    let unit_reference = if multi_unit {
         let unit = if on_path {
             unit_name(symbol.lib_symbol, symbol.unit, naming, true)
         } else {
             String::new()
         };
-        format!("{}{unit}{own_suffix}", symbol.base_reference)
+        budget.spend_all([base.len(), 2 * unit.len(), own_suffix.len()])?;
+        format!("{base}{unit}{own_suffix}")
     } else {
-        symbol.reference.clone()
+        budget.spend(reference.len())?;
+        reference.clone()
     };
+
+    (symbol.reference, symbol.unit_reference) = (reference, unit_reference);
+    Ok(())
 }
 
 /// The name of the symbol's unit in its reference (KiCad's `SCH_SYMBOL::SubReference`): the

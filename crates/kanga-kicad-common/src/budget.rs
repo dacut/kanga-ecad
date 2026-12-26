@@ -13,11 +13,16 @@ use std::{
 /// first, and stops when that fails. From then on it always does, so that whoever is not told of it
 /// can [check](Self::check) at the end whether all is there.
 ///
-/// This counts what is made, whether or not it is still there later, and only roughly.
+/// This counts what is made, whether or not it is still there later, and only roughly. What is only
+/// there while something else is made, such as a copy of a text that is being read, is
+/// [lent](Self::lend) instead.
 #[derive(Debug)]
 pub struct Budget {
     limit: u64,
     spent: AtomicU64,
+
+    /// The part of `spent` that is lent.
+    lent: AtomicU64,
 }
 
 /// More memory would be used than a [`Budget`] allows.
@@ -30,7 +35,7 @@ pub struct OverBudget {
 impl Budget {
     /// A budget of some number of bytes.
     pub const fn new(bytes: u64) -> Self {
-        Self { limit: bytes, spent: AtomicU64::new(0) }
+        Self { limit: bytes, spent: AtomicU64::new(0), lent: AtomicU64::new(0) }
     }
 
     /// A budget that is never exceeded.
@@ -52,6 +57,21 @@ impl Budget {
     /// Uses up what several things take together. Unlike their sum, this cannot overflow.
     pub fn spend_all(&self, bytes: impl IntoIterator<Item = usize>) -> Result<(), OverBudget> {
         self.add(bytes.into_iter().fold(0, |sum: u64, bytes| sum.saturating_add(bytes as u64)))
+    }
+
+    /// Reserves what something takes that is gone before the next such thing is made. The same memory
+    /// does for all of them, so only the most that is lent at a time is used up. If this fails,
+    /// nothing that needs the bytes should be made.
+    pub fn lend(&self, bytes: usize) -> Result<(), OverBudget> {
+        let bytes = bytes as u64;
+        let before = self.lent.fetch_max(bytes, Ordering::Relaxed);
+        self.add(bytes.saturating_sub(before))
+    }
+
+    /// [Lends](Self::lend) what it takes to read a text, such as to replace what is escaped in it:
+    /// some copies, or a list of its characters.
+    pub fn lend_for_text(&self, text: &str) -> Result<(), OverBudget> {
+        self.lend(text.len().saturating_mul(8))
     }
 
     fn add(&self, bytes: u64) -> Result<(), OverBudget> {
@@ -85,7 +105,8 @@ impl Budget {
 /// The copy has a budget of its own, of which as much is spent.
 impl Clone for Budget {
     fn clone(&self) -> Self {
-        Self { limit: self.limit, spent: self.spent().into() }
+        let lent = self.lent.load(Ordering::Relaxed).into();
+        Self { limit: self.limit, spent: self.spent().into(), lent }
     }
 }
 
@@ -135,5 +156,17 @@ mod tests {
         ] {
             assert!(spend(&Budget::new(20)).is_err());
         }
+    }
+
+    #[test]
+    fn lending() {
+        let budget = Budget::new(20);
+        assert_eq!((budget.lend(5), budget.lend(8), budget.lend(6)), (Ok(()), Ok(()), Ok(())));
+        assert_eq!((budget.spend(12), budget.spent()), (Ok(()), 20));
+
+        let copy = budget.clone();
+        assert_eq!((copy.lend(8), copy.lend_for_text("a")), (Ok(()), Ok(())));
+        assert!(copy.lend(9).is_err() && !budget.is_exceeded());
+        assert!(budget.lend(usize::MAX).is_err() && budget.lend(0).is_err());
     }
 }

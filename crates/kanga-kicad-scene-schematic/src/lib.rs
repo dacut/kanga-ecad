@@ -22,7 +22,7 @@
 //!
 //! let design = Design::new(&project, &DesignOptions::default());
 //! let nets = Connectivity::new(&design);
-//! let options = SheetOptions::from_project_file(&project.file);
+//! let options = SheetOptions::from_project_file(&project.file, design.budget());
 //! let scene = sheet_scene(&design, &nets, 0, &options);
 //! assert_eq!(scene.items[0].shapes[0].layer, SchematicLayer::Wire as u32);
 //! ```
@@ -58,7 +58,7 @@ use {
         layer::{GRAPHIC_LAYERS, RULE_AREA_LAYERS},
     },
     kanga_image_header::Header,
-    kanga_kicad_common::{Point as KicadPoint, SchCoord, Uuid},
+    kanga_kicad_common::{OverBudget, Point as KicadPoint, Property, SchCoord, Uuid},
     kanga_kicad_connectivity::{Connectivity, NetKind},
     kanga_kicad_design::{Design, DesignText, Nets},
     kanga_kicad_net_class::EffectiveClass,
@@ -234,7 +234,25 @@ impl Drawing<'_> {
 
     /// Text as it is shown, with the variables of the sheet.
     fn shown(&self, text: &str) -> String {
-        self.text().resolve_sheet_text(self.sheet, &unescape(text))
+        self.text().resolve_sheet_text(self.sheet, &self.unescape(text))
+    }
+
+    /// Text without its escapes, or nothing if there is not enough memory for that.
+    fn unescape(&self, text: &str) -> String {
+        match self.design.budget().lend_for_text(text) {
+            Ok(()) => unescape(text),
+            Err(OverBudget { .. }) => String::new(),
+        }
+    }
+
+    /// The text of a field with its name, if that is shown.
+    fn with_name(&self, field: &Property, text: String) -> String {
+        let names = [field.name.len(), 2, text.len()];
+        if field.show_name && self.design.budget().spend_all(names).is_ok() {
+            format!("{}: {text}", field.name)
+        } else {
+            text
+        }
     }
 
     /// Resolves text variables.
@@ -283,9 +301,8 @@ impl Drawing<'_> {
     }
 
     fn image(&mut self, image: &Image) {
-        // This is somewhat more than the file has. It is copied when the scene is encoded, which
-        // needs up to twice as much room.
-        if self.design.budget().spend_each(3, image.data.len()).is_err() {
+        // This is somewhat more than the file has.
+        if self.design.budget().spend(image.data.len()).is_err() {
             return;
         }
         let Some(data) = image.file() else { return };

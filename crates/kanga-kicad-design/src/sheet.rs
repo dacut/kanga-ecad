@@ -68,6 +68,13 @@ pub(crate) fn resolve_sheets<'a>(
     variant: Option<&str>,
     budget: &Budget,
 ) -> Vec<DesignSheet<'a>> {
+    // Either all sheets are there or none, since they refer to each other by their position. Their
+    // fields can be missing: those are charged when they are copied, and the text appended to
+    // references once it is known.
+    if budget.spend_each(project.hierarchy.len(), size_of::<DesignSheet<'_>>()).is_err() {
+        return Vec::new();
+    }
+
     let mut index: HashMap<&InstancePath, Vec<usize>> = HashMap::new();
     for (i, path) in project.hierarchy.iter().enumerate() {
         index.entry(&path.path).or_default().push(i);
@@ -81,11 +88,6 @@ pub(crate) fn resolve_sheets<'a>(
         uses.iter().filter(before).max_by_key(|&&i| project.hierarchy[i].virtual_page).copied()
     };
 
-    // The text appended to references is charged once it is known.
-    let _ = budget.spend_each(project.hierarchy.len(), size_of::<DesignSheet<'_>>());
-
-    // There is one for each sheet even if there is not enough memory for their fields, since they
-    // refer to each other by their position.
     let mut sheets: Vec<DesignSheet<'a>> = project
         .hierarchy
         .iter()
@@ -250,7 +252,7 @@ fn sheet_ref_suffix(sheet: &Sheet, above: &[&[Property]], budget: &Budget) -> St
         return String::new();
     };
 
-    if text.value.is_empty() {
+    if text.value.is_empty() || budget.lend_for_text(&text.value).is_err() {
         return String::new();
     }
 
@@ -283,6 +285,7 @@ fn suffix_field(
         return None;
     }
 
+    budget.all().lend_for_text(&property.value).ok()?;
     let value = budget.charge(unescape(&property.value))?;
 
     if value.contains("${") && depth < MAX_DEPTH {

@@ -7,6 +7,7 @@
 //! - [`draw_text`] turns text into strokes, with alignment, rotation, mirroring, several lines, and
 //!   KiCad's markup for superscripts (`^{...}`), subscripts (`_{...}`), and overbars (`~{...}`).
 //! - [`text_box`] measures text, and [`wrap_text`] breaks it into lines for a text box.
+//! - [`scratch_bytes`] tells how much memory these take.
 //! - [`stroke_width`] gives the width of the pen.
 //! - [`glyph`] gives a single character's strokes.
 //!
@@ -50,7 +51,7 @@ mod wrap;
 
 pub use {
     glyph::{Glyph, UNITS_PER_EM, glyph},
-    layout::{TextBox, TextStyle, draw_text, interline, line_size, text_box},
+    layout::{TextBox, TextStyle, draw_text, interline, line_size, scratch_bytes, text_box},
     pen::{clamp_stroke_width, stroke_width},
     wrap::wrap_text,
 };

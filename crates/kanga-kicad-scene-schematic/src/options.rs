@@ -1,7 +1,7 @@
 //! How schematics are drawn.
 
 use {
-    kanga_kicad_common::{Angle, SchCoord, TextEffects},
+    kanga_kicad_common::{Angle, Budget, SchCoord, TextEffects},
     kanga_kicad_project::ProjectFile,
     kanga_kicad_scene_shape::{LineOptions, text_style},
     kanga_stroke_font::TextStyle,
@@ -84,8 +84,8 @@ const JUNCTION_RATIOS: [f64; 6] = [0.0, 1.7, 4.0, 6.0, 9.0, 12.0];
 
 impl SheetOptions {
     /// The settings in a project's file. Like KiCad, this takes the default for any that is
-    /// missing or out of range.
-    pub fn from_project_file(file: &ProjectFile) -> Self {
+    /// missing or out of range. It also takes that for text that `budget` is not enough for.
+    pub fn from_project_file(file: &ProjectFile, budget: &Budget) -> Self {
         let default = Self::default();
         let setting = |name: &str| file.json.pointer(&["schematic", "drawing", name]);
         let number = |name: &str, default: f64, max: f64| {
@@ -99,7 +99,9 @@ impl SheetOptions {
             setting(name).and_then(|value| value.as_bool()).unwrap_or(default)
         };
         let text = |name: &str, default: String| {
-            setting(name).and_then(|value| value.as_str()).map_or(default, str::to_owned)
+            let text = setting(name).and_then(|value| value.as_str());
+            let text = text.filter(|text| budget.spend(text.len()).is_ok());
+            text.map_or(default, str::to_owned)
         };
         let length = |name: &str, default: SchCoord, min: f64| {
             let value = setting(name).and_then(|value| value.as_f64());
@@ -167,7 +169,10 @@ mod tests {
                 "dashed_lines_gap_length_ratio": 4.0, "pin_symbol_size": 0
             } }
         }"#;
-        let options = SheetOptions::from_project_file(&ProjectFile::parse(source).unwrap());
+        let options = SheetOptions::from_project_file(
+            &ProjectFile::parse(source).unwrap(),
+            &Budget::unlimited(),
+        );
         assert_eq!(options.lines.width, SchCoord::from_mils(10));
         assert_eq!((options.lines.dash_ratio, options.lines.gap_ratio), (12.0, 4.0));
         assert_eq!((options.junction_ratio, options.text_offset_ratio), (6.0, 0.15));

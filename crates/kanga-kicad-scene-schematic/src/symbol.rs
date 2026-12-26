@@ -2,12 +2,12 @@
 
 use {
     crate::{
-        Drawing, SchematicLayer, SheetPart, position,
-        sheet::cross,
-        text::{measured_style, with_name},
-        vector,
+        Drawing, SchematicLayer, SheetPart, position, sheet::cross, text::measured_style, vector,
     },
-    kanga_kicad_common::{Angle, HorizontalAlign, Property, SchCoord, Uuid, VerticalAlign},
+    kanga_kicad_common::{
+        Angle, Budget, CustomProperties, Font, HorizontalAlign, Property, SchCoord, TextEffects,
+        Uuid, VerticalAlign,
+    },
     kanga_kicad_design::DesignText,
     kanga_kicad_scene_shape::{
         Bezier, Canvas, Vector, draw_text, is_vertical, paint, polyline, text_bounds,
@@ -20,13 +20,17 @@ use {
         DrawItem, Pin, PinType, Placement, Power, Symbol, Text, TextBox, Unit, unescape,
     },
     kanga_scene::{Bounds, Geometry, ItemId, Paint, Shape, Stroke},
-    std::{borrow::Cow, collections::VecDeque},
+    std::{
+        borrow::Cow,
+        collections::{BTreeMap, VecDeque},
+    },
 };
 
 impl Drawing<'_> {
     /// Adds a symbol: the one at an index in the design's.
     pub(crate) fn symbol(&mut self, index: usize) {
         let design = self.design;
+        let budget = design.budget();
         let use_ = &design.symbols[index];
         let placed = use_.symbol;
         let placement = placed.placement();
@@ -49,7 +53,6 @@ impl Drawing<'_> {
                 hidden_pins: self.options.hidden_pins,
                 hidden_fields: self.options.hidden_fields,
             };
-            let budget = design.budget();
             let placed_item = |part, item| items.next(part, item);
             let parts = placed_symbol(
                 definition,
@@ -104,10 +107,10 @@ impl Drawing<'_> {
                 continue;
             }
             let text = self.text().shown_field(index, &field.name).unwrap_or_default();
-            let text = with_name(field, text);
+            let text = self.with_name(field, text);
             let mut shapes = self.symbol_field(placed, &placement, field, &text);
             if is_label && field.name == "Value" {
-                let area = placed_field_bounds(placed, &placement, field, &text);
+                let area = placed_field_bounds(placed, &placement, field, &text, budget);
                 let upright = is_vertical(field.angle) == placement.swaps_axes();
                 shapes.extend(label_icon(self.canvas(), area, upright));
             }
@@ -127,7 +130,14 @@ impl Drawing<'_> {
             .filter(|pin| pin.part.is_part_of(unit, body_style))
             .collect();
         let uuid = use_.symbol.uuid;
-        PlacedItems { text: self.text(), index, uuid, usual_pins, pins: Vec::new() }
+        PlacedItems {
+            text: self.text(),
+            budget: self.design.budget(),
+            index,
+            uuid,
+            usual_pins,
+            pins: Vec::new(),
+        }
     }
 
     fn symbol_field(
@@ -150,7 +160,7 @@ impl Drawing<'_> {
 
         // Fields turn with the symbol but stay readable. For that, KiCad finds the area the text
         // covers if it is turned, and centers it there.
-        let area = placed_field_bounds(placed, placement, field, text);
+        let area = placed_field_bounds(placed, placement, field, text, self.design.budget());
         let center = [area.left + area.width() / 2, area.top + area.height() / 2];
         let mut style = self.field_style(field, angle);
         style.justify.horizontal = HorizontalAlign::Center;
@@ -167,6 +177,7 @@ impl Drawing<'_> {
 /// resolves its text.
 struct PlacedItems<'a> {
     text: DesignText<'a>,
+    budget: &'a Budget,
 
     /// The index of the symbol in the design's.
     index: usize,
@@ -182,20 +193,30 @@ struct PlacedItems<'a> {
 
 impl PlacedItems<'_> {
     /// The next item of the definition. Only those that are different are copied, since definitions
-    /// can be large and used very often.
+    /// can be large and used very often, and without what is not drawn.
     fn next<'d>(&mut self, part: &Unit, item: &'d DrawItem) -> Cow<'d, DrawItem> {
         let mut placed = Cow::Borrowed(item);
 
         match item {
             DrawItem::Text(text) => {
                 if let Some(shown) = self.resolve(&text.text) {
-                    let text = Text { text: shown, ..text.clone() };
+                    let text = Text {
+                        text: shown,
+                        effects: effects_to_draw(&text.effects),
+                        custom_properties: CustomProperties::default(),
+                        ..*text
+                    };
                     placed = Cow::Owned(DrawItem::Text(text));
                 }
             }
             DrawItem::TextBox(text_box) => {
                 if let Some(shown) = self.resolve(&text_box.text) {
-                    let text_box = TextBox { text: shown, ..text_box.clone() };
+                    let text_box = TextBox {
+                        text: shown,
+                        effects: effects_to_draw(&text_box.effects),
+                        custom_properties: CustomProperties::default(),
+                        ..*text_box
+                    };
                     placed = Cow::Owned(DrawItem::TextBox(text_box));
                 }
             }
@@ -221,10 +242,18 @@ impl PlacedItems<'_> {
                     }
                     _ => (usual.pin.name.as_str(), pin.electrical_type, usual.pin.shape),
                 };
-                if (name, electrical_type, shape) != (&pin.name, pin.electrical_type, pin.shape) {
-                    let name = name.to_owned();
-                    let pin = Pin { name, electrical_type, shape, ..pin.clone() };
-                    placed = Cow::Owned(DrawItem::Pin(pin));
+                if (name, electrical_type, shape) != (&pin.name, pin.electrical_type, pin.shape)
+                    && self.budget.lend(name.len() + pin.number.len()).is_ok()
+                {
+                    placed = Cow::Owned(DrawItem::Pin(Pin {
+                        name: name.to_owned(),
+                        electrical_type,
+                        shape,
+                        number: pin.number.clone(),
+                        alternates: BTreeMap::new(),
+                        custom_properties: CustomProperties::default(),
+                        ..*pin
+                    }));
                 }
             }
             _ => {}
@@ -236,8 +265,14 @@ impl PlacedItems<'_> {
     /// more when it draws it, but not text without variables.
     fn resolve(&self, text: &str) -> Option<String> {
         let has_variables = text.contains("${") || text.contains("@{");
-        has_variables.then(|| self.text.resolve_symbol_text(self.index, &unescape(text)))
+        let has_room = has_variables && self.budget.lend_for_text(text).is_ok();
+        has_room.then(|| self.text.resolve_symbol_text(self.index, &unescape(text)))
     }
+}
+
+/// The effects of a text without what is not drawn, which can be long.
+fn effects_to_draw(effects: &TextEffects) -> TextEffects {
+    TextEffects { font: Font { face: None, ..effects.font }, hyperlink: None, ..*effects }
 }
 
 /// The area that a field of a symbol covers on the sheet.
@@ -246,9 +281,10 @@ fn placed_field_bounds(
     placement: &Placement,
     field: &Property,
     text: &str,
+    budget: &Budget,
 ) -> Bounds {
     // The position is on the sheet, but what the text covers around it turns with the symbol.
-    let area = text_bounds(text, &measured_style(field), is_vertical(field.angle));
+    let area = text_bounds(text, &measured_style(field), is_vertical(field.angle), budget);
     let [x1, y1] = placement.turn([area.left, area.top]);
     let [x2, y2] = placement.turn([area.right, area.bottom]);
     let [x, y] = position(field.position);

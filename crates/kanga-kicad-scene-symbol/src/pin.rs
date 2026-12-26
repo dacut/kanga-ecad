@@ -9,7 +9,7 @@ use {
         Symbol, stacked_items,
     },
     kanga_scene::{Geometry, Paint, Shape},
-    kanga_stroke_font::{TextStyle, line_size},
+    kanga_stroke_font::{TextStyle, line_size, scratch_bytes},
 };
 
 /// The gap between pins and their text, besides the one that schematics set.
@@ -94,6 +94,13 @@ pub(crate) fn draw_pin(
 
     let place = Place::new(pin, placement, options);
     draw_line(canvas, pin, &place, options);
+
+    // Stacked numbers are divided into a list, and then joined.
+    let numbers = pin.number.matches(',').count() + 1;
+    let list = numbers.saturating_mul(6 * size_of::<String>());
+    if canvas.budget().lend(list.saturating_add(4 * pin.number.len())).is_err() {
+        return;
+    }
     PinText { pin, symbol, place, options }.draw(canvas);
 }
 
@@ -190,7 +197,7 @@ enum Number {
 }
 
 impl Number {
-    fn new(pin: &Pin) -> Option<Self> {
+    fn new(pin: &Pin, budget: &Budget) -> Option<Self> {
         // The icon shows even where the text is too small to.
         let summary = StackedSummary::of(&pin.number);
         if let Some(summary) = &summary
@@ -225,7 +232,7 @@ impl Number {
 
         let line = format!("[{}]", items.join(","));
         let room = pin.length.max(MIN_NUMBERS_WIDTH).to_i64();
-        if items.len() < 2 || measure(&line, pin.number_size.iu())[0] <= room {
+        if items.len() < 2 || measure(&line, pin.number_size.iu(), budget)[0] <= room {
             Some(Self::Line(line))
         } else {
             Some(Self::List(items))
@@ -233,8 +240,12 @@ impl Number {
     }
 }
 
-/// The width and height of text of a size.
-fn measure(text: &str, size: i32) -> [i64; 2] {
+/// The width and height of text of a size, which are zero if `budget` is not enough to find them.
+fn measure(text: &str, size: i32, budget: &Budget) -> [i64; 2] {
+    if budget.lend(scratch_bytes(text)).is_err() {
+        return [0; 2];
+    }
+
     let stroke_width = (f64::from(size) / 8.0).round() as i32;
     line_size(text, &TextStyle::new(size, size, stroke_width)).into()
 }
@@ -251,7 +262,7 @@ impl PinText<'_> {
         let Self { pin, symbol, place, options } = self;
         let shows_name = symbol.show_pin_names && !pin.name.is_empty() && pin.name_size.iu() > 0;
         let name = shows_name.then_some(pin.name.as_str());
-        let number = if symbol.show_pin_numbers { Number::new(pin) } else { None };
+        let number = if symbol.show_pin_numbers { Number::new(pin, canvas.budget()) } else { None };
 
         // In whole mils. The conversion limits what schematics can set.
         let mil = f64::from(SchCoord::from_mils(1).iu());
@@ -341,7 +352,8 @@ impl PinText<'_> {
             self.text(canvas, layer, item, position, size, Justify::default());
         }
 
-        let widest = items.iter().map(|item| measure(item, size)[0]).max().unwrap_or(0);
+        let widest =
+            items.iter().map(|item| measure(item, size, canvas.budget())[0]).max().unwrap_or(0);
         let brace = i64::from(size) / 3;
         let distance = widest / 2 + brace;
         let (top, bottom) = (first - 2 * brace, first + (count - 1) * pitch);
@@ -372,7 +384,7 @@ impl PinText<'_> {
     fn summary(&self, canvas: &mut Canvas, before: &str, after: &str, offset: i64, below: bool) {
         let size = self.pin.number_size.iu().max(0);
         let size_of = |text: &str, size: i32| {
-            if text.is_empty() || size == 0 { [0, 0] } else { measure(text, size) }
+            if text.is_empty() || size == 0 { [0, 0] } else { measure(text, size, canvas.budget()) }
         };
         let sizes = [self.pin.number_size, self.pin.name_size, Pin::DEFAULT_TEXT_SIZE];
         let icon = sizes.into_iter().find(|size| size.iu() > 0).unwrap_or_default();
@@ -421,7 +433,7 @@ impl PinText<'_> {
 
     /// Draws the icon of stacked pins after a pin's name.
     fn name_icon(&self, canvas: &mut Canvas, name: &str, inside: i64, gap: i64) {
-        let [width, height] = measure(name, self.pin.name_size.iu());
+        let [width, height] = measure(name, self.pin.name_size.iu(), canvas.budget());
         let size = self.pin.name_size.min(MAX_ICON_SIZE).to_i64();
         let reach = size * 3 / 4;
 

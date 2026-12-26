@@ -9,15 +9,16 @@
 //! // `/` separates sheets in the names of nets, so it is escaped in the names of labels.
 //! assert_eq!(escape_net_name("CS/WR"), "CS{slash}WR");
 //!
-//! let data = parse_vector("D[0..2]").unwrap().unwrap();
+//! // Short names can have very many members, so there can be a limit for the memory they take.
+//! let budget = Budget::unlimited();
+//!
+//! let data = parse_vector("D[0..2]", &budget).unwrap().unwrap();
 //! assert_eq!(data.prefix, "D");
 //! assert_eq!(data.members().collect::<Vec<_>>(), ["D0", "D1", "D2"]);
 //!
-//! let i2c = parse_group("I2C{SDA SCL}").unwrap();
+//! let i2c = parse_group("I2C{SDA SCL}", &budget).unwrap();
 //! assert_eq!((i2c.prefix.as_str(), i2c.members.join(" ")), ("I2C", "SDA SCL".to_owned()));
 //!
-//! // Short names can have very many members, so there can be a limit for the memory they take.
-//! let budget = Budget::unlimited();
 //! assert_eq!(expand_bus("{A[1..2] B}", &budget), ["A1", "A2", "B"]);
 //! assert_eq!(expand_bus("VCC", &budget), ["VCC"]);
 //! ```
@@ -83,7 +84,8 @@ pub struct GroupBus {
     pub prefix_end: usize,
 }
 
-/// A bus has more than [`MAX_MEMBERS`] members, or their names more than [`MAX_MEMBER_BYTES`].
+/// A bus has more than [`MAX_MEMBERS`] members, or their names more than [`MAX_MEMBER_BYTES`], or
+/// there is not enough memory for it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TooManyMembers;
 
@@ -111,6 +113,12 @@ pub fn escape_net_name(text: &str) -> String {
     out
 }
 
+/// The most bytes that text has once it is [escaped](escape_net_name).
+pub fn escaped_len(text: &str) -> usize {
+    let longer = text.matches('/').count().saturating_mul("{slash}".len() - 1);
+    text.len().saturating_add(longer)
+}
+
 /// The members of a bus, with those of the buses in it, or the name itself if it is not a bus, as
 /// KiCad's `NET_SETTINGS::ForEachBusMember` gives them: members of groups are without the group's
 /// prefix, and aliases stay as they are.
@@ -136,11 +144,11 @@ fn add_members(
         budget.spend_each(count, size_of::<String>() + bytes).map_err(|_| TooManyMembers)
     };
 
-    if let Some(vector) = parse_vector(name) {
+    if let Some(vector) = parse_vector(name, budget) {
         let vector = vector?;
         reserve(vector.count(), vector.longest)?;
         members.extend(vector.members().inspect(|member| *bytes += member.len()));
-    } else if let Some(group) = parse_group(name) {
+    } else if let Some(group) = parse_group(name, budget) {
         for member in &group.members {
             // Each is shorter than the name it is in, and groups cannot be nested as written.
             add_members(member, members, bytes, budget)?;
@@ -165,7 +173,11 @@ fn is_escaped(chars: &[char], at: usize) -> bool {
 
 /// Reads the name of a vector bus, `PREFIX[FIRST..LAST]`, as KiCad's `NET_SETTINGS::ParseBusVector`
 /// does, or gives `None` if `bus` is not one.
-pub fn parse_vector(bus: &str) -> Option<Result<VectorBus, TooManyMembers>> {
+pub fn parse_vector(bus: &str, budget: &Budget) -> Option<Result<VectorBus, TooManyMembers>> {
+    if budget.lend_for_text(bus).is_err() {
+        return Some(Err(TooManyMembers));
+    }
+
     let chars: Vec<char> = bus.chars().collect();
     let len = chars.len();
     let mut i = 0;
@@ -328,15 +340,23 @@ pub fn parse_vector(bus: &str) -> Option<Result<VectorBus, TooManyMembers>> {
 }
 
 /// Reads the name of a group bus, `PREFIX{A B C}`, as KiCad's `NET_SETTINGS::ParseBusGroup` does,
-/// or gives `None` if `group` is not one.
-pub fn parse_group(group: &str) -> Option<GroupBus> {
+/// or gives `None` if `group` is not one, or if `budget` is not enough for it.
+pub fn parse_group(group: &str, budget: &Budget) -> Option<GroupBus> {
+    budget.lend_for_text(group).ok()?;
+    budget.spend(group.len()).ok()?;
     let chars: Vec<char> = group.chars().collect();
     let len = chars.len();
     let mut i = 0;
     let mut prefix = String::new();
     let mut nesting: i32 = 0;
     let mut quoted = false;
-    let escape_spaces = |member: &str| escape_net_name(&member.replace(' ', "\\ "));
+    let escaped = |member: &str| {
+        // This is copied once to escape the spaces, and there can be room for twice as many members
+        // as there are.
+        let bytes = escaped_len(member).saturating_add(member.matches(' ').count());
+        budget.spend_all([2 * size_of::<String>(), bytes, bytes]).ok()?;
+        Some(escape_net_name(&member.replace(' ', "\\ ")))
+    };
 
     while i < len {
         let c = chars[i];
@@ -430,7 +450,7 @@ pub fn parse_group(group: &str) -> Option<GroupBus> {
             }
             '}' => {
                 if !member.is_empty() {
-                    members.push(escape_spaces(&member));
+                    members.push(escaped(&member)?);
                 }
 
                 return Some(GroupBus { prefix, members, prefix_end });
@@ -441,7 +461,7 @@ pub fn parse_group(group: &str) -> Option<GroupBus> {
             }
             ' ' | ',' => {
                 if !member.is_empty() {
-                    members.push(escape_spaces(&member));
+                    members.push(escaped(&member)?);
                 }
 
                 member.clear();
@@ -459,8 +479,16 @@ pub fn parse_group(group: &str) -> Option<GroupBus> {
 mod tests {
     use super::*;
 
+    fn read_vector(name: &str) -> Option<Result<VectorBus, TooManyMembers>> {
+        parse_vector(name, &Budget::unlimited())
+    }
+
+    fn read_group(name: &str) -> Option<GroupBus> {
+        parse_group(name, &Budget::unlimited())
+    }
+
     fn vector(name: &str) -> Vec<String> {
-        let vector = parse_vector(name).unwrap().unwrap();
+        let vector = read_vector(name).unwrap().unwrap();
         let members: Vec<String> = vector.members().collect();
         assert_eq!(vector.count(), members.len());
         assert!(members.iter().all(|member| member.len() <= vector.longest));
@@ -475,25 +503,25 @@ mod tests {
         assert_eq!(vector("LVDS[0..1]+"), ["LVDS0+", "LVDS1+"]);
         assert_eq!(vector("~{CS[0..1]}"), ["~{CS0}", "~{CS1}"]);
         for name in ["D[0..0]", "D0", "D[0..", "D[a..b]", "D X[0..1]"] {
-            assert_eq!(parse_vector(name), None, "{name}");
+            assert_eq!(read_vector(name), None, "{name}");
         }
-        assert_eq!(parse_vector("D[0..2000000000]"), Some(Err(TooManyMembers)));
+        assert_eq!(read_vector("D[0..2000000000]"), Some(Err(TooManyMembers)));
 
         // Each member has all of the prefix, or as many digits.
         let long = "D".repeat(100_000);
-        assert_eq!(parse_vector(&format!("{long}[0..65535]")), Some(Err(TooManyMembers)));
+        assert_eq!(read_vector(&format!("{long}[0..65535]")), Some(Err(TooManyMembers)));
         assert_eq!(vector(&format!("{long}[0..1]")).len(), 2);
         let long = "0".repeat(100_000);
-        assert_eq!(parse_vector(&format!("D[{long}..65535]")), Some(Err(TooManyMembers)));
+        assert_eq!(read_vector(&format!("D[{long}..65535]")), Some(Err(TooManyMembers)));
     }
 
     #[test]
     fn groups() {
-        let group = parse_group(r#"USB{D+ "V BUS",A/B}"#).unwrap();
+        let group = read_group(r#"USB{D+ "V BUS",A/B}"#).unwrap();
         assert_eq!((group.prefix.as_str(), group.prefix_end), ("USB", 3));
         assert_eq!(group.members, ["D+", r"V\ BUS", "A{slash}B"]);
         for name in ["X", "X{", "X{A{B}}", "~{X}"] {
-            assert_eq!(parse_group(name), None, "{name}");
+            assert_eq!(read_group(name), None, "{name}");
         }
     }
 
@@ -519,5 +547,17 @@ mod tests {
         assert!(!budget.is_exceeded());
         assert_eq!(expand_bus("{A D[0..999]}", &budget), ["{A D[0..999]}"]);
         assert!(budget.is_exceeded());
+    }
+    #[test]
+    fn memory_for_reading() {
+        let long = "A ".repeat(1_000);
+        for name in [format!("{{{long}}}"), format!("{{{}}}", "/".repeat(1_000))] {
+            let budget = Budget::new(20_000);
+            assert_eq!(parse_group(&name, &budget), None);
+            // It stops with the first member that there is no room for.
+            assert!(budget.is_exceeded() && budget.spent() < 40_000, "{}", budget.spent());
+        }
+        let budget = Budget::new(10);
+        assert_eq!(parse_vector("D[0..1]", &budget), Some(Err(TooManyMembers)));
     }
 }

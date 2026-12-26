@@ -182,7 +182,10 @@ impl Connectivity {
     /// [`Project::bus_aliases`]: kanga_kicad_project::Project::bus_aliases
     pub fn new(design: &Design<'_>) -> Self {
         let budget = design.budget();
-        let aliases = design.project.bus_aliases();
+        let Ok(aliases) = design.project.bus_aliases(budget) else { return Self::default() };
+        if budget.is_exceeded() {
+            return Self::default();
+        }
         let graph = graph::build(design, &aliases);
 
         // Names are used to sort the nets and to find their classes.
@@ -322,6 +325,29 @@ mod tests {
         kanga_kicad_project::{LoadOptions, MemoryFiles, Project},
         std::collections::BTreeSet,
     };
+
+    /// Rule areas are kept even if there is nothing in them.
+    #[test]
+    fn memory_of_empty_rule_areas() {
+        let spent = |count: usize| {
+            let areas = "(rule_area (polyline (pts)))".repeat(count);
+            let source = format!(
+                r#"(kicad_sch (version 20261123) (generator "eeschema") (paper "A4") (lib_symbols)
+                    (uuid "5c0f6ac6-5e0c-4c8c-9a6b-2f8d3b3f6a7e") {areas}
+                    (sheet_instances (path "/" (page "1"))))"#
+            );
+            let files: MemoryFiles =
+                [("demo.kicad_pro", "{}"), ("demo.kicad_sch", source.as_str())]
+                    .into_iter()
+                    .collect();
+            let project = Project::load(&files, "demo.kicad_pro", &LoadOptions::default()).unwrap();
+            assert_eq!(project.problems, []);
+            let design = Design::new(&project, &DesignOptions::default());
+            Connectivity::new(&design);
+            design.budget().spent()
+        };
+        assert!(spent(100) - spent(0) >= 100 * size_of::<geometry::RuleAreaItems>() as u64);
+    }
 
     /// Pins recorded without UUIDs, or with nil ones, each get their own, and keep their
     /// alternates.

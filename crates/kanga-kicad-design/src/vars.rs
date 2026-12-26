@@ -9,7 +9,7 @@ use {
         symbol::{field_text, symbol_attributes, unit_name, variant_lib_symbol},
         text::{TextBudget, expand_text_vars, finalize, resolve_text_vars},
     },
-    kanga_kicad_common::{Budget, TitleBlock, Uuid},
+    kanga_kicad_common::{Budget, Property, TitleBlock, Uuid},
     kanga_kicad_schematic::{
         PlacedPin, SHEET_FILE_FIELD, SHEET_NAME_FIELD, SHEET_REF_SUFFIX_FIELD, Variant,
     },
@@ -214,14 +214,17 @@ impl Design<'_> {
     /// The names of the project's template fields (`schematic.drawing.field_names`): fields
     /// symbols are expected to have, which read as empty where a symbol lacks them.
     pub fn template_field_names(&self) -> Vec<String> {
+        self.template_names().map(str::to_owned).collect()
+    }
+
+    fn template_names(&self) -> impl Iterator<Item = &str> {
         let names = self.project.file.json.pointer(&["schematic", "drawing", "field_names"]);
 
         names
             .and_then(|names| names.as_array())
             .into_iter()
             .flatten()
-            .filter_map(|entry| entry.get("name")?.as_str().map(str::to_owned))
-            .collect()
+            .filter_map(|entry| entry.get("name")?.as_str())
     }
 
     /// The symbol use's attributes in `variant`, with those of its sheets.
@@ -302,6 +305,13 @@ impl Design<'_> {
         let Some(property) = use_.symbol.properties.get(index) else { return String::new() };
         let data = self.variant_data(symbol, variant);
 
+        // One of these is copied.
+        let written = self.field_as_written(symbol, property, variant);
+        let texts = [use_.unit_reference.as_str(), &property.value, written];
+        if texts.into_iter().any(|text| run.budget.all().lend_for_text(text).is_err()) {
+            return String::new();
+        }
+
         // The field's own text is unescaped; a variant's is used as written.
         let text = if property.name == "Reference" {
             use_.unit_reference.clone()
@@ -310,8 +320,7 @@ impl Design<'_> {
                 replacement.property(&property.name).is_some_and(|f| !f.value.is_empty())
             })
         {
-            let replacement = self.replacement(symbol, variant);
-            field_text(property, &use_.base_reference, data, replacement).to_owned()
+            written.to_owned()
         } else {
             unescape(&property.value)
         };
@@ -327,15 +336,22 @@ impl Design<'_> {
 
     /// A field's text in `variant` as written, by name (KiCad's `GetFieldText`).
     fn symbol_field_text(&self, symbol: usize, name: &str, variant: Option<&str>) -> String {
-        let use_ = &self.symbols[symbol];
-        let Some(property) = use_.symbol.property(name) else { return String::new() };
+        let property = self.symbols[symbol].symbol.property(name);
+        property.map_or("", |field| self.field_as_written(symbol, field, variant)).to_owned()
+    }
+
+    fn field_as_written<'a>(
+        &'a self,
+        symbol: usize,
+        property: &'a Property,
+        variant: Option<&str>,
+    ) -> &'a str {
         field_text(
             property,
-            &use_.base_reference,
+            &self.symbols[symbol].base_reference,
             self.variant_data(symbol, variant),
             self.replacement(symbol, variant),
         )
-        .to_owned()
     }
 
     /// KiCad's `SCH_SYMBOL::ResolveTextVar`.
@@ -368,9 +384,10 @@ impl Design<'_> {
         for (index, property) in use_.symbol.properties.iter().enumerate() {
             // A field whose text is only a reference to itself stops resolution of any token,
             // leaving the token's name: KiCad checks this before comparing names.
-            let own: String = property.value.chars().filter(|c| *c != ' ').collect();
+            let own = property.value.bytes().filter(|byte| *byte != b' ');
+            let reference = b"${".iter().chain(property.name.as_bytes()).chain(b"}");
 
-            if own.eq_ignore_ascii_case(&format!("${{{}}}", property.name)) {
+            if own.map(|byte| byte.to_ascii_lowercase()).eq(reference.map(u8::to_ascii_lowercase)) {
                 return Some(token.to_owned());
             }
 
@@ -387,11 +404,7 @@ impl Design<'_> {
             return Some(String::new());
         }
 
-        if self
-            .template_field_names()
-            .iter()
-            .any(|name| token == name || token == name.to_uppercase())
-        {
+        if self.template_names().any(|name| token == name || token == name.to_uppercase()) {
             return Some(String::new());
         }
 
@@ -534,7 +547,8 @@ impl Design<'_> {
                 unit.items.iter().filter_map(|item| item.as_pin()).map(move |pin| (unit, pin))
             })
         };
-        let alternates = |pin: &Pin| pin.alternates.keys().cloned().collect::<Vec<_>>().join(", ");
+        let alternates =
+            |pin: &Pin| pin.alternates.keys().map(String::as_str).collect::<Vec<_>>().join(", ");
 
         if ["REFERENCE(", "SHORT_REFERENCE(", "UNIT("].iter().any(|f| token.starts_with(f)) {
             let (unit, _) = all_pins().find(|(_, pin)| pin.number == number)?;
@@ -678,6 +692,10 @@ impl Design<'_> {
         let overridden = (name != SHEET_REF_SUFFIX_FIELD)
             .then(|| self.variant().and_then(|v| use_.instance?.variants.get(v)?.fields.get(name)))
             .flatten();
+        let written = overridden.unwrap_or(&property.value);
+        if run.budget.all().lend_for_text(written).is_err() {
+            return String::new();
+        }
         let text = overridden.cloned().unwrap_or_else(|| unescape(&property.value));
 
         if !text.contains("${") && !text.contains("@{") {
@@ -761,23 +779,24 @@ impl Design<'_> {
         token: &str,
     ) -> Option<String> {
         let value = match token {
-            "ISSUE_DATE" => title_block.date.clone(),
+            "ISSUE_DATE" => &title_block.date,
             "CURRENT_DATE" => return self.current_date.clone(),
             "CURRENT_TIME_HH_MM_SS" => return self.current_time.clone(),
-            "REVISION" => title_block.revision.clone(),
-            "TITLE" => title_block.title.clone(),
-            "COMPANY" => title_block.company.clone(),
+            "REVISION" => &title_block.revision,
+            "TITLE" => &title_block.title,
+            "COMPANY" => &title_block.company,
             _ => {
                 let index = token
                     .strip_prefix("COMMENT")
                     .filter(|n| n.len() == 1)
                     .and_then(|n| n.parse::<usize>().ok())
                     .filter(|n| (1..=9).contains(n))?;
-                title_block.comments.get(index - 1)?.clone()
+                title_block.comments.get(index - 1)?
             }
         };
+        run.budget.all().lend_for_text(value).ok()?;
 
-        let value = expand_text_vars(&value, 0, &|token| {
+        let value = expand_text_vars(value, 0, &|token| {
             self.project_var(token).and_then(|value| run.budget.charge(value))
         });
         (value != format!("${{{token}}}")).then_some(value)
