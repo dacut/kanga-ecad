@@ -1,8 +1,11 @@
 //! Sets of the names of net classes.
 
-use std::{
-    collections::{BTreeSet, HashMap},
-    sync::Arc,
+use {
+    kanga_kicad_common::Budget,
+    std::{
+        collections::{BTreeSet, HashMap},
+        sync::Arc,
+    },
 };
 
 /// The names of the classes that something is in. Copies share the names, since all members of a bus
@@ -21,8 +24,9 @@ impl ClassNames {
         self.0.iter().flat_map(|names| names.iter()).map(|name| &**name)
     }
 
-    /// Adds the names in `other`. The result is shared with one of the two if it has the same names.
-    pub fn merge(&mut self, other: &Self) {
+    /// Adds the names in `other`, if `budget` is enough for that. The result is shared with one of
+    /// the two if it has the same names.
+    pub fn merge(&mut self, other: &Self, budget: &Budget) {
         match (&mut self.0, &other.0) {
             (_, None) => {}
             (None, Some(_)) => self.clone_from(other),
@@ -32,7 +36,10 @@ impl ClassNames {
                 }
                 if names.is_subset(others) {
                     names.clone_from(others);
-                } else {
+                } else if budget
+                    .spend_each(names.len() + others.len(), 2 * size_of::<Arc<str>>())
+                    .is_ok()
+                {
                     Arc::make_mut(names).extend(others.iter().cloned());
                 }
             }
@@ -62,14 +69,14 @@ pub struct ClassNamesMerger {
 
 impl ClassNamesMerger {
     /// Adds the names in `other` to `names`, like [`ClassNames::merge`].
-    pub fn merge(&mut self, names: &mut ClassNames, other: &ClassNames) {
+    pub fn merge(&mut self, names: &mut ClassNames, other: &ClassNames, budget: &Budget) {
         if names.is_empty() || other.is_empty() {
-            names.merge(other);
+            names.merge(other, budget);
             return;
         }
         let merged = self.merged.entry((names.address(), other.address())).or_insert_with(|| {
             let mut merged = names.clone();
-            merged.merge(other);
+            merged.merge(other, budget);
             [names.clone(), other.clone(), merged]
         });
         names.clone_from(&merged[2]);
@@ -93,7 +100,7 @@ mod tests {
 
         let merge = |first: &ClassNames, second: &ClassNames| {
             let mut merged = first.clone();
-            merged.merge(second);
+            merged.merge(second, &Budget::unlimited());
             merged
         };
         assert_eq!(merge(&a, &b), ab);
@@ -103,8 +110,8 @@ mod tests {
 
         let mut merger = ClassNamesMerger::default();
         let (mut first, mut second) = (a.clone(), a.clone());
-        merger.merge(&mut first, &b);
-        merger.merge(&mut second, &b);
+        merger.merge(&mut first, &b, &Budget::unlimited());
+        merger.merge(&mut second, &b, &Budget::unlimited());
         assert_eq!((&first, first.address()), (&ab, second.address()));
     }
 }

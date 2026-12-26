@@ -4,19 +4,23 @@
 
 use {
     crate::{
-        bus::{BusAliases, BusSchema, Shape, align},
+        bus::{ALIGNED_BYTES, BusAliases, BusSchema, Leaf, Shape, align},
         geometry::{Kind, SheetIslands, sheet_islands},
-        names::{PinNameFact, PinNameReference, pin_net_name, uuid_hash},
+        names::{
+            Name, PinNameFact, PinNameReference, escaped_name, joined_name, new_name, pin_net_name,
+            pin_net_name_max_len, uuid_hash,
+        },
     },
-    kanga_kicad_common::{Uuid, sort_leniently, str_num_cmp},
+    kanga_kicad_common::{Budget, OverBudget, Uuid, sort_leniently, str_num_cmp},
     kanga_kicad_design::{Design, Nets, is_label_operating_point},
     kanga_kicad_net_class::{ClassNames, ClassNamesMerger},
-    kanga_kicad_net_name::escape_net_name,
+    kanga_kicad_net_name::{escape_net_name, escaped_len},
     kanga_kicad_schematic::LabelKind,
-    kanga_kicad_symbol::{PinType, Power, unescape},
+    kanga_kicad_symbol::{PinType, Power, unescape_within},
     std::{
+        borrow::Cow,
         cmp::Ordering,
-        collections::{BTreeMap, BTreeSet, HashMap},
+        collections::{BTreeMap, BTreeSet, HashMap, HashSet},
         rc::Rc,
         sync::Arc,
     },
@@ -47,10 +51,10 @@ pub(crate) struct ItemKey {
 pub(crate) struct Claim {
     priority: Priority,
     depth: usize,
-    path: String,
-    name: String,
-    nc_name: String,
-    full_name: String,
+    path: Name,
+    name: Name,
+    nc_name: Name,
+    full_name: Name,
     source: ItemKey,
     global_power_parent: bool,
     local_power_parent: bool,
@@ -100,13 +104,13 @@ pub(crate) enum NetKind {
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 enum NameKey {
     /// In one sheet use.
-    Sheet(usize, String),
+    Sheet(usize, Name),
 
     /// In every sheet.
-    Global(String),
+    Global(Name),
 
     /// Between a sheet pin and the hierarchical labels of its child sheet use, for one kind.
-    Port(usize, String, NetKind),
+    Port(usize, Name, NetKind),
 }
 
 /// A member position of a bus (KiCad's `SLOT_KEY`): the claim defining the member order, and
@@ -148,10 +152,18 @@ struct Record {
 struct Slot {
     key: SlotKey,
     claim: Claim,
-    local_name: String,
+    local_name: Name,
     edges: Vec<NameKey>,
     parent_edges: Vec<NameKey>,
     parent: usize,
+}
+
+impl Slot {
+    /// Where the names go that the bus gives its members on the sheet that it is on: those of a sheet
+    /// pin are the parent's.
+    fn named_edges(&mut self, is_sheet_pin: bool) -> &mut Vec<NameKey> {
+        if is_sheet_pin { &mut self.parent_edges } else { &mut self.edges }
+    }
 }
 
 /// A net or bus found in the design.
@@ -167,9 +179,9 @@ pub(crate) struct Component {
 
     slots: Vec<SlotKey>,
     name_slot: Option<SlotKey>,
-    base_name: String,
-    collision_base: String,
-    pub name: Option<String>,
+    base_name: Name,
+    collision_base: Name,
+    pub name: Option<Name>,
     suffix: u32,
     pub no_connect: bool,
 
@@ -310,6 +322,7 @@ struct Source {
 }
 
 /// The design's nets and buses.
+#[derive(Default)]
 pub(crate) struct Graph {
     pub components: Vec<Component>,
 
@@ -337,7 +350,8 @@ pub(crate) struct PinInfo {
 }
 
 /// Works out the nets and buses of `design`.
-pub(crate) fn build(design: &Design<'_>, aliases: &BusAliases) -> Graph {
+pub(crate) fn build(design: &Design<'_>, aliases: &BusAliases) -> Result<Graph, OverBudget> {
+    let budget = design.budget();
     let sheets = design.sheets.len();
     let mut ranked: Vec<usize> = (0..sheets).collect();
     ranked.sort_by(|a, b| design.sheets[*a].path.path.cmp(&design.sheets[*b].path.path));
@@ -348,7 +362,8 @@ pub(crate) fn build(design: &Design<'_>, aliases: &BusAliases) -> Graph {
     }
 
     let order = Order { rank };
-    let paths: Vec<String> = (0..sheets).map(|s| sheet_path_text(design, s)).collect();
+    let paths = (0..sheets).map(|sheet| new_name(&sheet_path_text(design, sheet), budget));
+    let paths: Vec<Name> = paths.collect::<Result<_, _>>()?;
     let mut children: Vec<HashMap<Uuid, usize>> = vec![HashMap::new(); sheets];
 
     for (index, sheet) in design.sheets.iter().enumerate() {
@@ -357,7 +372,7 @@ pub(crate) fn build(design: &Design<'_>, aliases: &BusAliases) -> Graph {
         }
     }
 
-    let mut schemas: HashMap<String, Option<Rc<BusSchema>>> = HashMap::new();
+    let mut schemas: HashMap<Name, Option<Rc<BusSchema>>> = HashMap::new();
     let mut records: Vec<Record> = Vec::new();
     let mut pins: HashMap<ItemKey, PinInfo> = HashMap::new();
 
@@ -384,11 +399,13 @@ pub(crate) fn build(design: &Design<'_>, aliases: &BusAliases) -> Graph {
         }
 
         let sources =
-            sheet_sources(design, sheet, &islands, &paths, &children, aliases, &mut schemas);
+            sheet_sources(design, sheet, &islands, &paths, &children, aliases, &mut schemas)?;
 
         for island in &islands.islands {
-            records.push(record(sheet, island, &sources, &order));
+            records.push(record(sheet, island, &sources, &order, budget));
         }
+
+        budget.check()?;
     }
 
     // Buses first: their records, joined by name.
@@ -411,7 +428,7 @@ pub(crate) fn build(design: &Design<'_>, aliases: &BusAliases) -> Graph {
     for partition in partition(&bundle_nodes, &order) {
         let parent = components.len();
         let (component, mut bound) =
-            bind_bundle(&partition, &records, &record_index, parent, &order);
+            bind_bundle(&partition, &records, &record_index, parent, &order, budget)?;
         components.push(component);
         slots.append(&mut bound);
     }
@@ -427,7 +444,7 @@ pub(crate) fn build(design: &Design<'_>, aliases: &BusAliases) -> Graph {
             )
         })
         .collect();
-    let claimed: std::collections::HashSet<&NameKey> =
+    let claimed: HashSet<&NameKey> =
         records.iter().filter(|r| r.kind == NetKind::Signal).flat_map(|r| &r.edges).collect();
     let slot_index: HashMap<SlotKey, usize> =
         slots.iter().enumerate().map(|(i, s)| (s.key, i)).collect();
@@ -446,25 +463,28 @@ pub(crate) fn build(design: &Design<'_>, aliases: &BusAliases) -> Graph {
 
     for partition in partition(&signal_nodes, &order) {
         let mut component =
-            derive_signal(&partition, &records, &record_index, &slots, &slot_index, &order);
+            derive_signal(&partition, &records, &record_index, &slots, &slot_index, &order, budget);
 
         for slot in &component.slots {
             if let Some(&slot) = slot_index.get(slot) {
-                merger.merge(&mut component.classes, &components[slots[slot].parent].classes);
+                let classes = &components[slots[slot].parent].classes;
+                merger.merge(&mut component.classes, classes, budget);
             }
         }
 
         components.push(component);
+        budget.check()?;
     }
 
-    name_components(&mut components, &slots, &slot_index, &order);
+    name_components(&mut components, &slots, &slot_index, &order, budget)?;
     let mut short_names = HashMap::new();
 
     for component in &components {
-        add_short_names(component, &records, &slots, &slot_index, &order, &mut short_names);
+        add_short_names(component, &records, &slots, &slot_index, &order, &mut short_names, budget);
+        budget.check()?;
     }
 
-    Graph { components, pins, short_names }
+    Ok(Graph { components, pins, short_names })
 }
 
 /// Finds the names that the items of a net or bus know it by on their own sheets (the `localName`
@@ -476,8 +496,21 @@ fn add_short_names(
     slot_index: &HashMap<SlotKey, usize>,
     order: &Order,
     names: &mut HashMap<ItemKey, Arc<str>>,
+    budget: &Budget,
 ) {
     let Some(best) = &component.best else { return };
+
+    // Many islands can have the same long name.
+    let mut shared: HashSet<Arc<str>> = HashSet::new();
+    let mut share = |name: &str| {
+        if let Some(name) = shared.get(name) {
+            return Some(name.clone());
+        }
+        budget.spend_all([4 * size_of::<Arc<str>>(), name.len()]).ok()?;
+        let name: Arc<str> = name.into();
+        shared.insert(name.clone());
+        Some(name)
+    };
 
     // Islands that share a name on a sheet all have the strongest one's.
     let mut parents: Vec<usize> = (0..component.records.len()).collect();
@@ -524,7 +557,7 @@ fn add_short_names(
                 slot.map_or(&best.name, |&slot| &slots[slot].local_name)
             }
         };
-        let name: Arc<str> = name.as_str().into();
+        let Some(name) = share(name) else { return };
         let sheet = record.sheet;
         names.extend(record.items.iter().map(|&uuid| (ItemKey { uuid, sheet }, name.clone())));
 
@@ -532,7 +565,8 @@ fn add_short_names(
         if let Some(claim) = record.claims.first()
             && claim.priority != Priority::Pin
         {
-            names.insert(claim.source, claim.name.as_str().into());
+            let Some(name) = share(&claim.name) else { return };
+            names.insert(claim.source, name);
         }
     }
 }
@@ -555,18 +589,22 @@ fn sheet_path_text(design: &Design<'_>, sheet: usize) -> String {
     let mut text = String::from("/");
 
     for (position, &index) in chain.iter().enumerate() {
-        let use_ = &design.sheets[index];
+        let name = design.sheets[index].path.name.as_str();
+        let budget = design.budget();
 
-        if position == 0 {
-            if design.project.top_level.len() > 1 {
-                text.push_str(&escape_net_name(&use_.path.name));
-                text.push('/');
-            }
-
+        let name = if position > 0 {
+            let name = unescape_within(name, budget);
+            design.text(Nets::Pending).resolve_sheet_text(index, &name).into()
+        } else if design.project.top_level.len() > 1 {
+            Cow::Borrowed(name)
+        } else {
             continue;
+        };
+
+        if budget.spend_each(2, escaped_len(&name)).is_err() {
+            break;
         }
 
-        let name = design.text(Nets::Pending).resolve_sheet_text(index, &unescape(&use_.path.name));
         text.push_str(&escape_net_name(&name));
         text.push('/');
     }
@@ -576,11 +614,11 @@ fn sheet_path_text(design: &Design<'_>, sheet: usize) -> String {
 
 /// The pin numbers of symbol use `index` by the name each shows (its alternate's, if one is
 /// selected), leaving out no-connect pins.
-fn shown_pin_names<'d>(design: &Design<'d>, index: usize) -> HashMap<String, BTreeSet<&'d str>> {
+fn shown_pin_names<'d>(design: &Design<'d>, index: usize) -> HashMap<&'d str, BTreeSet<&'d str>> {
     let use_ = &design.symbols[index];
-    let mut by_name: HashMap<String, BTreeSet<&'d str>> = HashMap::new();
+    let mut by_name: HashMap<&'d str, BTreeSet<&'d str>> = HashMap::new();
     let Some(lib) = use_.lib_symbol else { return by_name };
-    let mut alternates: HashMap<&str, &str> = HashMap::new();
+    let mut alternates: HashMap<&'d str, &'d str> = HashMap::new();
 
     for pin in &use_.symbol.pins {
         if let Some(alternate) = pin.alternate.as_deref().filter(|a| !a.is_empty()) {
@@ -594,7 +632,11 @@ fn shown_pin_names<'d>(design: &Design<'d>, index: usize) -> HashMap<String, BTr
         if (unit == 0 || use_.unit == 0 || i64::from(unit) == i64::from(use_.unit))
             && crate::geometry::effective_type(pin, alternate) != PinType::NoConnect
         {
-            let shown = alternate.map_or_else(|| pin.name.clone(), str::to_owned);
+            let shown = alternate.unwrap_or(&pin.name);
+            let bytes = size_of::<(&str, BTreeSet<&str>)>() + size_of::<&str>();
+            if design.budget().spend(bytes).is_err() {
+                break;
+            }
             by_name.entry(shown).or_default().insert(&pin.number);
         }
     }
@@ -609,31 +651,32 @@ fn sheet_sources(
     design: &Design<'_>,
     sheet: usize,
     islands: &SheetIslands,
-    paths: &[String],
+    paths: &[Name],
     children: &[HashMap<Uuid, usize>],
     aliases: &BusAliases,
-    schemas: &mut HashMap<String, Option<Rc<BusSchema>>>,
-) -> HashMap<Uuid, Source> {
+    schemas: &mut HashMap<Name, Option<Rc<BusSchema>>>,
+) -> Result<HashMap<Uuid, Source>, OverBudget> {
+    let budget = design.budget();
     let mut sources = HashMap::new();
-    let path = &paths[sheet];
+    let (path, no_path) = (&paths[sheet], Name::default());
     let depth = design.sheets[sheet].path.path.0.len();
-    let mut parse = |name: &str| {
+    let mut parse = |name: &Name| {
         schemas
-            .entry(name.to_owned())
-            .or_insert_with(|| BusSchema::parse(name, aliases).map(Rc::new))
+            .entry(name.clone())
+            .or_insert_with(|| BusSchema::parse(name, aliases, budget).map(Rc::new))
             .clone()
     };
 
-    let mut claim = |priority: Priority, id: Uuid, name: String, nc_name: String| {
+    let mut claim = |priority: Priority, id: Uuid, name: Name, nc_name: Name| {
         let unscoped =
             matches!(priority, Priority::Global | Priority::GlobalPowerPin | Priority::Pin);
-        let path = if unscoped { String::new() } else { path.clone() };
+        budget.spend(2 * size_of::<Claim>())?;
 
-        Claim {
+        Ok::<_, OverBudget>(Claim {
             priority,
             depth: if unscoped { 0 } else { depth },
-            full_name: format!("{path}{name}"),
-            path,
+            full_name: if unscoped { name.clone() } else { joined_name(&[path, &name], budget)? },
+            path: if unscoped { no_path.clone() } else { path.clone() },
             has_pad: name.contains("-Pad"),
             schema: parse(&name),
             nc_name,
@@ -643,13 +686,15 @@ fn sheet_sources(
             local_power_parent: false,
             output_shape: false,
             port_sheet: None,
-        }
+        })
     };
 
     // Each symbol use's pin numbers by shown name, worked out once per symbol.
-    let mut names_of: HashMap<usize, HashMap<String, BTreeSet<&str>>> = HashMap::new();
+    let mut names_of: HashMap<usize, HashMap<&str, BTreeSet<&str>>> = HashMap::new();
 
     for item in &islands.items {
+        budget.check()?;
+
         match item.kind {
             Kind::Pin => {
                 let Some(index) = item.symbol else { continue };
@@ -672,25 +717,32 @@ fn sheet_sources(
                 let local_parent = lib.power == Some(Power::Local);
 
                 for pin in &item.pins {
+                    budget.check()?;
+
                     let power_in = pin.pin_type == PinType::PowerIn;
                     let global = power_in && (global_parent || (!local_parent && pin.hidden));
                     let local = power_in && local_parent;
+                    let drives = global
+                        || local
+                        || (!use_.own_attributes.exclude_from_board
+                            && !use_.reference.starts_with('#')
+                            && !reference.starts_with('#'));
 
-                    let (priority, name, nc_name, drives) = if global || local {
+                    let claim = if !drives {
+                        None
+                    } else if global || local {
                         let name = if global_parent || local_parent {
-                            {
-                                let value = design.text(Nets::Pending).shown_field(index, "Value");
-                                escape_net_name(&value.unwrap_or_default())
-                            }
+                            let value = design.text(Nets::Pending).shown_field(index, "Value");
+                            escaped_name(&value.unwrap_or_default(), budget)?
                         } else {
-                            escape_net_name(&pin.name)
+                            escaped_name(&pin.name, budget)?
                         };
                         let priority =
                             if global { Priority::GlobalPowerPin } else { Priority::LocalPowerPin };
-                        (priority, name.clone(), name, true)
+                        Some(claim(priority, pin.id, name.clone(), name)?)
                     } else {
-                        let shown = pin.alternate.clone().unwrap_or_else(|| pin.name.clone());
-                        let duplicate = by_name.get(&shown).is_some_and(|numbers| {
+                        let shown = pin.alternate.as_ref().unwrap_or(&pin.name);
+                        let duplicate = by_name.get(shown.as_str()).is_some_and(|numbers| {
                             numbers.len() > 1 || !numbers.contains(pin.number.as_str())
                         });
                         let fact = PinNameFact {
@@ -701,21 +753,18 @@ fn sheet_sources(
                             no_connect: pin.pin_type == PinType::NoConnect,
                             duplicate_name: duplicate,
                         };
-                        let drives = !use_.own_attributes.exclude_from_board
-                            && !use_.reference.starts_with('#')
-                            && !reference.starts_with('#');
-                        (
-                            Priority::Pin,
-                            pin_net_name(&fact, &names, false),
-                            pin_net_name(&fact, &names, true),
-                            drives,
-                        )
-                    };
 
-                    let claim = drives.then(|| Claim {
+                        // This is for the text, and copies of what is escaped in it.
+                        let length = pin_net_name_max_len(&fact, &names);
+                        let _loan = budget.lend(length.saturating_mul(3))?;
+                        let name = new_name(&pin_net_name(&fact, &names, false), budget)?;
+                        let nc_name = new_name(&pin_net_name(&fact, &names, true), budget)?;
+                        Some(claim(Priority::Pin, pin.id, name, nc_name)?)
+                    };
+                    let claim = claim.map(|claim| Claim {
                         global_power_parent: global_parent,
                         local_power_parent: local_parent,
-                        ..claim(priority, pin.id, name, nc_name)
+                        ..claim
                     });
 
                     sources.insert(
@@ -739,33 +788,34 @@ fn sheet_sources(
 
                 let claim = priority.map(|priority| {
                     let text = label_text(design, sheet, &item.text, &item.fields);
-                    let name = escape_net_name(&text);
-                    let mut claim = claim(priority, item.id, name.clone(), name);
+                    let name = escaped_name(&text, budget)?;
+                    let mut claim = claim(priority, item.id, name.clone(), name)?;
 
                     if priority == Priority::HierLabel {
                         claim.port_sheet = Some(sheet);
                     }
 
-                    claim
+                    Ok(claim)
                 });
+                let claim = claim.transpose()?;
 
-                let classes = item
-                    .net_classes
-                    .iter()
-                    .map(|class| label_text(design, sheet, class, &item.fields))
-                    .filter(|class| !class.is_empty())
-                    .collect();
+                let classes = item.net_classes.iter().map(|class| {
+                    let class = label_text(design, sheet, class, &item.fields);
+                    budget.spend_all([2 * size_of::<Arc<str>>(), class.len()])?;
+                    Ok(Some(Arc::<str>::from(class)).filter(|class| !class.is_empty()))
+                });
+                let classes = classes.filter_map(Result::transpose).collect::<Result<_, _>>()?;
                 let kind = Some(item.kind);
                 sources.insert(item.id, Source { kind, claim, classes, ..Source::default() });
             }
             Kind::SheetPin => {
                 let child = item.sheet.and_then(|uuid| children[sheet].get(&uuid).copied());
                 let text = label_text(design, child.unwrap_or(sheet), &item.text, &[]);
-                let name = escape_net_name(&text);
+                let name = escaped_name(&text, budget)?;
                 let claim = Claim {
                     output_shape: item.output_shape,
                     port_sheet: child,
-                    ..claim(Priority::SheetPin, item.id, name.clone(), name)
+                    ..claim(Priority::SheetPin, item.id, name.clone(), name)?
                 };
 
                 let (kind, claim) = (Some(item.kind), Some(claim));
@@ -784,7 +834,7 @@ fn sheet_sources(
         let mut classes = ClassNames::default();
 
         for directive in area.directives.iter().filter_map(|id| sources.get(id)) {
-            classes.merge(&directive.classes);
+            classes.merge(&directive.classes, budget);
         }
 
         if !classes.is_empty() {
@@ -796,33 +846,37 @@ fn sheet_sources(
 
     for (id, classes) in added {
         if let Some(source) = sources.get_mut(&id) {
-            merger.merge(&mut source.classes, &classes);
+            if budget.is_exceeded() {
+                break;
+            }
+            merger.merge(&mut source.classes, &classes, budget);
         }
     }
 
-    sources
+    Ok(sources)
 }
 
 /// The text of a label, or of one of its fields, with variables resolved, including those for its
 /// fields.
-fn label_text(
+fn label_text<'t>(
     design: &Design<'_>,
     sheet: usize,
-    text: &str,
+    text: &'t str,
     fields: &[(String, String)],
-) -> String {
-    let text = unescape(text);
+) -> Cow<'t, str> {
+    let text = unescape_within(text, design.budget());
 
     if text.contains("${") || text.contains("@{") {
-        design.text(Nets::Pending).resolve_sheet_text_with(sheet, &text, |name| match name {
+        let variables = |name: &str| match name {
             // These depend on the net, which the label's name is needed to find.
-            "NET_NAME" | "SHORT_NET_NAME" | "NET_CLASS" => Some(String::new()),
-            name if is_label_operating_point(name) => Some(String::new()),
+            "NET_NAME" | "SHORT_NET_NAME" | "NET_CLASS" => Some("".into()),
+            name if is_label_operating_point(name) => Some("".into()),
             name => {
                 let (_, value) = fields.iter().find(|(field, _)| field == name)?;
-                Some(unescape(value))
+                Some(unescape_within(value, design.budget()))
             }
-        })
+        };
+        design.text(Nets::Pending).resolve_sheet_text_with(sheet, &text, variables).into()
     } else {
         text
     }
@@ -834,6 +888,7 @@ fn record(
     island: &crate::geometry::Island,
     sources: &HashMap<Uuid, Source>,
     order: &Order,
+    budget: &Budget,
 ) -> Record {
     let mut claims: Vec<Claim> = Vec::new();
     let mut witnesses: Vec<Uuid> = Vec::new();
@@ -842,7 +897,7 @@ fn record(
 
     for id in &island.ids {
         let Some(source) = sources.get(id) else { continue };
-        classes.merge(&source.classes);
+        classes.merge(&source.classes, budget);
 
         if let Some(claim) = &source.claim {
             claims.push(claim.clone());
@@ -990,10 +1045,66 @@ fn partition(inputs: &[(Node, Vec<Node>)], order: &Order) -> Vec<Vec<(Node, bool
 struct BundleClaim<'r> {
     sheet: usize,
     claim: &'r Claim,
-
-    /// Per member: name, full name, and local name (group path and name, dotted).
-    leaves: Vec<(String, String, String)>,
+    schema: &'r BusSchema,
     drives_record: bool,
+}
+
+/// About how much is made for each [`Slot`] besides text: it, what joins it to others, and its net.
+const SLOT_BYTES: usize = 1_536;
+
+/// About how much is made for each name that joins a [`Slot`] to others.
+const EDGE_BYTES: usize = 512;
+
+/// Adds a name that joins a slot to others. Many labels on a sheet can be for the same large bus, and
+/// those of a sheet mostly come after each other.
+fn add_edge(edges: &mut Vec<NameKey>, edge: NameKey, budget: &Budget) -> Result<(), OverBudget> {
+    if edges.last() != Some(&edge) {
+        budget.spend(EDGE_BYTES)?;
+        edges.push(edge);
+    }
+    Ok(())
+}
+
+/// A member slot for a member of the bus that `owner` claims.
+fn member_slot(
+    key: SlotKey,
+    owner: &BundleClaim<'_>,
+    leaf: &Leaf,
+    parent: usize,
+    budget: &Budget,
+) -> Result<Slot, OverBudget> {
+    budget.spend(SLOT_BYTES)?;
+
+    // The name with those of the groups it is in.
+    let local_name = if leaf.group_path.is_empty() {
+        leaf.local_name.clone()
+    } else {
+        let groups = leaf.group_path.iter().flat_map(|group| [&**group, "."]);
+        joined_name(&groups.chain([&*leaf.local_name]).collect::<Vec<_>>(), budget)?
+    };
+
+    Ok(Slot {
+        key,
+        claim: Claim {
+            priority: Priority::BusMember,
+            depth: owner.claim.depth,
+            path: owner.claim.path.clone(),
+            nc_name: leaf.name.clone(),
+            name: leaf.name.clone(),
+            full_name: joined_name(&[&owner.claim.path, &leaf.name], budget)?,
+            source: owner.claim.source,
+            global_power_parent: false,
+            local_power_parent: false,
+            output_shape: false,
+            has_pad: false,
+            schema: None,
+            port_sheet: None,
+        },
+        local_name,
+        edges: Vec::new(),
+        parent_edges: Vec::new(),
+        parent,
+    })
 }
 
 /// KiCad's `PrepareBundle` and `BindBundle`: a bus, and the member slots it defines.
@@ -1003,7 +1114,8 @@ fn bind_bundle(
     record_index: &HashMap<(usize, Uuid), usize>,
     parent: usize,
     order: &Order,
-) -> (Component, Vec<Slot>) {
+    budget: &Budget,
+) -> Result<(Component, Vec<Slot>), OverBudget> {
     let mut items = Vec::new();
     let mut own_records = Vec::new();
     let mut claims: Vec<BundleClaim<'_>> = Vec::new();
@@ -1015,26 +1127,12 @@ fn bind_bundle(
         let record = &records[index];
         items.extend(record.items.iter().map(|&uuid| ItemKey { uuid, sheet: *sheet }));
         own_records.push(index);
-        classes.merge(&record.classes);
+        classes.merge(&record.classes, budget);
 
         for (position, claim) in record.claims.iter().enumerate() {
             if let Some(schema) = &claim.schema {
-                let leaves = schema
-                    .leaves
-                    .iter()
-                    .map(|leaf| {
-                        let mut local: String =
-                            leaf.group_path.iter().map(|g| format!("{g}.")).collect();
-                        local.push_str(&leaf.local_name);
-                        (leaf.name.clone(), format!("{}{}", claim.path, leaf.name), local)
-                    })
-                    .collect();
-                claims.push(BundleClaim {
-                    sheet: *sheet,
-                    claim,
-                    leaves,
-                    drives_record: position == 0,
-                });
+                let drives_record = position == 0;
+                claims.push(BundleClaim { sheet: *sheet, claim, schema, drives_record });
             }
         }
     }
@@ -1049,8 +1147,8 @@ fn bind_bundle(
         records: own_records,
         slots: Vec::new(),
         name_slot: None,
-        base_name: String::new(),
-        collision_base: String::new(),
+        base_name: Name::default(),
+        collision_base: Name::default(),
         name: None,
         suffix: 0,
         no_connect: false,
@@ -1058,52 +1156,19 @@ fn bind_bundle(
     };
 
     let refs: Vec<&Claim> = claims.iter().map(|c| c.claim).collect();
-    let Some(driver) = order.select_driver(&refs) else { return (component, Vec::new()) };
+    let Some(driver) = order.select_driver(&refs) else { return Ok((component, Vec::new())) };
     claims.swap(0, driver);
 
     let canonical = &claims[0];
-    let Some(canonical_schema) = canonical.claim.schema.clone() else {
-        return (component, Vec::new());
+    let slot_key = |claim: &Claim, leaf: usize| SlotKey {
+        driver: claim.source,
+        leaf: u32::try_from(leaf).unwrap_or(u32::MAX),
     };
-    let make_slot = |key: SlotKey, owner: &BundleClaim<'_>, leaf: usize| {
-        let (name, full_name, local) = owner.leaves.get(leaf).cloned().unwrap_or_default();
-
-        Slot {
-            key,
-            claim: Claim {
-                priority: Priority::BusMember,
-                depth: owner.claim.depth,
-                path: owner.claim.path.clone(),
-                nc_name: name.clone(),
-                name,
-                full_name,
-                source: owner.claim.source,
-                global_power_parent: false,
-                local_power_parent: false,
-                output_shape: false,
-                has_pad: false,
-                schema: None,
-                port_sheet: None,
-            },
-            local_name: local,
-            edges: Vec::new(),
-            parent_edges: Vec::new(),
-            parent,
-        }
-    };
-
-    let mut slots: Vec<Slot> = (0..canonical.leaves.len())
-        .map(|i| {
-            make_slot(
-                SlotKey {
-                    driver: canonical.claim.source,
-                    leaf: u32::try_from(i).unwrap_or(u32::MAX),
-                },
-                canonical,
-                i,
-            )
-        })
-        .collect();
+    let leaves = canonical.schema.leaves.iter().enumerate();
+    let slots = leaves.map(|(i, leaf)| {
+        member_slot(slot_key(canonical.claim, i), canonical, leaf, parent, budget)
+    });
+    let mut slots: Vec<Slot> = slots.collect::<Result<_, _>>()?;
 
     // The best hierarchical label for each sheet use and name, which answers a sheet pin.
     let mut answers: HashMap<(usize, &str), usize> = HashMap::new();
@@ -1113,7 +1178,7 @@ fn bind_bundle(
             continue;
         }
 
-        let key = (source.sheet, source.claim.name.as_str());
+        let key = (source.sheet, &*source.claim.name);
 
         match answers.get(&key) {
             Some(&found) if !order.claim_less(claims[found].claim, source.claim) => {}
@@ -1124,13 +1189,13 @@ fn bind_bundle(
     }
 
     for source in &claims {
-        let Some(schema) = &source.claim.schema else { continue };
+        let schema = source.schema;
         let sheet_pin = source.claim.priority == Priority::SheetPin;
         let answer = if sheet_pin {
             source
                 .claim
                 .port_sheet
-                .and_then(|child| answers.get(&(child, source.claim.name.as_str())))
+                .and_then(|child| answers.get(&(child, &*source.claim.name)))
                 .map(|&i| &claims[i])
         } else {
             None
@@ -1143,33 +1208,35 @@ fn bind_bundle(
             continue;
         }
 
-        let (matched, unmapped) = align(schema, &canonical_schema);
+        let _loan = budget.lend(
+            (schema.leaves.len() + canonical.schema.leaves.len()).saturating_mul(ALIGNED_BYTES),
+        )?;
+        let (matched, unmapped) = align(schema, canonical.schema);
 
         if named {
             for (from, to) in matched {
-                let edge = NameKey::Sheet(source.sheet, source.leaves[from].0.clone());
+                let edge = NameKey::Sheet(source.sheet, schema.leaves[from].name.clone());
 
                 if let Some(slot) = slots.get_mut(to) {
-                    if sheet_pin { slot.parent_edges.push(edge) } else { slot.edges.push(edge) }
+                    add_edge(slot.named_edges(sheet_pin), edge, budget)?;
                 }
             }
         }
 
         for from in unmapped {
-            let key = SlotKey {
-                driver: source.claim.source,
-                leaf: u32::try_from(from).unwrap_or(u32::MAX),
-            };
-            let owner = answer.filter(|a| from < a.leaves.len()).unwrap_or(source);
-            let mut slot = make_slot(key, owner, from);
+            let key = slot_key(source.claim, from);
+            let name = &schema.leaves[from].name;
+            let answered = answer.and_then(|a| Some((a, a.schema.leaves.get(from)?)));
+            let (owner, leaf) = answered.unwrap_or((source, &schema.leaves[from]));
+            let mut slot = member_slot(key, owner, leaf, parent, budget)?;
 
             if named {
-                let edge = NameKey::Sheet(source.sheet, source.leaves[from].0.clone());
-                if sheet_pin { slot.parent_edges.push(edge) } else { slot.edges.push(edge) }
+                let edge = NameKey::Sheet(source.sheet, name.clone());
+                add_edge(slot.named_edges(sheet_pin), edge, budget)?;
             }
 
             if let Some(answer) = answer {
-                slot.edges.push(NameKey::Sheet(answer.sheet, source.leaves[from].0.clone()));
+                add_edge(&mut slot.edges, NameKey::Sheet(answer.sheet, name.clone()), budget)?;
             }
 
             slots.push(slot);
@@ -1190,18 +1257,18 @@ fn bind_bundle(
     component.base_name = best.full_name.clone();
     component.collision_base = match best.schema.as_deref() {
         Some(schema) if schema.shape == Shape::Vector => {
-            format!("{}{}[]", bundle_scope(&best), schema.prefix)
+            joined_name(&[bundle_scope(&best), &schema.prefix, "[]"], budget)?
         }
         _ => best.full_name.clone(),
     };
     component.slots = slots.iter().map(|s| s.key).collect();
     component.best = Some(best);
-    (component, slots)
+    Ok((component, slots))
 }
 
 /// A bus claim's sheet path (its full name without its name).
-fn bundle_scope(claim: &Claim) -> String {
-    claim.full_name.strip_suffix(claim.name.as_str()).unwrap_or_default().to_owned()
+fn bundle_scope(claim: &Claim) -> &str {
+    claim.full_name.strip_suffix(&*claim.name).unwrap_or_default()
 }
 
 /// What decides a net's name (KiCad's `SUMMARY`).
@@ -1221,6 +1288,7 @@ fn derive_signal(
     slots: &[Slot],
     slot_index: &HashMap<SlotKey, usize>,
     order: &Order,
+    budget: &Budget,
 ) -> Component {
     let mut summary = Summary::default();
     let mut items = Vec::new();
@@ -1237,7 +1305,7 @@ fn derive_signal(
                 let record = &records[index];
                 items.extend(record.items.iter().map(|&uuid| ItemKey { uuid, sheet: *sheet }));
                 own_records.push(index);
-                classes.merge(&record.classes);
+                classes.merge(&record.classes, budget);
                 no_connect_marker |= record.no_connect.is_some();
                 let witnesses: Vec<ItemKey> =
                     record.witnesses.iter().map(|&uuid| ItemKey { uuid, sheet: *sheet }).collect();
@@ -1296,7 +1364,7 @@ fn derive_signal(
             claim.nc_name.clone()
         }
         Some(claim) => claim.full_name.clone(),
-        None => String::new(),
+        None => Name::default(),
     };
 
     sort_leniently(&mut items, |a, b| order.item(a, b));
@@ -1326,13 +1394,14 @@ fn name_components(
     slots: &[Slot],
     slot_index: &HashMap<SlotKey, usize>,
     order: &Order,
-) {
+    budget: &Budget,
+) -> Result<(), OverBudget> {
     let mut by_order: Vec<usize> = (0..components.len()).collect();
     sort_leniently(&mut by_order, |a, b| {
         order.node(&components[*a].anchor, &components[*b].anchor)
     });
 
-    assign_names(NetKind::Bundle, components, &by_order, order);
+    assign_names(NetKind::Bundle, components, &by_order, order, budget)?;
 
     // Members of named groups are named after the group, with its suffix.
     for index in 0..components.len() {
@@ -1376,14 +1445,13 @@ fn name_components(
         let Some(schema) = parent.best.as_ref().and_then(|c| c.schema.clone()) else { continue };
 
         if schema.shape == Shape::Group {
-            let mut prefix = schema.prefix.clone();
-
-            if !prefix.is_empty() {
-                prefix.push_str(&suffix_text(parent.suffix));
-                prefix.push('.');
-            }
-
-            let base = format!("{}{prefix}{}", naming.claim.path, naming.local_name);
+            let (path, local_name) = (&naming.claim.path, &naming.local_name);
+            let base = if schema.prefix.is_empty() {
+                joined_name(&[path, local_name], budget)?
+            } else {
+                let suffix = suffix_text(parent.suffix);
+                joined_name(&[path, &schema.prefix, &suffix, ".", local_name], budget)?
+            };
             components[index].base_name = base.clone();
             components[index].collision_base = base;
         }
@@ -1391,7 +1459,7 @@ fn name_components(
         components[index].name_slot = Some(naming.key);
     }
 
-    assign_names(NetKind::Signal, components, &by_order, order);
+    assign_names(NetKind::Signal, components, &by_order, order, budget)
 }
 
 fn suffix_text(suffix: u32) -> String {
@@ -1399,48 +1467,39 @@ fn suffix_text(suffix: u32) -> String {
 }
 
 /// KiCad's `RenderName`.
-fn render_name(component: &Component, suffix: u32) -> String {
+fn render_name(component: &Component, suffix: u32, budget: &Budget) -> Result<Name, OverBudget> {
+    // This is the whole name of a bus too.
+    if suffix == 0 {
+        return Ok(component.base_name.clone());
+    }
+
+    let suffix = suffix_text(suffix);
+
     if component.kind == NetKind::Bundle
         && let Some(claim) = &component.best
         && let Some(schema) = claim.schema.as_deref()
         && schema.shape == Shape::Group
         && !schema.prefix.is_empty()
     {
-        return format!(
-            "{}{}",
-            bundle_scope(claim),
-            apply_name_suffix(&claim.name, schema, suffix)
-        );
+        // The suffix goes after the group's prefix (KiCad's `ApplyNameSuffix`).
+        let at = claim.name.char_indices().nth(schema.prefix_end);
+        let (before, after) = claim.name.split_at(at.map_or(claim.name.len(), |(at, _)| at));
+        return joined_name(&[bundle_scope(claim), before, &suffix, after], budget);
     }
 
-    format!("{}{}", component.base_name, suffix_text(suffix))
-}
-
-/// KiCad's `ApplyNameSuffix`: a named group's suffix goes after its prefix.
-fn apply_name_suffix(name: &str, schema: &BusSchema, suffix: u32) -> String {
-    if suffix == 0 {
-        return name.to_owned();
-    }
-
-    let mut chars: Vec<char> = name.chars().collect();
-    let at = if schema.shape == Shape::Group && !schema.prefix.is_empty() {
-        schema.prefix_end.min(chars.len())
-    } else {
-        chars.len()
-    };
-
-    let tail = chars.split_off(at);
-    format!(
-        "{}_{suffix}{}",
-        chars.into_iter().collect::<String>(),
-        tail.into_iter().collect::<String>()
-    )
+    joined_name(&[&component.base_name, &suffix], budget)
 }
 
 /// KiCad's `AssignNames`, for a fresh publication.
-fn assign_names(kind: NetKind, components: &mut [Component], by_order: &[usize], order: &Order) {
-    let mut buckets: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-    let mut occupied: BTreeSet<String> = BTreeSet::new();
+fn assign_names(
+    kind: NetKind,
+    components: &mut [Component],
+    by_order: &[usize],
+    order: &Order,
+    budget: &Budget,
+) -> Result<(), OverBudget> {
+    let mut buckets: BTreeMap<Name, Vec<usize>> = BTreeMap::new();
+    let mut occupied: BTreeSet<Name> = BTreeSet::new();
 
     for &index in by_order {
         let component = &components[index];
@@ -1481,7 +1540,7 @@ fn assign_names(kind: NetKind, components: &mut [Component], by_order: &[usize],
             .copied()
             .reduce(|best, next| if preferred(next, best) == Ordering::Less { next } else { best });
         let Some(holder) = holder else { continue };
-        let name = render_name(&components[holder], 0);
+        let name = render_name(&components[holder], 0, budget)?;
 
         if occupied.insert(name.clone()) {
             components[holder].name = Some(name);
@@ -1496,13 +1555,13 @@ fn assign_names(kind: NetKind, components: &mut [Component], by_order: &[usize],
     sort_leniently(&mut remaining, |a, b| {
         order.node(&components[*a].anchor, &components[*b].anchor)
     });
-    let mut next: BTreeMap<String, u32> = BTreeMap::new();
+    let mut next: BTreeMap<Name, u32> = BTreeMap::new();
 
     for index in remaining {
         let suffix = next.entry(components[index].base_name.clone()).or_insert(1);
 
         loop {
-            let name = render_name(&components[index], *suffix);
+            let name = render_name(&components[index], *suffix, budget)?;
 
             if occupied.insert(name.clone()) {
                 components[index].name = Some(name);
@@ -1517,6 +1576,8 @@ fn assign_names(kind: NetKind, components: &mut [Component], by_order: &[usize],
             *suffix += 1;
         }
     }
+
+    Ok(())
 }
 
 /// Sorts nets by name as KiCad's netlist does (`StrNumCmp`).

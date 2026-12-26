@@ -3,11 +3,12 @@
 
 use {
     crate::area::{Area, squared_distance},
-    kanga_kicad_common::{Point, Property, Uuid},
+    kanga_kicad_common::{Budget, OverBudget, Point, Property, Uuid},
     kanga_kicad_design::Design,
+    kanga_kicad_net_class::ClassNames,
     kanga_kicad_schematic::{
-        Item, Label, LabelKind, LabelShape, LineKind, NET_CLASS_FIELD, PlacedPin, PlacedSymbol,
-        RuleArea,
+        Item, Label, LabelKind, LabelShape, Line, LineKind, NET_CLASS_FIELD, PlacedPin,
+        PlacedSymbol, RuleArea,
     },
     kanga_kicad_symbol::{Pin, PinType, Symbol},
     std::collections::{BTreeMap, BTreeSet, HashMap},
@@ -150,15 +151,49 @@ pub(crate) struct RuleAreaItems {
     pub contained: Vec<Uuid>,
 }
 
+/// About how much is made for each item that connects, or each pin of a symbol, besides text: what is
+/// here, what it claims, its island, and its net, with how they are found.
+const ITEM_BYTES: usize = 1_536;
+
+/// Reserves the memory for the items that one in a schematic becomes, except for symbols, whose pins
+/// are counted when they are found.
+fn reserve(item: &Item, budget: &Budget) -> Result<(), OverBudget> {
+    match item {
+        Item::Sheet(box_) => {
+            budget.spend_each(box_.pins.len(), ITEM_BYTES)?;
+            budget.spend_all(box_.pins.iter().map(|pin| pin.name.len()))
+        }
+        Item::Label(label) => {
+            // Both the fields and the net classes in them can be copied.
+            let fields = label.properties.iter().map(|field| {
+                2 * size_of::<(String, String)>() + field.name.len() + 2 * field.value.len()
+            });
+            budget.spend_all(fields.chain([ITEM_BYTES, label.text.len()]))
+        }
+        Item::Line(Line { kind: LineKind::Wire | LineKind::Bus, .. })
+        | Item::BusEntry(_)
+        | Item::Junction(_)
+        | Item::NoConnect(_) => budget.spend(ITEM_BYTES),
+        _ => Ok(()),
+    }
+}
+
 /// How far a directive label can be from the edge of the rule area it belongs to.
 const DIRECTIVE_REACH: i64 = 5;
 
 /// Finds what a rule area applies to (as KiCad's `ExtractScreenFacts` does).
-fn rule_area_items(area: &RuleArea, items: &[ItemFact]) -> RuleAreaItems {
+fn rule_area_items(area: &RuleArea, items: &[ItemFact], budget: &Budget) -> RuleAreaItems {
+    // Even areas that nothing is in are kept.
+    if budget.spend(size_of::<RuleAreaItems>()).is_err()
+        || budget.spend_each(area.outline.points.len(), size_of::<Position>()).is_err()
+    {
+        return RuleAreaItems::default();
+    }
     let area = Area::new(area.outline.points.iter().map(|&point| position(point)).collect());
     let mut found = RuleAreaItems::default();
 
     for item in items {
+        let before = found.directives.len() + found.contained.len();
         if item.kind == Kind::Label(LabelKind::Directive) {
             if item.ports.iter().any(|(at, _)| area.has_on_edge(*at, DIRECTIVE_REACH)) {
                 found.directives.push(item.id);
@@ -174,6 +209,12 @@ fn rule_area_items(area: &RuleArea, items: &[ItemFact]) -> RuleAreaItems {
             let pins = item.pins.iter().filter(|pin| area.contains(pin.position));
             found.contained.extend(pins.map(|pin| pin.id));
         }
+
+        // Everything can be in every area. These are kept with the net classes for them.
+        let count = found.directives.len() + found.contained.len() - before;
+        if budget.spend_each(count, 2 * size_of::<Uuid>() + size_of::<ClassNames>()).is_err() {
+            break;
+        }
     }
     found
 }
@@ -185,9 +226,14 @@ pub(crate) fn sheet_islands(design: &Design<'_>, sheet: usize) -> SheetIslands {
     let mut symbols =
         design.symbols.iter().enumerate().filter(|(_, s)| s.sheet == sheet).map(|(i, _)| i);
 
+    let budget = design.budget();
     let mut items = Vec::new();
 
     for item in &schematic.items {
+        if reserve(item, budget).is_err() {
+            return SheetIslands::default();
+        }
+
         match item {
             Item::Symbol(placed) => {
                 if let Some(index) = symbols.next() {
@@ -255,12 +301,14 @@ pub(crate) fn sheet_islands(design: &Design<'_>, sheet: usize) -> SheetIslands {
     }
 
     items.sort_by_key(|item| item.id);
-    let islands = build_islands(&items);
+    let islands = build_islands(&items, budget);
     let areas = schematic.items.iter().filter_map(|item| match item {
-        Item::RuleArea(area) => Some(rule_area_items(area, &items)),
+        Item::RuleArea(area) => Some(area),
         _ => None,
     });
-    let rule_areas = areas.collect();
+    // Each area looks at all items, which would only take time once there is too much.
+    let areas = areas.take_while(|_| !budget.is_exceeded());
+    let rule_areas = areas.map(|area| rule_area_items(area, &items, budget)).collect();
     SheetIslands { items, islands, rule_areas }
 }
 
@@ -306,12 +354,23 @@ fn pin_items(design: &Design<'_>, index: usize, placed: &PlacedSymbol, items: &m
     let mut numbers: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     let join_apart = lib.duplicate_pin_numbers_are_jumpers;
     let start = items.len();
+    let budget = design.budget();
 
-    for placed_pin in placed.placed_pins(lib) {
+    let Ok((pins, _loan)) = use_.placed_pins(lib, budget) else { return };
+
+    for placed_pin in pins {
         let PlacedPin { part, pin, uuid: id, alternate } = placed_pin;
         // Only pins of the unit this use shows.
         if part.unit != 0 && unit != 0 && i64::from(part.unit) != i64::from(unit) {
             continue;
+        }
+
+        // The name and number are also in what is made of this for the nets.
+        let text = [pin.name.len(), pin.number.len(), alternate.map_or(0, str::len)];
+        if budget.spend(ITEM_BYTES).is_err()
+            || text.into_iter().any(|bytes| budget.spend_each(4, bytes).is_err())
+        {
+            return;
         }
 
         let [x, y] = placement.place(pin.position);
@@ -359,6 +418,12 @@ fn pin_items(design: &Design<'_>, index: usize, placed: &PlacedSymbol, items: &m
             group.iter().filter_map(|n| numbers.get(n)).flatten().copied().collect();
         members.sort_unstable();
         members.dedup();
+
+        // Each is linked to all others.
+        let links = members.len().saturating_mul(members.len());
+        if budget.spend_each(links, size_of::<Uuid>()).is_err() {
+            return;
+        }
 
         for &first in &members {
             for &second in &members {
@@ -409,7 +474,7 @@ struct Port {
 }
 
 /// Unites items that meet (KiCad's `BuildScreenIslands`).
-fn build_islands(items: &[ItemFact]) -> Vec<Island> {
+fn build_islands(items: &[ItemFact], budget: &Budget) -> Vec<Island> {
     let mut points: BTreeMap<Position, Vec<Port>> = BTreeMap::new();
 
     for (index, item) in items.iter().enumerate() {
@@ -453,6 +518,7 @@ fn build_islands(items: &[ItemFact]) -> Vec<Island> {
         }
 
         active.retain(|(max_x, _)| *max_x >= position.0);
+        let before = ports.len();
 
         for &(_, index) in &active {
             let Some((a, b)) = items[index].segment else { continue };
@@ -462,6 +528,11 @@ fn build_islands(items: &[ItemFact]) -> Vec<Island> {
                     if items[index].kind == Kind::Bus { Contact::Bus } else { Contact::Wire };
                 ports.push(Port { item: index, contact });
             }
+        }
+
+        // All segments can be on top of each other.
+        if budget.spend_each(ports.len() - before, size_of::<Port>()).is_err() {
+            return Vec::new();
         }
 
         let has_bus = ports.iter().any(|p| p.contact == Contact::Bus);
@@ -474,10 +545,20 @@ fn build_islands(items: &[ItemFact]) -> Vec<Island> {
             }
         }
 
-        for (first, a) in ports.iter().enumerate() {
-            for b in &ports[first + 1..] {
-                if a.item != b.item && a.contact.propagates(b.contact) {
-                    sets.unite(a.item, b.item);
+        // Each meets all others, but what is united with the first of a kind is united with all that
+        // the first is.
+        let mut firsts: Vec<&Port> = Vec::new();
+
+        for port in ports.iter() {
+            if firsts.iter().all(|first| first.contact != port.contact) {
+                firsts.push(port);
+            }
+        }
+
+        for port in ports.iter() {
+            for first in &firsts {
+                if port.contact.propagates(first.contact) {
+                    sets.unite(port.item, first.item);
                 }
             }
         }

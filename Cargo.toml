@@ -49,6 +49,7 @@ kanga-kicad-scene-compare = { path = "crates/kanga-kicad-scene-compare" }
 # Third-party crates.
 base64 = { version = "0.22.1", default-features = false, features = ["std"] }
 regex = { version = "1.13.2", default-features = false, features = ["std", "unicode"] }
+regex-automata = { version = "0.4.19", default-features = false, features = ["meta", "std", "unicode"] }
 serde = { version = "1.0.228", default-features = false, features = ["std", "derive"] }
 serde_json = { version = "1.0.145", default-features = false, features = ["std"] }
 time = { version = "0.3.47", default-features = false, features = ["std"] }

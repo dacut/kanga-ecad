@@ -37,6 +37,7 @@
 //! [`ToSexpr`]: kanga_kicad_sexpr::ToSexpr
 
 mod angle;
+mod budget;
 mod color;
 mod embedded_files;
 mod fill;
@@ -55,6 +56,7 @@ mod uuid;
 
 pub use {
     angle::Angle,
+    budget::{Budget, Loan, OverBudget},
     color::Color,
     embedded_files::{EmbeddedFile, EmbeddedFileType, EmbeddedFiles},
     fill::{Fill, FillType},

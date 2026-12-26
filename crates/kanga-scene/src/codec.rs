@@ -106,14 +106,25 @@ impl Error for DecodeError {}
 impl Scene {
     /// Turns the scene into bytes to send to a viewer.
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::new();
-        out.extend(MAGIC);
-        out.push(VERSION);
-        number(&mut out, self.units_per_mm);
-        list(&mut out, &self.layers, encode_layer);
-        list(&mut out, &self.images, encode_image);
-        list(&mut out, &self.items, encode_item);
+        let mut out = Vec::with_capacity(self.encoded_len());
+        self.encode_into(&mut out);
         out
+    }
+
+    /// How many bytes [`encode`](Self::encode) gives, without making them.
+    pub fn encoded_len(&self) -> usize {
+        let mut length = Length(0);
+        self.encode_into(&mut length);
+        length.0
+    }
+
+    fn encode_into(&self, out: &mut impl Sink) {
+        out.put(&MAGIC);
+        out.put(&[VERSION]);
+        number(out, self.units_per_mm);
+        list(out, &self.layers, encode_layer);
+        list(out, &self.images, encode_image);
+        list(out, &self.items, encode_item);
     }
 
     /// Reads what [`encode`](Self::encode) wrote. The bytes may come from anywhere: bad ones are an
@@ -136,17 +147,17 @@ impl SceneChange {
     /// Turns the change into bytes to send to a viewer.
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
-        out.extend(CHANGE_MAGIC);
-        out.push(VERSION);
+        out.put(&CHANGE_MAGIC);
+        out.put(&[VERSION]);
         number(&mut out, self.units_per_mm);
         list(&mut out, &self.layers, encode_layer);
         list(&mut out, &self.images, |out, source| match source {
             ImageSource::Kept(index) => {
-                out.push(KEPT_IMAGE);
+                out.put(&[KEPT_IMAGE]);
                 number(out, *index);
             }
             ImageSource::New(image) => {
-                out.push(NEW_IMAGE);
+                out.put(&[NEW_IMAGE]);
                 encode_image(out, image);
             }
         });
@@ -181,49 +192,69 @@ impl SceneChange {
     }
 }
 
-fn number(out: &mut Vec<u8>, mut value: u32) {
-    while value >= 0x80 {
-        out.push(value as u8 | 0x80);
-        value >>= 7;
-    }
-    out.push(value as u8);
+/// Where encoded bytes go.
+trait Sink {
+    fn put(&mut self, bytes: &[u8]);
 }
 
-fn length(out: &mut Vec<u8>, length: usize) {
+impl Sink for Vec<u8> {
+    fn put(&mut self, bytes: &[u8]) {
+        self.extend_from_slice(bytes);
+    }
+}
+
+/// Only counts the bytes.
+struct Length(usize);
+
+impl Sink for Length {
+    fn put(&mut self, bytes: &[u8]) {
+        self.0 += bytes.len();
+    }
+}
+
+fn number(out: &mut impl Sink, mut value: u32) {
+    while value >= 0x80 {
+        out.put(&[value as u8 | 0x80]);
+        value >>= 7;
+    }
+    out.put(&[value as u8]);
+}
+
+fn length(out: &mut impl Sink, length: usize) {
     number(out, u32::try_from(length).expect("scenes have fewer than 2^32 of anything"));
 }
 
-fn byte_string(out: &mut Vec<u8>, bytes: &[u8]) {
+fn byte_string(out: &mut impl Sink, bytes: &[u8]) {
     length(out, bytes.len());
-    out.extend(bytes);
+    out.put(bytes);
 }
 
-fn color(out: &mut Vec<u8>, color: Color) {
-    out.extend([color.r, color.g, color.b, color.a]);
+fn color(out: &mut impl Sink, color: Color) {
+    out.put(&[color.r, color.g, color.b, color.a]);
 }
 
-fn list<T>(out: &mut Vec<u8>, elements: &[T], mut encode: impl FnMut(&mut Vec<u8>, &T)) {
+fn list<S: Sink, T>(out: &mut S, elements: &[T], mut encode: impl FnMut(&mut S, &T)) {
     length(out, elements.len());
     for element in elements {
         encode(out, element);
     }
 }
 
-fn encode_layer(out: &mut Vec<u8>, layer: &Layer) {
+fn encode_layer(out: &mut impl Sink, layer: &Layer) {
     byte_string(out, layer.name.as_bytes());
     color(out, layer.color);
 }
 
-fn encode_image(out: &mut Vec<u8>, image: &Image) {
+fn encode_image(out: &mut impl Sink, image: &Image) {
     byte_string(out, image.media_type.as_bytes());
     byte_string(out, &image.data);
 }
 
-fn encode_item(out: &mut Vec<u8>, item: &Item) {
-    out.extend(item.id.0);
-    out.push(u8::from(item.parent.is_some()) | u8::from(item.faded) << 1);
+fn encode_item(out: &mut impl Sink, item: &Item) {
+    out.put(&item.id.0);
+    out.put(&[u8::from(item.parent.is_some()) | u8::from(item.faded) << 1]);
     if let Some(parent) = item.parent {
-        out.extend(parent.0);
+        out.put(&parent.0);
     }
 
     length(out, item.shapes.len());
@@ -233,7 +264,7 @@ fn encode_item(out: &mut Vec<u8>, item: &Item) {
     }
 }
 
-fn encode_shape(out: &mut Vec<u8>, shape: &Shape, last: &mut Point) {
+fn encode_shape<S: Sink>(out: &mut S, shape: &Shape, last: &mut Point) {
     let mut flags = match &shape.geometry {
         Geometry::Polyline { closed: false, .. } => POLYLINE,
         Geometry::Polyline { closed: true, .. } => CLOSED_POLYLINE,
@@ -259,7 +290,7 @@ fn encode_shape(out: &mut Vec<u8>, shape: &Shape, last: &mut Point) {
         None => {}
     }
 
-    out.push(flags);
+    out.put(&[flags]);
     number(out, shape.layer);
 
     if let Some(stroke) = &shape.stroke {
@@ -279,7 +310,7 @@ fn encode_shape(out: &mut Vec<u8>, shape: &Shape, last: &mut Point) {
         color(out, own);
     }
 
-    let mut points = |out: &mut Vec<u8>, points: &[Point]| {
+    let mut points = |out: &mut S, points: &[Point]| {
         for &point in points {
             for (from, to) in [(last.x, point.x), (last.y, point.y)] {
                 let distance = to.wrapping_sub(from);
@@ -308,7 +339,7 @@ fn encode_shape(out: &mut Vec<u8>, shape: &Shape, last: &mut Point) {
         Geometry::Arc { start, mid, end } => points(out, &[*start, *mid, *end]),
         Geometry::Image { image, corners, opacity } => {
             number(out, *image);
-            out.push(*opacity);
+            out.put(&[*opacity]);
             points(out, corners);
         }
     }
@@ -572,6 +603,7 @@ mod tests {
     #[test]
     fn round_trip() {
         assert_eq!(Scene::decode(&scene().encode()), Ok(scene()));
+        assert_eq!(scene().encode().len(), scene().encoded_len());
         assert_eq!(Scene::decode(&Scene::default().encode()), Ok(Scene::default()));
     }
 
@@ -608,6 +640,7 @@ mod tests {
         expected.extend([0b1110_1001, 0, 5, 2, 6, 7, 8, 9, 10, 11]);
         expected.extend([2, 0xc8, 0x01, 1, 1, 4]);
         assert_eq!(scene.encode(), expected);
+        assert_eq!(scene.encoded_len(), expected.len());
     }
 
     /// The exact bytes of a change, for the same reason.

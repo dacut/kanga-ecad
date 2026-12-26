@@ -23,7 +23,7 @@ pub(crate) fn net_paint(own: Option<Color>, class: &EffectiveClass) -> Paint {
 
 impl Drawing<'_> {
     pub(crate) fn line(&mut self, line: &Line) {
-        let mut canvas = Canvas::default();
+        let mut canvas = self.canvas();
         let ends = [at(line.start), at(line.end)];
         let class = self.class_of(line.uuid);
 
@@ -66,7 +66,7 @@ impl Drawing<'_> {
     }
 
     pub(crate) fn bus_entry(&mut self, entry: &BusEntry) {
-        let mut canvas = Canvas::default();
+        let mut canvas = self.canvas();
         let (start, size) = (at(entry.position), at(entry.size));
         let ends = [start, [start[0] + size[0], start[1] + size[1]]];
         let class = self.class_of(entry.uuid);
@@ -88,7 +88,7 @@ impl Drawing<'_> {
         let least = f64::from(class.wire_width().iu()) * MIN_JUNCTION_RATIO;
         let radius = u32::try_from(diameter.max(least as i32) / 2).unwrap_or(0).max(1);
 
-        let mut canvas = Canvas::default();
+        let mut canvas = self.canvas();
         let circle = Geometry::Circle { center: point(at(junction.position)), radius };
         canvas.fill(SchematicLayer::Junction, net_paint(junction.color, class), circle);
         self.push(junction.uuid, canvas.shapes);
@@ -103,7 +103,7 @@ impl Drawing<'_> {
         let width = u32::try_from(self.options.lines.width.iu()).unwrap_or(0);
         let width = self.options.lines.pen_width(width);
 
-        let mut canvas = Canvas::default();
+        let mut canvas = self.canvas();
         let cross = Geometry::Lines(vec![line(1.0), line(-1.0)]);
         canvas.stroke(SchematicLayer::NoConnect, width, Paint::Layer, cross);
         self.push(mark.uuid, canvas.shapes);

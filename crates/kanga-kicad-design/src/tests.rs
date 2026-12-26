@@ -3,7 +3,7 @@
 use {
     super::*,
     crate::text::MAX_EXPANSION,
-    kanga_kicad_common::Uuid,
+    kanga_kicad_common::{OverBudget, Uuid},
     kanga_kicad_project::{LoadOptions, MemoryFiles},
     kanga_kicad_schematic::InstancePath,
 };
@@ -723,7 +723,7 @@ fn text_variables() {
 
     // What text of its own something has counts once towards the limit.
     let long = "x".repeat(MAX_EXPANSION / 2 + 1);
-    let own = |name: &str| (name == "OWN").then(|| long.clone());
+    let own = |name: &str| (name == "OWN").then(|| long.as_str().into());
     let shown = design.text(Nets::Unknown).resolve_sheet_text_with(0, "${OWN}", own);
     assert!(shown == long);
 }
@@ -794,4 +794,150 @@ fn runaway_title_block() {
     let design = Design::new(&project, &DesignOptions::default());
     let value = design.shown_field(0, "Value").unwrap();
     assert!(value.len() <= 2 * text::MAX_EXPANSION, "{}", value.len());
+}
+
+/// What there is no memory for is left out, and the design says so.
+#[test]
+fn memory() {
+    let project = project(&[
+        ("demo.kicad_pro", format!(r#"{{"text_variables": {{"LONG": "{}"}}}}"#, "x".repeat(1_000))),
+        (
+            "demo.kicad_sch",
+            schematic(1, &(symbol(10, "Device:R", &[("Value", "1k")], "", &[]) + root_pages())),
+        ),
+    ]);
+    let design = |bytes| Design::new(&project, &DesignOptions::default().max_bytes(bytes));
+
+    let full = design(u64::MAX);
+    let needed = full.budget().spent();
+    assert_eq!(full.symbols.len(), 1);
+    let exact = design(needed);
+    assert_eq!((exact.symbols.len(), exact.budget().check()), (1, Ok(())));
+    let less = design(needed - 1);
+    assert_eq!(less.budget().check(), Err(OverBudget { limit: needed - 1 }));
+    assert!(design(1).symbols.is_empty());
+
+    // Text is resolved until there is no memory left for it.
+    let tight = design(needed + 2_500);
+    let text = tight.text(Nets::Unknown);
+    assert_eq!(text.resolve_sheet_text(0, "${LONG}").len(), 1_000);
+    assert!(!tight.budget().is_exceeded());
+    assert_eq!(text.resolve_sheet_text(0, "${LONG}"), "");
+    assert!(tight.budget().is_exceeded());
+    // Even short text is not resolved then, as all would look right otherwise.
+    assert_eq!(text.resolve_sheet_text(0, "${PROJECTNAME}"), "");
+
+    // Text for files does not count, and so is all there.
+    let spent = tight.budget().spent();
+    assert_eq!(tight.resolve_sheet_text(0, "${LONG}").len(), 1_000);
+    assert_eq!(tight.resolve_symbol_text(0, "${LONG}").len(), 1_000);
+    assert_eq!(tight.resolve_project_text("${LONG}").len(), 1_000);
+    assert_eq!(tight.budget().spent(), spent);
+}
+
+/// Values that are too long to use still count.
+#[test]
+fn memory_of_long_values() {
+    let long = "x".repeat(100_000);
+    let file = format!(r#"{{ "text_variables": {{ "LONG": "{long}" }} }}"#);
+    let root = r#"(kicad_sch (version 20261123) (generator "eeschema")
+        (uuid "5c0f6ac6-5e0c-4c8c-9a6b-2f8d3b3f6a7e") (paper "A4") (lib_symbols)
+        (sheet_instances (path "/" (page "1"))))"#;
+    let files: MemoryFiles =
+        [("demo.kicad_pro", file.as_str()), ("demo.kicad_sch", root)].into_iter().collect();
+    let project = Project::load(&files, "demo.kicad_pro", &LoadOptions::default()).unwrap();
+    let design = Design::new(&project, &DesignOptions::default());
+
+    let before = design.budget().spent();
+    assert_eq!(design.text(Nets::Unknown).resolve_sheet_text(0, "${LONG}"), "${LONG}");
+    let spent = design.budget().spent() - before;
+    assert!((100_000..100_100).contains(&spent), "{spent}");
+
+    // What is shown can be kept, so it counts each time, even if it is as it was written.
+    let before = design.budget().spent();
+    let texts = [(); 3].map(|()| design.text(Nets::Unknown).resolve_sheet_text(0, &long));
+    assert!(texts.iter().all(|text| *text == long));
+    assert_eq!(design.budget().spent() - before, 300_000);
+
+    // What is much shorter than it was written has no room for more.
+    let empty = "${}".repeat(10_000);
+    for (written, shown) in [("A", "A"), ("${#}", "1"), (r"\${A}", "${A}")] {
+        let text = design.text(Nets::Unknown);
+        let text = text.resolve_sheet_text(0, &format!("{written}{empty}"));
+        assert_eq!((text.as_str(), text.capacity()), (shown, shown.len()));
+    }
+}
+
+/// A symbol's drawings do not count as pins, and what its pins take is only lent.
+#[test]
+fn memory_of_pins() {
+    let items = "(rectangle (start 0 0) (end 1 1))".repeat(1_000);
+    let pin = |number: u32| {
+        format!(r#"(pin passive line (at 0 0 0) (length 1) (name "A") (number "{number}"))"#)
+    };
+    let definitions = format!(
+        r#"(lib_symbols (symbol "Device:R" (symbol "R_1_1" {items} {} {})))"#,
+        pin(1),
+        pin(2),
+    );
+    let root = schematic(1, &(symbol(10, "Device:R", &[], "", &[]) + root_pages()));
+    let root = root.replace(LIB_SYMBOLS, &definitions);
+    let project = project(&[("demo.kicad_sch", root)]);
+    let design = Design::new(&project, &DesignOptions::default());
+    let (use_, budget) = (&design.symbols[0], design.budget());
+    let definition = use_.lib_symbol.unwrap();
+    let before = budget.spent();
+    for _ in 0..10 {
+        let (pins, _loan) = use_.placed_pins(definition, budget).unwrap();
+        assert_eq!(pins.len(), 2);
+    }
+    let bytes = budget.spent() - before;
+    assert!((1..=1_000).contains(&bytes), "{bytes}");
+}
+
+/// Sheets refer to those they are in by position, so either all are there or none.
+#[test]
+fn memory_of_sheets() {
+    let sheet = |id: u32, file: &str| {
+        format!(
+            r#"(sheet (at 50 50) (size 10 10) (uuid "00000000-0000-0000-0000-{id:012}")
+                (property "Sheetname" "S{id}" (at 0 0 0))
+                (property "Sheetfile" "{file}" (at 0 0 0))
+                (property "Note" "{}" (at 0 0 0)))"#,
+            "x".repeat(1_000),
+        )
+    };
+    let schematic = |sheets: &str| {
+        format!(
+            r#"(kicad_sch (version 20261123) (generator "eeschema")
+                (uuid "5c0f6ac6-5e0c-4c8c-9a6b-2f8d3b3f6a7e") (paper "A4") (lib_symbols) {sheets}
+                (sheet_instances (path "/" (page "1"))))"#
+        )
+    };
+    let root = schematic(&(sheet(1, "child.kicad_sch") + &sheet(2, "child.kicad_sch")));
+    let child = schematic(&sheet(3, "leaf.kicad_sch"));
+    let files: MemoryFiles = [
+        ("demo.kicad_pro", "{}"),
+        ("demo.kicad_sch", root.as_str()),
+        ("child.kicad_sch", child.as_str()),
+        ("leaf.kicad_sch", schematic("").as_str()),
+    ]
+    .into_iter()
+    .collect();
+    let project = Project::load(&files, "demo.kicad_pro", &LoadOptions::default()).unwrap();
+
+    let full = Design::new(&project, &DesignOptions::default());
+    let parents = |design: &Design<'_>| -> Vec<Option<usize>> {
+        design.sheets.iter().map(|sheet| sheet.parent).collect()
+    };
+    let needed = full.budget().spent();
+    assert_eq!(full.sheets.len(), 5);
+    for bytes in [needed / 4, needed / 2, needed - 1] {
+        let design = Design::new(&project, &DesignOptions::default().max_bytes(bytes));
+        assert!(design.budget().is_exceeded());
+        assert_eq!(parents(&design), parents(&full), "{bytes}");
+    }
+    let design = Design::new(&project, &DesignOptions::default().max_bytes(0));
+    assert!(design.budget().is_exceeded() && design.sheets.is_empty());
+    assert!(full.sheets.iter().skip(1).all(|sheet| sheet.fields.len() == 3));
 }

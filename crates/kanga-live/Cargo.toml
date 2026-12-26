@@ -18,7 +18,7 @@ kanga-kicad-design.workspace = true
 kanga-kicad-project.workspace = true
 kanga-kicad-scene-schematic.workspace = true
 kanga-kicad-schematic.workspace = true
-kanga-kicad-sexpr.workspace = true
+kanga-kicad-symbol.workspace = true
 kanga-scene.workspace = true
 
 [dev-dependencies]

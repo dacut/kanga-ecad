@@ -11,7 +11,7 @@ use {
         Arc, Bezier as KicadBezier, Circle, Ellipse as KicadEllipse, LineEnding, LineEndingStyle,
         Polyline, Rectangle, ShapeStyle,
     },
-    kanga_scene::{ArcCircle, Geometry, Paint, Stroke},
+    kanga_scene::{ArcCircle, Geometry, Paint, Point, Stroke},
     std::f64::consts::{FRAC_PI_2, PI, TAU},
 };
 
@@ -157,11 +157,19 @@ impl FileShape<'_> {
                 };
                 (&ellipse.style, None, body)
             }
-            Self::Polyline(line) => (
-                &line.style,
-                Some([&line.start_ending, &line.end_ending]),
-                Body::Polyline(line.points.iter().copied().map(at).collect()),
-            ),
+            Self::Polyline(line) => {
+                // Until it is drawn, there are up to two copies as numbers and two as points. Other
+                // shapes have a limited number of points.
+                let bytes = 2 * (size_of::<Vector>() + size_of::<Point>());
+                if line.style.private || !canvas.has_room_for(line.points.len(), bytes) {
+                    return;
+                }
+                (
+                    &line.style,
+                    Some([&line.start_ending, &line.end_ending]),
+                    Body::Polyline(line.points.iter().copied().map(at).collect()),
+                )
+            }
             Self::Rectangle(rectangle) => {
                 let corners = corners(at(rectangle.start), at(rectangle.end));
                 let radius = size(rectangle.corner_radius);
@@ -453,24 +461,24 @@ fn hatch(
     // Lines that only touch a corner have no length.
     let lines = slopes.iter().flat_map(|&slope| hatch_lines(polygon, slope, spacing));
     let lines = lines.map(|line| line.map(point)).filter(|[start, end]| start != end);
-    let lines: Vec<_> = lines.map(|line| line.to_vec()).collect();
-
-    if !lines.is_empty() {
-        let paint = paint(style.fill.color);
-        canvas.stroke(layer, width as u32, paint, Geometry::Lines(lines));
+    let mut drawn = Vec::new();
+    for line in lines {
+        if !canvas.add_line(&mut drawn, line.into_iter()) {
+            break;
+        }
     }
+    canvas.lines(layer, width as u32, paint(style.fill.color), drawn);
 }
 
 /// The parts inside a polygon of evenly spaced lines, which also line up between shapes.
-fn hatch_lines(polygon: &[Vector], slope: f64, spacing: f64) -> Vec<[Vector; 2]> {
+fn hatch_lines(polygon: &[Vector], slope: f64, spacing: f64) -> impl Iterator<Item = [Vector; 2]> {
     // Where the line with this slope through a point crosses the vertical axis.
-    let height = |[x, y]: Vector| y - slope * x;
+    let height = move |[x, y]: Vector| y - slope * x;
     let heights = || polygon.iter().copied().map(height);
     let first = (heights().fold(f64::MAX, f64::min) / spacing).ceil() as i64;
     let last = (heights().fold(f64::MIN, f64::max) / spacing).floor() as i64;
-    let mut lines = Vec::new();
 
-    for index in first..=last {
+    (first..=last).flat_map(move |index| {
         let level = index as f64 * spacing;
         let edges = polygon.iter().zip(polygon.iter().cycle().skip(1));
         let mut crossings: Vec<Vector> = edges
@@ -480,9 +488,8 @@ fn hatch_lines(polygon: &[Vector], slope: f64, spacing: f64) -> Vec<[Vector; 2]>
             })
             .collect();
         crossings.sort_by(|a, b| a[0].total_cmp(&b[0]));
-        lines.extend(crossings.as_chunks().0);
-    }
-    lines
+        crossings.as_chunks().0.to_vec()
+    })
 }
 
 /// The decoration at one end of a line.

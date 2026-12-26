@@ -3,6 +3,7 @@
 use {
     kanga_kicad_common::{Color, LineStyle, PcbCoord, SchCoord},
     kanga_kicad_json::Json,
+    std::sync::Arc,
 };
 
 /// The name of the class of nets that are in no other.
@@ -60,7 +61,7 @@ pub struct ClassSettings {
     pub schematic_color: Option<Color>,
 
     /// The name of the tuning profile.
-    pub tuning_profile: Option<String>,
+    pub tuning_profile: Option<Arc<str>>,
 }
 
 impl ClassSettings {
@@ -117,9 +118,7 @@ impl ClassSettings {
             }),
             pcb_color: color("pcb_color"),
             schematic_color: color("schematic_color"),
-            tuning_profile: text("tuning_profile")
-                .filter(|name| !name.is_empty())
-                .map(str::to_owned),
+            tuning_profile: text("tuning_profile").filter(|name| !name.is_empty()).map(Arc::from),
         }
     }
 

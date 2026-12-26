@@ -52,7 +52,7 @@ use {
 };
 
 pub use {
-    escape::unescape,
+    escape::{find_unescaped_brace, unescape, unescape_within},
     item::DrawItem,
     kanga_kicad_common::LineEndingStyle,
     pin::{Pin, PinAlternate, PinNumberDisplay, PinOrientation, PinShape, PinType},

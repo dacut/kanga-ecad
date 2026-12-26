@@ -10,7 +10,7 @@ use {
         Atom, AtomKind, Context, DecodeError, EncodeError, Entry, FileFormat, FromSexpr, List,
         ListDecoder, ToSexpr, Value, pair,
     },
-    std::collections::BTreeSet,
+    std::{borrow::Cow, collections::BTreeSet},
 };
 
 /// Before this version, a symbol's body styles were not declared; De Morgan was inferred from
@@ -282,10 +282,11 @@ impl Symbol {
 
     /// The name of a unit, which follows the reference in `U1A`: its display name if it has one,
     /// and otherwise its letters: `A` to `Z`, then `AA`, `AB`, and so on.
-    pub fn unit_name(&self, unit: u32) -> String {
+    pub fn unit_name(&self, unit: u32) -> Cow<'_, str> {
         // KiCad keeps one name per unit, so a later body style's name replaces an earlier one's.
         let mut units = self.units.iter().rev().filter(|u| u.unit == unit);
-        units.find_map(|u| u.display_name.clone()).unwrap_or_else(|| unit_letters(unit))
+        let name = units.find_map(|u| u.display_name.as_deref());
+        name.map_or_else(|| unit_letters(unit).into(), Cow::from)
     }
 }
 

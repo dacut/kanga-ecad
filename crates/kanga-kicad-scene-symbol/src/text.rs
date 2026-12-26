@@ -5,7 +5,7 @@ use {
         DrawOptions,
         layer::{SHAPE_LAYERS, SymbolLayer},
     },
-    kanga_kicad_common::{Angle, HorizontalAlign, Property, SchCoord, VerticalAlign},
+    kanga_kicad_common::{Angle, Budget, HorizontalAlign, Property, SchCoord, VerticalAlign},
     kanga_kicad_scene_shape::{
         Body, Canvas, TextArea, Vector, corners, draw_shape, draw_text, is_vertical, paint,
         text_bounds, text_style,
@@ -28,6 +28,7 @@ pub(crate) fn draw_free_text(
     if text.private || text.hidden {
         return;
     }
+    let Ok(_loan) = canvas.budget().lend_for_text(&text.text) else { return };
 
     // KiCad draws text in symbols either way only.
     let was_horizontal = text.angle == HORIZONTAL;
@@ -58,9 +59,9 @@ pub(crate) fn draw_free_text(
 
 /// The area KiCad takes text in a symbol to cover on the sheet, which it measures as the file has it:
 /// without resolving variables, and with escapes such as `{slash}` written out.
-pub(crate) fn placed_text_bounds(text: &Text, placement: &Placement) -> Bounds {
+pub(crate) fn placed_text_bounds(text: &Text, placement: &Placement, budget: &Budget) -> Bounds {
     let style = text_style(&text.effects, HORIZONTAL, SchCoord(0));
-    let area = text_bounds(&text.text, &style, text.angle != HORIZONTAL);
+    let area = text_bounds(&text.text, &style, text.angle != HORIZONTAL, budget);
     let [x, y] = placement.place(text.position);
     let [x1, y1] = placement.turn([area.left, area.top]);
     let [x2, y2] = placement.turn([area.right, area.bottom]);
@@ -98,6 +99,7 @@ pub(crate) fn draw_text_box(
     if text_box.private {
         return;
     }
+    let Ok(_loan) = canvas.budget().lend_for_text(&text_box.text) else { return };
 
     let position = [text_box.position.x.to_i64(), -text_box.position.y.to_i64()];
     let size = [text_box.size.x.to_i64(), text_box.size.y.to_i64()];
@@ -107,7 +109,7 @@ pub(crate) fn draw_text_box(
     let style = text_style(&text_box.effects, text_box.angle, options.text_width);
     let margins = &text_box.margins;
     let area = TextArea { corners: corners(vector(position), vector(opposite)), margins };
-    let text = area.wrap(&unescape(&text_box.text), &style);
+    let text = area.wrap(&unescape(&text_box.text), &style, canvas.budget());
 
     let [position, opposite] = [position, opposite].map(|p| vector(placement.move_to_sheet(p)));
     let area = TextArea { corners: corners(position, opposite), margins };
@@ -137,6 +139,8 @@ pub(crate) fn draw_field(
     if field.hidden && !options.hidden_fields {
         return;
     }
+    let Ok(_name) = canvas.budget().lend_for_text(&field.name) else { return };
+    let Ok(_value) = canvas.budget().lend_for_text(&field.value) else { return };
 
     let mut text = unescape(&field.value);
     let layer = match field.name.as_str() {
@@ -144,7 +148,11 @@ pub(crate) fn draw_field(
             // As symbols are before they are annotated.
             text.push('?');
             if symbol.unit_count() > 1 {
-                text.push_str(&symbol.unit_name(unit));
+                let name = symbol.unit_name(unit);
+                if canvas.budget().spend(name.len()).is_err() {
+                    return;
+                }
+                text.push_str(&name);
             }
             SymbolLayer::Reference
         }

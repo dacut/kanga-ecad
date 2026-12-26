@@ -24,7 +24,7 @@
 //!     let files: MemoryFiles =
 //!         [("demo.kicad_pro", "{}"), ("demo.kicad_sch", &schematic)].into_iter().collect();
 //!     let project = Project::load(&files, "demo.kicad_pro", &LoadOptions::default()).unwrap();
-//!     View::new(&project, &DesignOptions::default())
+//!     View::new(&project, &DesignOptions::default()).unwrap()
 //! };
 //!
 //! // This should be another one each time.

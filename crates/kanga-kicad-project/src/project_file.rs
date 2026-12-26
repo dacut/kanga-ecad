@@ -19,6 +19,11 @@ pub struct TopLevelSheet {
     pub filename: String,
 }
 
+/// The strings in a list.
+pub(crate) fn strings(list: &[Json]) -> impl Iterator<Item = &str> + Clone {
+    list.iter().filter_map(Json::as_str)
+}
+
 /// A `.kicad_pro` file.
 ///
 /// The whole file is kept as JSON, so settings this crate does not interpret are preserved;
@@ -127,30 +132,32 @@ impl ProjectFile {
 
     /// The project's text variables (`text_variables`).
     pub fn text_variables(&self) -> BTreeMap<String, String> {
-        let Some(variables) = self.json.get("text_variables").and_then(Json::as_object) else {
-            return BTreeMap::new();
-        };
+        let variables = self.text_variable_entries();
+        variables.map(|(name, text)| (name.to_owned(), text.to_owned())).collect()
+    }
 
-        variables.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned()))).collect()
+    /// The names and values of the project's text variables, without copying them.
+    pub fn text_variable_entries(&self) -> impl Iterator<Item = (&str, &str)> {
+        let variables = self.json.get("text_variables").and_then(Json::as_object);
+        variables.into_iter().flatten().filter_map(|(k, v)| Some((k.as_str(), v.as_str()?)))
     }
 
     /// The project's bus aliases (`schematic.bus_aliases`), or `None` if the project has not
     /// defined any (in which case KiCad imports them from the schematics).
     pub fn bus_aliases(&self) -> Option<BTreeMap<String, Vec<String>>> {
-        let aliases = self.json.pointer(&["schematic", "bus_aliases"])?.as_object()?;
+        let copy = |(name, members): (&str, &[Json])| {
+            (name.to_owned(), strings(members).map(str::to_owned).collect())
+        };
+        Some(self.bus_alias_entries()?.map(copy).collect())
+    }
 
+    /// The names of the project's bus aliases with their members, of which only [`strings`] count.
+    pub(crate) fn bus_alias_entries(&self) -> Option<impl Iterator<Item = (&str, &[Json])>> {
+        let aliases = self.json.pointer(&["schematic", "bus_aliases"])?.as_object()?;
         Some(
-            aliases
-                .iter()
-                .filter_map(|(name, members)| {
-                    let members = members
-                        .as_array()?
-                        .iter()
-                        .filter_map(|m| Some(m.as_str()?.to_owned()))
-                        .collect();
-                    Some((name.clone(), members))
-                })
-                .collect(),
+            aliases.iter().filter_map(|(name, members)| {
+                Some((name.as_str(), members.as_array()?.as_slice()))
+            }),
         )
     }
 

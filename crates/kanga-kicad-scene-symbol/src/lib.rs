@@ -47,10 +47,11 @@ use {
         pin::{draw_pin, pin_ends, pin_lines},
         text::{draw_field, draw_free_text, draw_text_box, placed_text_bounds},
     },
-    kanga_kicad_common::{Point as KicadPoint, Property, SchCoord},
+    kanga_kicad_common::{Budget, Point as KicadPoint, Property, SchCoord},
     kanga_kicad_scene_shape::{Canvas, FileShape},
-    kanga_kicad_symbol::{DrawItem, Placement, Symbol},
+    kanga_kicad_symbol::{DrawItem, Placement, Symbol, Unit},
     kanga_scene::{Bounds, Geometry, Item, ItemId, Point, Scene, Shape},
+    std::borrow::Cow,
 };
 
 pub use {kanga_kicad_scene_shape::LineOptions, layer::SymbolLayer};
@@ -144,9 +145,13 @@ pub fn symbol_scene(
     body_style: u32,
     options: &DrawOptions,
 ) -> Scene {
-    let mut parts = placed_symbol(symbol, unit, body_style, &Placement::default(), options);
+    let budget = Budget::unlimited();
+    let as_defined = |_: &Unit, item| Cow::Borrowed(item);
+    let placement = Placement::default();
+    let mut parts =
+        placed_symbol(symbol, unit, body_style, as_defined, &placement, options, &budget);
     for (index, field) in (0..).zip(fields) {
-        let mut canvas = Canvas::default();
+        let mut canvas = Canvas::new(&budget);
         draw_field(&mut canvas, field, symbol, unit, options);
         parts.push((SymbolItem::Field(index), canvas.shapes));
     }
@@ -169,14 +174,20 @@ pub fn symbol_scene(
 /// names and numbers stay readable, however the symbol is turned. A unit or body style of 0 stands
 /// for all of them.
 ///
+/// `placed` gives each drawing and pin as it is where the symbol is placed, which can have other text
+/// than in the definition. It is given them one after another, with the unit they are in, so that no
+/// copy of the whole symbol is needed.
+///
 /// The parts are in the order of the symbol's definition, including those without shapes. The
-/// layers are [`SymbolLayer`]s.
-pub fn placed_symbol(
-    symbol: &Symbol,
+/// layers are [`SymbolLayer`]s. What `budget` is not enough for is left out.
+pub fn placed_symbol<'a>(
+    symbol: &'a Symbol,
     unit: u32,
     body_style: u32,
+    mut placed: impl FnMut(&'a Unit, &'a DrawItem) -> Cow<'a, DrawItem>,
     placement: &Placement,
     options: &DrawOptions,
+    budget: &Budget,
 ) -> Vec<(SymbolItem, Vec<Shape>)> {
     let mut parts = Vec::new();
 
@@ -186,8 +197,11 @@ pub fn placed_symbol(
         }
 
         for (index, item) in (0..).zip(&part.items) {
-            let shapes = draw_item(item, symbol, placement, options);
-            parts.push((SymbolItem::Drawing(unit_index, index), shapes));
+            // Hidden items have no shapes, but can be many.
+            let shapes = draw_item(&placed(part, item), symbol, placement, options, budget);
+            if budget.push(&mut parts, (SymbolItem::Drawing(unit_index, index), shapes)).is_err() {
+                return parts;
+            }
         }
     }
     parts
@@ -208,7 +222,14 @@ const OPEN_PIN_RADIUS: SchCoord = SchCoord::from_mils(15);
 
 impl SymbolBounds {
     /// The areas for one unit of a symbol in one body style, or `None` if there is nothing to see.
-    pub fn new(symbol: &Symbol, unit: u32, body_style: u32, placement: &Placement) -> Option<Self> {
+    /// The shapes are drawn for that, one after another. What `budget` is not enough for is left out.
+    pub fn new(
+        symbol: &Symbol,
+        unit: u32,
+        body_style: u32,
+        placement: &Placement,
+        budget: &Budget,
+    ) -> Option<Self> {
         let at = |[x, y]: [i64; 2]| Bounds { left: x, top: y, right: x, bottom: y };
         let mut bounds: Option<Self> = None;
         let mut add = |body: Bounds, with_pins: Bounds| {
@@ -236,11 +257,14 @@ impl SymbolBounds {
             }
 
             for item in &part.items {
+                if budget.is_exceeded() {
+                    return bounds;
+                }
                 match item {
                     DrawItem::Pin(pin) if pin.hidden => {}
                     DrawItem::Pin(pin) => {
                         let [end, root] = pin_ends(pin, placement).map(at);
-                        let lines = pin_lines(pin, placement, &options);
+                        let lines = pin_lines(pin, placement, &options, budget);
                         let lines = lines.iter().filter_map(Shape::bounds).reduce(Bounds::union);
                         let whole = lines.map_or(end, |lines| lines.union(end)).union(root);
 
@@ -249,11 +273,11 @@ impl SymbolBounds {
                     }
                     DrawItem::Text(text) if text.private || text.hidden => {}
                     DrawItem::Text(text) => {
-                        let area = placed_text_bounds(text, placement);
+                        let area = placed_text_bounds(text, placement, budget);
                         add(area, area);
                     }
                     item => {
-                        let shapes = draw_item(item, symbol, placement, &options);
+                        let shapes = draw_item(item, symbol, placement, &options, budget);
                         if let Some(area) =
                             shapes.iter().filter_map(Shape::bounds).reduce(Bounds::union)
                         {
@@ -272,8 +296,9 @@ fn draw_item(
     symbol: &Symbol,
     placement: &Placement,
     options: &DrawOptions,
+    budget: &Budget,
 ) -> Vec<Shape> {
-    let mut canvas = Canvas::default();
+    let mut canvas = Canvas::new(budget);
     let shape = match item {
         DrawItem::Arc(arc) => FileShape::Arc(arc),
         DrawItem::Bezier(bezier) => FileShape::Bezier(bezier),

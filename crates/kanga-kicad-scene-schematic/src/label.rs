@@ -1,17 +1,15 @@
 //! Labels, and the pins of sheets.
 
 use {
-    crate::{Drawing, SchematicLayer, line::net_paint, position, text::with_name, vector},
+    crate::{Drawing, SchematicLayer, line::net_paint, position, text::effects_to_draw, vector},
     kanga_kicad_common::{Angle, HorizontalAlign, Property, SchCoord, TextEffects, Uuid},
     kanga_kicad_design::{ItemNets as _, is_label_operating_point},
-    kanga_kicad_scene_shape::{Canvas, draw_text, paint, point, polyline, text_bounds, text_style},
+    kanga_kicad_scene_shape::{draw_text, paint, point, polyline, text_bounds, text_style},
     kanga_kicad_schematic::{
         INTERSHEET_REFS_FIELD, Item, Label, LabelKind, LabelShape, NET_CLASS_FIELD, SheetPin,
         SheetSide,
     },
-    kanga_kicad_symbol::unescape,
     kanga_scene::{Bounds, Geometry, ItemId, Shape},
-    kanga_stroke_font::text_box,
     std::{
         borrow::Cow,
         collections::{BTreeSet, HashMap},
@@ -90,8 +88,8 @@ struct Flag<'a> {
 }
 
 /// The pages that global labels are on, by their text: their numbers in the order of the design, and
-/// what they are called.
-pub(crate) type LabelPages = HashMap<String, BTreeSet<(usize, String)>>;
+/// the indices of the uses of sheets.
+pub(crate) type LabelPages = HashMap<String, BTreeSet<(usize, usize)>>;
 
 impl<'a> Drawing<'a> {
     pub(crate) fn label(&mut self, label: &Label) {
@@ -136,6 +134,7 @@ impl<'a> Drawing<'a> {
                 };
                 let mut field = Cow::Borrowed(field);
                 if class_color.is_some() {
+                    field = Cow::Owned(to_place(&field));
                     field.to_mut().effects.font.color = class_color;
                 }
                 self.field(label.uuid, (index, &field), layer, &text, offset, false);
@@ -151,12 +150,16 @@ impl<'a> Drawing<'a> {
     fn sheet_references(&mut self, label: &Label, flag: &Flag<'_>, offset: [i64; 2]) {
         let found = label.properties.iter().position(|p| p.name == INTERSHEET_REFS_FIELD);
         let index = found.unwrap_or(label.properties.len());
-        let mut field = match found {
-            Some(index) => label.properties[index].clone(),
-            None => Property {
-                position: label.position,
-                ..Property::new(INTERSHEET_REFS_FIELD, "${INTERSHEET_REFS}")
-            },
+        let (mut field, text) = match found {
+            Some(index) => {
+                let field = &label.properties[index];
+                (to_place(field), self.label_field_text(label, field))
+            }
+            None => {
+                let field = Property::new(INTERSHEET_REFS_FIELD, "${INTERSHEET_REFS}");
+                let text = self.label_field_text(label, &field);
+                (Property { position: label.position, ..field }, text)
+            }
         };
 
         // Until this is placed, it is where the label is.
@@ -176,24 +179,25 @@ impl<'a> Drawing<'a> {
         }
 
         field.hidden = false;
-        let text = self.label_field_text(label, &field);
         let layer = SchematicLayer::SheetReference;
         self.field(label.uuid, (index, &field), layer, &text, offset, false);
     }
 
     /// A label's text as it is shown.
     fn label_text(&self, label: &Label) -> String {
-        self.label_variables(self.sheet, label, &unescape(&label.text), &|| self.pages_of(label))
+        self.label_variables(self.sheet, label, &self.unescape(&label.text), &|| {
+            self.pages_of(label)
+        })
     }
 
     /// The text by which global labels on uses of sheets are matched: the one they show, but
     /// without the pages, which depend on it.
     fn matched_text(&self, sheet: usize, label: &Label) -> String {
-        self.label_variables(sheet, label, &unescape(&label.text), &|| "?".to_owned())
+        self.label_variables(sheet, label, &self.unescape(&label.text), &|| "?".to_owned())
     }
 
     fn label_field_text(&self, label: &Label, field: &Property) -> String {
-        let text = with_name(field, unescape(&field.value));
+        let text = self.with_name(field, self.unescape(&field.value));
         self.label_variables(self.sheet, label, &text, &|| self.pages_of(label))
     }
 
@@ -205,18 +209,14 @@ impl<'a> Drawing<'a> {
         text: &str,
         pages: &dyn Fn() -> String,
     ) -> String {
-        if !text.contains("${") && !text.contains("@{") {
-            return text.to_owned();
-        }
-
         // Names of nets stay escaped here.
         let net = || self.connectivity.net_name(sheet, label.uuid);
         self.text().resolve_sheet_text_with(sheet, text, |name| match name {
-            "INTERSHEET_REFS" if label.kind == LabelKind::Global => Some(pages()),
+            "INTERSHEET_REFS" if label.kind == LabelKind::Global => Some(pages().into()),
             "CONNECTION_TYPE"
                 if matches!(label.kind, LabelKind::Global | LabelKind::Hierarchical) =>
             {
-                Some(connection_type(label.shape).to_owned())
+                Some(connection_type(label.shape).into())
             }
             // There are no results of a simulation to show.
             name if is_label_operating_point(name) => {
@@ -226,21 +226,21 @@ impl<'a> Drawing<'a> {
                     Some(_) => "--",
                     None => "?",
                 };
-                Some(result.to_owned())
+                Some(result.into())
             }
-            "NET_NAME" => Some(net().unwrap_or_default().to_owned()),
+            "NET_NAME" => Some(net().unwrap_or_default().into()),
             "SHORT_NET_NAME" => {
                 let name = self.connectivity.short_net_name(sheet, label.uuid);
-                Some(name.unwrap_or_default().to_owned())
+                Some(name.unwrap_or_default().into())
             }
             "NET_CLASS" => {
                 let name = self.connectivity.net_class(sheet, label.uuid);
-                Some(name.unwrap_or_default().to_owned())
+                Some(name.unwrap_or_default().into())
             }
             _ => {
                 // Variables in this are resolved next, and those that are escaped are kept.
                 let field = label.properties.iter().find(|field| field.name == name)?;
-                Some(unescape(&field.value))
+                Some(self.unescape(&field.value))
             }
         })
     }
@@ -253,24 +253,40 @@ impl<'a> Drawing<'a> {
         let pages = pages.get(&self.matched_text(self.sheet, label)).into_iter().flatten();
         let pages = pages.filter(|(page, _)| options.own_page || *page != own_page);
 
-        let pages: Vec<&str> = pages.map(|(_, page)| page.as_str()).collect();
+        let pages = pages.map(|&(_, sheet)| self.design.sheets[sheet].path.page.as_str());
+        // The list is copied once.
+        let budget = self.design.budget();
+        let bytes = pages.clone().map(|page| size_of::<&str>() + page.len() + 1);
+        let bytes = bytes.fold(options.prefix.len() + options.suffix.len(), usize::saturating_add);
+        let Ok(_loan) = budget.lend(bytes) else { return String::new() };
+        if budget.spend(bytes).is_err() {
+            return String::new();
+        }
+
+        let pages: Vec<&str> = pages.collect();
         let list = match pages.as_slice() {
             [first, .., last] if options.short && pages.len() > 2 => format!("{first}..{last}"),
             pages => pages.join(","),
         };
-        format!("{}{list}{}", options.prefix, options.suffix)
+        [&*options.prefix, &list, &options.suffix].concat()
     }
 
     /// Finds the pages of all global labels in the design.
     fn label_pages(&self) -> LabelPages {
         let mut pages = LabelPages::new();
         for (index, sheet) in self.design.sheets.iter().enumerate() {
-            let page = (sheet.path.virtual_page, sheet.path.page.clone());
+            let page = (sheet.path.virtual_page, index);
             for item in sheet.schematic.into_iter().flat_map(|schematic| &schematic.items) {
                 if let Item::Label(label) = item
                     && label.kind == LabelKind::Global
                 {
-                    pages.entry(self.matched_text(index, label)).or_default().insert(page.clone());
+                    let text = self.matched_text(index, label);
+                    let entries = size_of::<(String, BTreeSet<(usize, usize)>)>();
+                    let bytes = [entries, size_of_val(&page), text.len()];
+                    if self.design.budget().spend_all(bytes).is_err() {
+                        return pages;
+                    }
+                    pages.entry(text).or_default().insert(page);
                 }
             }
         }
@@ -339,7 +355,7 @@ impl<'a> Drawing<'a> {
     }
 
     fn flag(&self, flag: &Flag<'_>) -> Vec<Shape> {
-        let mut canvas = Canvas::default();
+        let mut canvas = self.canvas();
         let style = self.options.text_style(flag.effects, flag.side.angle());
         let own_width = text_style(flag.effects, Angle::ZERO, SchCoord(0)).stroke_width;
 
@@ -403,8 +419,7 @@ impl<'a> Drawing<'a> {
     fn global_outline(&self, flag: &Flag<'_>) -> Vec<[i64; 2]> {
         // The default width of lines does not matter for this.
         let style = text_style(flag.effects, Angle::ZERO, SchCoord(0));
-        let area = text_box(&flag.text, (0, 0), &style);
-        let width = area.right - area.left;
+        let width = text_bounds(&flag.text, &style, false, self.design.budget()).width();
         let margin = self.margin(flag.effects);
         let half = flag.effects.font.size.height.to_i64() / 2 + margin;
 
@@ -444,7 +459,7 @@ impl<'a> Drawing<'a> {
         let height = flag.effects.font.size.height.to_i64()
             + i64::from(style.stroke_width)
             + self.text_offset(flag.effects);
-        let text = text_bounds(&flag.text, &style, false);
+        let text = text_bounds(&flag.text, &style, false, self.design.budget());
         let (near, far) = (MARK.to_i64(), MARK.to_i64() - text.width() - height);
         let corners = [[near, -height / 2], [far, height - height / 2]].map(|p| flag.side.turn(p));
         let [[x1, y1], [x2, y2]] = corners;
@@ -455,6 +470,17 @@ impl<'a> Drawing<'a> {
             right: x + x1.max(x2),
             bottom: y + y1.max(y2),
         }
+    }
+}
+
+/// A field without its text, which can be long, to draw that some other way.
+fn to_place(field: &Property) -> Property {
+    Property {
+        position: field.position,
+        angle: field.angle,
+        hidden: field.hidden,
+        effects: effects_to_draw(&field.effects),
+        ..Property::new("", "")
     }
 }
 

@@ -5,9 +5,11 @@ use {
         canvas::{Canvas, point},
         curve::Vector,
     },
-    kanga_kicad_common::{Angle, HorizontalAlign, Margins, SchCoord, TextEffects, VerticalAlign},
-    kanga_scene::{Bounds, Geometry, Paint},
-    kanga_stroke_font::{TextStyle, text_box, wrap_text},
+    kanga_kicad_common::{
+        Angle, Budget, HorizontalAlign, Margins, SchCoord, TextEffects, VerticalAlign,
+    },
+    kanga_scene::{Bounds, Paint},
+    kanga_stroke_font::{TextStyle, scratch_bytes, text_box, wrap_text},
 };
 
 /// Draws text that is ready to show.
@@ -19,16 +21,17 @@ pub fn draw_text(
     position: Vector,
     style: &TextStyle,
 ) {
+    let Ok(_loan) = canvas.budget().lend(scratch_bytes(text)) else { return };
+
     let position = point(position);
     let mut lines = Vec::new();
     kanga_stroke_font::draw_text(text, (position.x, position.y), style, |stroke| {
-        lines.push(stroke.iter().copied().map(point).collect());
+        // Without room for all of them, the budget tells.
+        canvas.add_line(&mut lines, stroke.iter().copied().map(point));
     });
 
-    if !lines.is_empty() {
-        let width = u32::try_from(style.stroke_width).unwrap_or(0);
-        canvas.stroke(layer, width, paint, Geometry::Lines(lines));
-    }
+    let width = u32::try_from(style.stroke_width).unwrap_or(0);
+    canvas.lines(layer.into(), width, paint, lines);
 }
 
 /// The style of text with some effects at an angle. `width` is that of the lines of text that does
@@ -53,8 +56,16 @@ impl TextArea<'_> {
         [left, top, right, bottom].map(|margin| f64::from(margin.iu()))
     }
 
-    /// Breaks text into lines that fit.
-    pub fn wrap(&self, text: &str, style: &TextStyle) -> String {
+    /// Breaks text into lines that fit, which are charged to `budget`. There are none if that is not
+    /// enough for it.
+    pub fn wrap(&self, text: &str, style: &TextStyle, budget: &Budget) -> String {
+        let Ok(_loan) = budget.lend(scratch_bytes(text)) else { return String::new() };
+
+        // The result can have a line break after each letter, and room for twice as much.
+        if budget.spend_each(4, text.len()).is_err() {
+            return String::new();
+        }
+
         let [[left, top], [right, bottom]] = self.corners;
         let [margin_left, margin_top, margin_right, margin_bottom] = self.margins();
         let column = if is_vertical(style.angle) {
@@ -106,8 +117,12 @@ pub fn is_vertical(angle: Angle) -> bool {
 }
 
 /// The area text covers, as positions relative to where the text is, for text at an angle that is
-/// a multiple of 90 degrees.
-pub fn text_bounds(text: &str, style: &TextStyle, vertical: bool) -> Bounds {
+/// a multiple of 90 degrees. It is empty if `budget` is not enough to find it.
+pub fn text_bounds(text: &str, style: &TextStyle, vertical: bool, budget: &Budget) -> Bounds {
+    let Ok(_loan) = budget.lend(scratch_bytes(text)) else {
+        return Bounds { left: 0, top: 0, right: 0, bottom: 0 };
+    };
+
     let area = text_box(text, (0, 0), style);
     let [left, top, right, bottom] = [area.left, area.top, area.right, area.bottom].map(i64::from);
     if vertical {

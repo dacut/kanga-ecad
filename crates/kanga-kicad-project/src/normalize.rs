@@ -1,8 +1,8 @@
 //! KiCad's project-wide save rules.
 
 use {
-    crate::{Project, TopLevelSheet, files, hierarchy::strip_virtual_root},
-    kanga_kicad_common::{EmbeddedFiles, Uuid},
+    crate::{Project, TopLevelSheet, files, hierarchy::strip_virtual_root, project_file::strings},
+    kanga_kicad_common::{Budget, EmbeddedFiles, OverBudget, Uuid},
     kanga_kicad_schematic::{
         InstancePath, Item, PlacedSymbol, ProjectInstances, RuleArea, Schematic, Sheet,
         SymbolInstance,
@@ -34,30 +34,57 @@ impl Context {
     }
 }
 
+/// Adds a copy of a bus alias, once there is memory for it.
+fn copy_alias<'a>(
+    aliases: &mut BTreeMap<String, Vec<String>>,
+    name: &str,
+    members: impl Iterator<Item = &'a str> + Clone,
+    budget: &Budget,
+) -> Result<(), OverBudget> {
+    budget.spend(size_of::<(String, Vec<String>)>() + name.len())?;
+    budget.spend_all(members.clone().map(|member| size_of::<String>() + member.len()))?;
+    aliases.insert(name.to_owned(), members.map(str::to_owned).collect());
+    Ok(())
+}
+
 impl Project {
     /// The project's bus aliases, as KiCad uses them: the project file's
     /// (`schematic.bus_aliases`), or, if it defines none, those of the schematics, where the
     /// first definition of a name in page order wins (as KiCad imports them).
-    pub fn bus_aliases(&self) -> BTreeMap<String, Vec<String>> {
-        self.file.bus_aliases().unwrap_or_else(|| self.schematic_bus_aliases())
-    }
+    ///
+    /// This fails if `budget` is not enough for them.
+    pub fn bus_aliases(
+        &self,
+        budget: &Budget,
+    ) -> Result<BTreeMap<String, Vec<String>>, OverBudget> {
+        let mut aliases = BTreeMap::new();
 
-    /// The bus aliases defined in the schematics; the first definition of a name, in page order
-    /// (then by file name, for schematics not in the hierarchy), wins.
-    fn schematic_bus_aliases(&self) -> BTreeMap<String, Vec<String>> {
-        let mut seen = BTreeSet::new();
-        let order = self.hierarchy.iter().map(|path| &path.file).chain(self.schematics.keys());
-        let mut aliases: BTreeMap<String, Vec<String>> = BTreeMap::new();
-
-        for file in order.filter(|file| seen.insert(file.as_str())) {
-            let Some(schematic) = self.schematics.get(file) else { continue };
-
-            for alias in &schematic.bus_aliases {
-                aliases.entry(alias.name.clone()).or_insert_with(|| alias.members.clone());
+        if let Some(entries) = self.file.bus_alias_entries() {
+            for (name, members) in entries {
+                copy_alias(&mut aliases, name, strings(members), budget)?;
+            }
+        } else {
+            for (name, members) in self.schematic_bus_aliases() {
+                if !aliases.contains_key(name) {
+                    copy_alias(&mut aliases, name, members.iter().map(String::as_str), budget)?;
+                }
             }
         }
 
-        aliases
+        Ok(aliases)
+    }
+
+    /// The bus aliases defined in the schematics, in page order (then by file name, for schematics
+    /// not in the hierarchy). The first definition of a name wins.
+    fn schematic_bus_aliases(&self) -> impl Iterator<Item = (&str, &[String])> {
+        let mut seen = BTreeSet::new();
+        let order = self.hierarchy.iter().map(|path| &path.file).chain(self.schematics.keys());
+
+        order
+            .filter(move |file| seen.insert(file.as_str()))
+            .filter_map(|file| self.schematics.get(file))
+            .flat_map(|schematic| &schematic.bus_aliases)
+            .map(|alias| (alias.name.as_str(), alias.members.as_slice()))
     }
 
     /// Applies the parts of KiCad's save that depend on the whole project, so that
@@ -190,7 +217,13 @@ impl Project {
     /// became project-wide. The first definition of a name, in page order, wins.
     fn move_bus_aliases(&mut self) {
         if self.file.bus_aliases().is_none() {
-            let aliases = self.schematic_bus_aliases();
+            let mut aliases: BTreeMap<String, Vec<String>> = BTreeMap::new();
+
+            for (name, members) in self.schematic_bus_aliases() {
+                if !aliases.contains_key(name) {
+                    aliases.insert(name.to_owned(), members.to_vec());
+                }
+            }
 
             if !aliases.is_empty() {
                 self.file.set_bus_aliases(&aliases);

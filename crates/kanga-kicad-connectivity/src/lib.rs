@@ -177,25 +177,40 @@ impl Connectivity {
     /// Bus aliases are the project's ([`Project::bus_aliases`]), and so are net classes, to which
     /// labels and rule areas in the schematics add nets.
     ///
+    /// There are no nets if the design's [budget](Design::budget) is not enough.
+    ///
     /// [`Project::bus_aliases`]: kanga_kicad_project::Project::bus_aliases
     pub fn new(design: &Design<'_>) -> Self {
-        let aliases = design.project.bus_aliases();
-        let graph = graph::build(design, &aliases);
+        let budget = design.budget();
+        let Ok(aliases) = design.project.bus_aliases(budget) else { return Self::default() };
+        if budget.is_exceeded() {
+            return Self::default();
+        }
+        let Ok(graph) = graph::build(design, &aliases) else { return Self::default() };
+
+        // Names are used to sort the nets and to find their classes.
+        let names = graph.components.iter().filter_map(|component| component.name.as_ref());
+        if budget.spend_all(names.map(|name| size_of::<Net>() + 3 * name.len())).is_err() {
+            return Self::default();
+        }
         let mut named: Vec<(String, usize)> = graph
             .components
             .iter()
             .enumerate()
             .filter(|(_, c)| !c.items.is_empty())
-            .filter_map(|(i, c)| Some((c.name.clone()?, i)))
+            .filter_map(|(i, c)| Some((c.name.as_deref()?.to_owned(), i)))
             .collect();
         graph::sort_by_name(&mut named);
 
-        let net_classes = NetClasses::from_project_file(&design.project.file);
+        let net_classes = NetClasses::from_project_file(&design.project.file, budget);
+        if budget.is_exceeded() {
+            return Self::default();
+        }
         let mut assignments = Assignments::new();
 
         for component in graph.components.iter().filter(|c| !c.classes.is_empty()) {
             if let Some(name) = &component.name {
-                assignments.insert(name.clone(), component.classes.clone());
+                assignments.insert(name.to_string(), component.classes.clone());
             }
         }
 
@@ -204,9 +219,10 @@ impl Connectivity {
             short_names: short_names
                 .map(|(key, name)| (NetItem { sheet: key.sheet, uuid: key.uuid }, name.clone()))
                 .collect(),
+            nets: Vec::with_capacity(named.len()),
             ..Connectivity::default()
         };
-        let mut classes = net_classes.resolver(&assignments);
+        let mut classes = net_classes.resolver(&assignments, budget);
 
         for (position, (name, index)) in named.into_iter().enumerate() {
             let component = &graph.components[index];
@@ -310,6 +326,29 @@ mod tests {
         kanga_kicad_project::{LoadOptions, MemoryFiles, Project},
         std::collections::BTreeSet,
     };
+
+    /// Rule areas are kept even if there is nothing in them.
+    #[test]
+    fn memory_of_empty_rule_areas() {
+        let spent = |count: usize| {
+            let areas = "(rule_area (polyline (pts)))".repeat(count);
+            let source = format!(
+                r#"(kicad_sch (version 20261123) (generator "eeschema") (paper "A4") (lib_symbols)
+                    (uuid "5c0f6ac6-5e0c-4c8c-9a6b-2f8d3b3f6a7e") {areas}
+                    (sheet_instances (path "/" (page "1"))))"#
+            );
+            let files: MemoryFiles =
+                [("demo.kicad_pro", "{}"), ("demo.kicad_sch", source.as_str())]
+                    .into_iter()
+                    .collect();
+            let project = Project::load(&files, "demo.kicad_pro", &LoadOptions::default()).unwrap();
+            assert_eq!(project.problems, []);
+            let design = Design::new(&project, &DesignOptions::default());
+            Connectivity::new(&design);
+            design.budget().spent()
+        };
+        assert!(spent(100) - spent(0) >= 100 * size_of::<geometry::RuleAreaItems>() as u64);
+    }
 
     /// Pins recorded without UUIDs, or with nil ones, each get their own, and keep their
     /// alternates.

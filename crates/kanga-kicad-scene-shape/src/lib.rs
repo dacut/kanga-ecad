@@ -7,7 +7,7 @@
 //!
 //! ```
 //! use {
-//!     kanga_kicad_common::{Point, SchCoord},
+//!     kanga_kicad_common::{Budget, Point, SchCoord},
 //!     kanga_kicad_scene_shape::{Canvas, FileShape, LineOptions, ShapeLayers},
 //!     kanga_kicad_symbol::{Circle, ShapeStyle},
 //! };
@@ -19,7 +19,8 @@
 //! };
 //! let layers = ShapeLayers { fill: 0, outline_fill: 1, outline: 2 };
 //! let at = |p: Point| [p.x, p.y].map(|v| f64::from(v.iu()));
-//! let mut canvas = Canvas::default();
+//! let budget = Budget::unlimited();
+//! let mut canvas = Canvas::new(&budget);
 //! FileShape::Circle(&circle).draw(&mut canvas, layers, at, &LineOptions::default());
 //! assert_eq!(canvas.shapes[0].layer, 2);
 //! ```

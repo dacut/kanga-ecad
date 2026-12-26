@@ -62,7 +62,7 @@ fn view(root: &str, child: &str) -> View {
             .into_iter()
             .collect();
     let project = Project::load(&files, "test.kicad_pro", &LoadOptions::default()).unwrap();
-    View::new(&project, &DesignOptions::default())
+    View::new(&project, &DesignOptions::default()).unwrap()
 }
 
 #[test]
@@ -146,7 +146,7 @@ fn same_uuids(names: &[&str]) -> View {
     }
     files.insert("child.kicad_sch", child(20));
     let project = Project::load(&files, "test.kicad_pro", &LoadOptions::default()).unwrap();
-    View::new(&project, &DesignOptions::default())
+    View::new(&project, &DesignOptions::default()).unwrap()
 }
 
 /// Top-level sheets that have the same UUID are told apart, also when others come and go.
@@ -197,7 +197,7 @@ fn unreadable_items() {
         let files: MemoryFiles = files.into_iter().collect();
         let options = LoadOptions::default().lenient(true);
         let project = Project::load(&files, "test.kicad_pro", &options).unwrap();
-        View::new(&project, &DesignOptions::default())
+        View::new(&project, &DesignOptions::default()).unwrap()
     };
 
     let first = LiveProject::new(Uuid([1; 16]), view("\n(what 1)"));

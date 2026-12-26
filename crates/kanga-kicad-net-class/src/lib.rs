@@ -7,7 +7,7 @@
 //!
 //! ```
 //! use {
-//!     kanga_kicad_common::SchCoord,
+//!     kanga_kicad_common::{Budget, SchCoord},
 //!     kanga_kicad_net_class::{Assignments, ClassNames, NetClasses},
 //!     kanga_kicad_project::ProjectFile,
 //! };
@@ -23,13 +23,15 @@
 //!     } }"#,
 //! )
 //! .unwrap();
-//! let classes = NetClasses::from_project_file(&file);
+//! // Projects from strangers can have a limit for the memory this takes.
+//! let budget = Budget::unlimited();
+//! let classes = NetClasses::from_project_file(&file, &budget);
 //!
 //! // What a label in the schematic says of a net.
 //! let mut assignments = Assignments::new();
 //! assignments.insert("/CLK".to_owned(), ClassNames::from_iter(["Fast"]));
 //!
-//! let mut classes = classes.resolver(&assignments);
+//! let mut classes = classes.resolver(&assignments, &budget);
 //! let power = classes.effective("+5V");
 //! assert_eq!(power.name, "Power,Default");
 //! assert_eq!(power.wire_width(), SchCoord::from_mils(20));

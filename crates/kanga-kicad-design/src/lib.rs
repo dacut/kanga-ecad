@@ -66,7 +66,7 @@ mod text;
 mod units;
 mod vars;
 
-use {kanga_kicad_project::Project, std::collections::BTreeMap};
+use {kanga_kicad_common::Budget, kanga_kicad_project::Project, std::collections::BTreeMap};
 
 pub use {
     component::Component,
@@ -92,6 +92,10 @@ pub struct DesignOptions {
 
     /// The text for `${CURRENT_TIME_HH_MM_SS}`. Left unresolved if `None`.
     pub current_time: Option<String>,
+
+    /// How many bytes of memory the design and what is made from it can use, or `None` for no
+    /// limit (see [`Design::budget`]). Use this for projects from strangers.
+    pub max_bytes: Option<u64>,
 }
 
 impl DesignOptions {
@@ -116,6 +120,12 @@ impl DesignOptions {
     /// Returns these options with `${CURRENT_TIME_HH_MM_SS}` resolving to `time`.
     pub fn current_time(mut self, time: impl Into<String>) -> Self {
         self.current_time = Some(time.into());
+        self
+    }
+
+    /// Returns these options with a limit on the memory used.
+    pub fn max_bytes(mut self, bytes: u64) -> Self {
+        self.max_bytes = Some(bytes);
         self
     }
 }
@@ -199,6 +209,8 @@ pub struct Design<'a> {
     /// The components (see [`Component`]), ordered by the first sheet use one of their units is
     /// on and then by reference.
     pub components: Vec<Component>,
+
+    budget: Budget,
 }
 
 impl<'a> Design<'a> {
@@ -206,14 +218,19 @@ impl<'a> Design<'a> {
     ///
     /// The project's hierarchy and instances are used as they are; [`Project::load`] repairs
     /// them as KiCad does when it opens a project.
+    ///
+    /// If [`DesignOptions::max_bytes`] is not enough, the design is incomplete. [`budget`] tells.
+    ///
+    /// [`budget`]: Self::budget
     pub fn new(project: &'a Project, options: &DesignOptions) -> Self {
         let variant = options.variant.clone();
         let unit_naming = UnitNaming::from_project_file(&project.file);
-        let sheets = sheet::resolve_sheets(project, variant.as_deref());
-        let symbols = symbol::resolve_symbols(project, &sheets, variant.as_deref(), &unit_naming);
+        let budget = options.max_bytes.map_or(Budget::unlimited(), Budget::new);
+        let text_variables = text_variables(project, options, &budget);
+        let sheets = sheet::resolve_sheets(project, variant.as_deref(), &budget);
+        let symbols =
+            symbol::resolve_symbols(project, &sheets, variant.as_deref(), &unit_naming, &budget);
         let components = component::group_components(&symbols);
-        let mut text_variables = project.file.text_variables();
-        text_variables.extend(options.text_variables.clone());
 
         Self {
             project,
@@ -225,7 +242,17 @@ impl<'a> Design<'a> {
             sheets,
             symbols,
             components,
+            budget,
         }
+    }
+
+    /// The memory that the design can use, with what is made from it: [text](Self::text) with
+    /// variables, nets, and drawings, but not files such as netlists, with the text in them.
+    ///
+    /// What does not fit is left out, without an error: variables in text stay as they are, and
+    /// things are missing. Before using what was made, [check](Budget::check) this.
+    pub fn budget(&self) -> &Budget {
+        &self.budget
     }
 
     /// The symbol uses on sheet use `sheet` (an index in [`sheets`](Self::sheets)).
@@ -245,6 +272,27 @@ impl<'a> Design<'a> {
     ) -> impl Iterator<Item = &'s DesignSymbol<'a>> + 's {
         component.units.iter().filter_map(|&index| self.symbols.get(index))
     }
+}
+
+/// The text variables of a project, with those in the options instead of its own. Some are missing if
+/// `budget` is not enough for them.
+fn text_variables(
+    project: &Project,
+    options: &DesignOptions,
+    budget: &Budget,
+) -> BTreeMap<String, String> {
+    let given = &options.text_variables;
+    let own = project.file.text_variable_entries().filter(|(name, _)| !given.contains_key(*name));
+    let all = own.chain(given.iter().map(|(name, text)| (name.as_str(), text.as_str())));
+    let mut variables = BTreeMap::new();
+
+    for (name, text) in all {
+        if budget.spend_all([2 * size_of::<String>(), name.len(), text.len()]).is_err() {
+            break;
+        }
+        variables.insert(name.to_owned(), text.to_owned());
+    }
+    variables
 }
 
 #[cfg(test)]

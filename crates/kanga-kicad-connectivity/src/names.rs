@@ -1,6 +1,33 @@
-//! The names pins give their nets.
+//! The names of nets, and those that pins give them.
 
-use kanga_kicad_net_name::escape_net_name;
+use {
+    kanga_kicad_common::{Budget, OverBudget},
+    kanga_kicad_net_name::{escape_net_name, escaped_len},
+    std::rc::Rc,
+};
+
+/// A name, or a part of one, that everything it is needed for shares. The memory for each is reserved
+/// when it is made, but not for its copies, which only refer to it.
+pub(crate) type Name = Rc<str>;
+
+/// Text as a name.
+pub(crate) fn new_name(text: &str, budget: &Budget) -> Result<Name, OverBudget> {
+    budget.spend_all([2 * size_of::<usize>(), text.len()])?;
+    Ok(text.into())
+}
+
+/// A name made of some parts.
+pub(crate) fn joined_name(parts: &[&str], budget: &Budget) -> Result<Name, OverBudget> {
+    let length = parts.iter().map(|part| part.len()).fold(0, usize::saturating_add);
+    let _loan = budget.lend(length)?;
+    new_name(&parts.concat(), budget)
+}
+
+/// Text as part of the name of a net.
+pub(crate) fn escaped_name(text: &str, budget: &Budget) -> Result<Name, OverBudget> {
+    let _loan = budget.lend(escaped_len(text).saturating_mul(2))?;
+    new_name(&escape_net_name(text), budget)
+}
 
 /// What naming a net after a pin needs to know about the pin (KiCad's `PIN_NAME_FACT`).
 pub(crate) struct PinNameFact<'a> {
@@ -37,6 +64,17 @@ pub(crate) struct PinNameReference<'a> {
 
     /// A 32-bit hash of the symbol's UUID, which names nets of unannotated symbols.
     pub uuid_hash: u32,
+}
+
+/// The most bytes that [`pin_net_name`] makes a name of.
+pub(crate) fn pin_net_name_max_len(
+    pin: &PinNameFact<'_>,
+    reference: &PinNameReference<'_>,
+) -> usize {
+    let references = reference.reference.len().max(reference.reference_with_unit.len());
+    let number = escaped_len(pin.number).max(escaped_len(pin.pad_number));
+    let written = "unconnected-(-01234567-Pad)".len() + reference.symbol_uuid.len();
+    [references, number, escaped_len(pin.name)].into_iter().fold(written, usize::saturating_add)
 }
 
 /// The name a pin gives a net that nothing else names (KiCad's `RenderPinNetName`):

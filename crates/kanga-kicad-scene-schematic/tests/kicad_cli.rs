@@ -122,7 +122,7 @@ fn compare(cli: &Path, path: &Path, out: &Path) -> Results {
 
     let design = Design::new(&project, &DesignOptions::default());
     let nets = Connectivity::new(&design);
-    let mut options = SheetOptions::from_project_file(&project.file);
+    let mut options = SheetOptions::from_project_file(&project.file, design.budget());
     options.lines.min_width = MIN_PLOT_WIDTH;
     let mut seen = BTreeSet::new();
 

@@ -1,9 +1,13 @@
 //! Patterns for the names of nets, matched as KiCad's `EDA_COMBINED_MATCHER` does for net classes: as
 //! regular expressions and as wildcards, of which either has to match the whole name.
 
-use regex::{
-    Error,
-    bytes::{Regex, RegexBuilder},
+use {
+    kanga_kicad_common::Budget,
+    regex_automata::{
+        meta::{Config, Regex},
+        nfa::thompson::WhichCaptures,
+        util::syntax,
+    },
 };
 
 /// The characters that mean something in a pattern. One with none of them matches only itself.
@@ -15,8 +19,20 @@ const MAX_REGEX_SIZE: usize = 1 << 22;
 /// The largest size of all those of a project.
 pub(crate) const MAX_REGEX_BYTES: usize = 1 << 26;
 
-/// How much memory a regular expression may use to be faster.
-const REGEX_CACHE_SIZE: usize = 1 << 16;
+/// About the most that reading a regular expression takes for each byte of it, before its size once
+/// compiled is known and limited.
+const READING_BYTES: usize = 512;
+
+/// The same for a class of characters by their properties, such as `\p{L}`, which can have hundreds of
+/// ranges.
+const PROPERTY_BYTES: usize = 1 << 16;
+
+/// How many times its size a regular expression takes while it is compiled, and then with what is needed
+/// to match it.
+const SIZES: usize = 4;
+
+/// The longest text that an escape in a pattern is replaced with.
+const MAX_ESCAPE_BYTES: usize = 80;
 
 /// Whether a pattern only matches the name that is the same.
 pub(crate) fn is_literal(pattern: &str) -> bool {
@@ -51,26 +67,32 @@ enum Expression {
 
 impl Pattern {
     /// Reads a pattern. `regex_bytes` is how large regular expressions may still get in all. Those that
-    /// are too large only match as wildcards.
-    pub fn new(pattern: &str, regex_bytes: &mut usize) -> Self {
-        let wildcard = pattern.chars().map(|c| match c {
+    /// are too large only match as wildcards, as do those that `budget` is not enough for.
+    pub fn new(pattern: &str, regex_bytes: &mut usize, budget: &Budget) -> Self {
+        // There is a token for each character, for each of the two ways to match.
+        if budget.spend_each(pattern.len(), 2 * size_of::<Token>()).is_err() {
+            return Self { wildcard: Vec::new(), expression: Expression::Invalid };
+        }
+        let tokens = |token: fn(char) -> Token| {
+            let mut tokens = Vec::with_capacity(pattern.len());
+            tokens.extend(pattern.chars().map(token));
+            tokens
+        };
+        let wildcard = tokens(|c| match c {
             '?' => Token::AnyChar,
             '*' => Token::AnyText,
             c => Token::Char(c),
         });
 
         let expression = if pattern.contains(|c| SPECIAL.contains(c) && c != '.') {
-            regex_source(pattern)
-                .and_then(|source| compile(&source, regex_bytes))
-                .map_or(Expression::Invalid, Expression::Regex)
+            regex(pattern, regex_bytes, budget).map_or(Expression::Invalid, Expression::Regex)
         } else {
-            let tokens = pattern.chars().map(|c| match c {
+            Expression::Simple(tokens(|c| match c {
                 '.' => Token::AnyChar,
                 c => Token::Char(c),
-            });
-            Expression::Simple(tokens.collect())
+            }))
         };
-        Self { wildcard: wildcard.collect(), expression }
+        Self { wildcard, expression }
     }
 
     pub fn matches(&self, name: &str) -> bool {
@@ -87,18 +109,46 @@ impl Pattern {
     }
 }
 
+/// Reads a pattern as a regular expression, if it is one and there is enough memory for it.
+fn regex(pattern: &str, bytes: &mut usize, budget: &Budget) -> Option<Regex> {
+    // There are two lists of characters and the source, which can have two for each in the pattern, and
+    // up to three times as much while they grow.
+    let escapes = pattern.matches('\\').count().saturating_mul(3 * MAX_ESCAPE_BYTES);
+    let copies = (pattern.len() + 2).saturating_mul(3 * 2 * (2 * size_of::<char>() + 1));
+    let _copies = budget.lend(copies.saturating_add(escapes)).ok()?;
+    let source = regex_source(pattern)?;
+
+    let properties = [r"\p", r"\P"].map(|class| source.matches(class).count());
+    let properties = (properties[0] + properties[1]).saturating_mul(PROPERTY_BYTES);
+    let _reading =
+        budget.lend(source.len().saturating_mul(READING_BYTES).saturating_add(properties)).ok()?;
+    compile(&source, bytes, budget)
+}
+
 /// Compiles a regular expression, and takes what it needs, or up to four times that, from `bytes`.
-fn compile(source: &str, bytes: &mut usize) -> Option<Regex> {
+///
+/// The `regex` crate always keeps what each group in it matches, for each of its states, which takes
+/// gigabytes if there are thousands of groups. Only the whole match is needed here, so this uses what
+/// is behind that crate.
+fn compile(source: &str, bytes: &mut usize, budget: &Budget) -> Option<Regex> {
+    // What the other engines could keep to be faster has limits of its own, or none.
+    let config = Config::new().utf8_empty(false).which_captures(WhichCaptures::Implicit);
+    let config = config.auto_prefilter(false).hybrid(false).dfa(false);
+    let config = config.onepass(false).backtrack(false);
+
     // The size is only known to be below the limit, so this tries larger and larger ones.
     let mut size = 1 << 10;
     while size <= MAX_REGEX_SIZE.min(*bytes) {
-        let mut builder = RegexBuilder::new(source);
-        match builder.size_limit(size).dfa_size_limit(REGEX_CACHE_SIZE).build() {
+        let _compiling = budget.lend(SIZES * size).ok()?;
+        let config = config.clone().nfa_size_limit(Some(size));
+        let syntax = syntax::Config::new().utf8(false);
+        match Regex::builder().configure(config).syntax(syntax).build(source) {
             Ok(regex) => {
                 *bytes -= size;
+                budget.spend(SIZES * regex.memory_usage()).ok()?;
                 return Some(regex);
             }
-            Err(Error::CompiledTooBig(_)) => size *= 4,
+            Err(error) if error.size_limit().is_some() => size *= 4,
             Err(_) => return None,
         }
     }
@@ -366,7 +416,7 @@ mod tests {
     use super::*;
 
     fn check(pattern: &str, matching: &[&str], others: &[&str]) {
-        let compiled = Pattern::new(pattern, &mut MAX_REGEX_BYTES.clone());
+        let compiled = Pattern::new(pattern, &mut MAX_REGEX_BYTES.clone(), &Budget::unlimited());
         for name in matching {
             assert!(compiled.matches(name), "{pattern} does not match {name}: {compiled:?}");
         }
@@ -434,15 +484,33 @@ mod tests {
         check("(a{1000}){1000}*", &["(a{1000}){1000}"], &["aaa"]);
     }
 
+    /// What takes too much to read is not read at all, however small it would be once compiled.
+    #[test]
+    fn memory() {
+        for escaped in ('A'..='z').filter_map(kind_of_characters) {
+            assert!(escaped.len() <= MAX_ESCAPE_BYTES, "{escaped}");
+        }
+        for (part, count, fits) in
+            [("[a]", 200, true), (r"\h", 200, false), (r"\PL", 20, false), ("a{0}", 2_000, false)]
+        {
+            let budget = Budget::new(1 << 20);
+            let pattern = part.repeat(count);
+            let pattern = Pattern::new(&pattern, &mut MAX_REGEX_BYTES.clone(), &budget);
+            let is_regex = matches!(pattern.expression, Expression::Regex(_));
+            assert_eq!((is_regex, budget.is_exceeded()), (fits, !fits), "{part}");
+        }
+    }
+
     /// Regular expressions share a limit.
     #[test]
     fn sizes() {
         let mut left = MAX_REGEX_BYTES;
-        Pattern::new(r"/D\d[0-7]", &mut left);
+        let budget = Budget::unlimited();
+        Pattern::new(r"/D\d[0-7]", &mut left, &budget);
         assert!(MAX_REGEX_BYTES - left <= 1 << 14, "{left}");
         let is_regex = |pattern: &Pattern| matches!(pattern.expression, Expression::Regex(_));
         let large: Vec<Pattern> =
-            (0..100).map(|_| Pattern::new("[A-Z]{10000}", &mut left)).collect();
+            (0..100).map(|_| Pattern::new("[A-Z]{10000}", &mut left, &budget)).collect();
         let count = large.iter().filter(|pattern| is_regex(pattern)).count();
         assert!((1..100).contains(&count), "{count}");
     }

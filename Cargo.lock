@@ -368,12 +368,15 @@ dependencies = [
  "kanga-kicad-json",
  "kanga-kicad-net-name",
  "kanga-kicad-project",
- "regex",
+ "regex-automata",
 ]
 
 [[package]]
 name = "kanga-kicad-net-name"
 version = "0.1.0"
+dependencies = [
+ "kanga-kicad-common",
+]
 
 [[package]]
 name = "kanga-kicad-netlist"
@@ -505,7 +508,7 @@ dependencies = [
  "kanga-kicad-project",
  "kanga-kicad-scene-schematic",
  "kanga-kicad-schematic",
- "kanga-kicad-sexpr",
+ "kanga-kicad-symbol",
  "kanga-scene",
 ]
 

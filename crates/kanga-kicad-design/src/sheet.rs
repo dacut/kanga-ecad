@@ -3,16 +3,16 @@
 use {
     crate::{
         Attributes, Field,
-        text::{MAX_DEPTH, MAX_EXPANSION, charge, expand_text_vars},
+        text::{MAX_DEPTH, TextBudget, expand_text_vars},
     },
-    kanga_kicad_common::Property,
+    kanga_kicad_common::{Budget, OverBudget, Property},
     kanga_kicad_project::{Project, SheetPath, strip_virtual_root},
     kanga_kicad_schematic::{
         InstancePath, SHEET_FILE_FIELD, SHEET_NAME_FIELD, SHEET_REF_SUFFIX_FIELD, Schematic, Sheet,
         SheetInstance,
     },
-    kanga_kicad_symbol::unescape,
-    std::{cell::Cell, collections::HashMap},
+    kanga_kicad_symbol::unescape_within,
+    std::{borrow::Cow, collections::HashMap},
 };
 
 /// One use of a sheet in the hierarchy, with what that use resolves to.
@@ -66,7 +66,15 @@ impl DesignSheet<'_> {
 pub(crate) fn resolve_sheets<'a>(
     project: &'a Project,
     variant: Option<&str>,
+    budget: &Budget,
 ) -> Vec<DesignSheet<'a>> {
+    // Either all sheets are there or none, since they refer to each other by their position. Their
+    // fields can be missing: those are charged when they are copied, and the text appended to
+    // references once it is known.
+    if budget.spend_each(project.hierarchy.len(), size_of::<DesignSheet<'_>>()).is_err() {
+        return Vec::new();
+    }
+
     let mut index: HashMap<&InstancePath, Vec<usize>> = HashMap::new();
     for (i, path) in project.hierarchy.iter().enumerate() {
         index.entry(&path.path).or_default().push(i);
@@ -112,7 +120,9 @@ pub(crate) fn resolve_sheets<'a>(
                     .unwrap_or_else(|_| i64::try_from(path.virtual_page).unwrap_or(i64::MAX)),
                 own_attributes,
                 attributes: own_attributes,
-                fields: sheet.map_or_else(Vec::new, |sheet| sheet_fields(sheet, instance, variant)),
+                fields: sheet
+                    .and_then(|sheet| sheet_fields(sheet, instance, variant, budget).ok())
+                    .unwrap_or_default(),
                 ref_suffix: String::new(),
             }
         })
@@ -134,9 +144,14 @@ pub(crate) fn resolve_sheets<'a>(
                 .filter_map(|&above| sheets[above].sheet)
                 .map(|sheet| sheet.properties.as_slice())
                 .collect();
-            suffix.push_str(&sheet_ref_suffix(sheet, &above));
+            let own = sheet_ref_suffix(sheet, &above, budget);
+            if budget.spend(own.len()).is_err() {
+                return sheets;
+            }
+            suffix.push_str(&own);
         }
 
+        suffix.shrink_to_fit();
         sheets[i].ref_suffix = suffix;
     }
 
@@ -205,31 +220,36 @@ pub(crate) fn sheet_attributes(
     }
 }
 
-/// A sheet box's fields in `variant`: a variant's value replaces the sheet's own.
+/// A sheet box's fields in `variant`: a variant's value replaces the sheet's own. Each use of a
+/// sheet has a copy.
 fn sheet_fields(
     sheet: &Sheet,
     instance: Option<&SheetInstance>,
     variant: Option<&str>,
-) -> Vec<Field> {
+    budget: &Budget,
+) -> Result<Vec<Field>, OverBudget> {
     let variant = variant.and_then(|name| instance?.variants.get(name));
 
     sheet
         .properties
         .iter()
-        .map(|property| Field {
-            name: property.name.clone(),
-            value: variant
-                .and_then(|variant| variant.fields.get(&property.name))
-                .unwrap_or(&property.value)
-                .clone(),
-            private: property.private,
+        .map(|property| {
+            let value = variant.and_then(|variant| variant.fields.get(&property.name));
+            let value = value.unwrap_or(&property.value);
+            // The list can have room for twice as many.
+            budget.spend_all([2 * size_of::<Field>(), property.name.len(), value.len()])?;
+            Ok(Field {
+                name: property.name.clone(),
+                value: value.clone(),
+                private: property.private,
+            })
         })
         .collect()
 }
 
 /// The sheet's own reference suffix, with references to user fields of the sheet or, failing
 /// that, of the sheets above it (nearest first) expanded (KiCad's `SCH_SHEET::GetRefSuffix`).
-fn sheet_ref_suffix(sheet: &Sheet, above: &[&[Property]]) -> String {
+fn sheet_ref_suffix(sheet: &Sheet, above: &[&[Property]], budget: &Budget) -> String {
     let Some(text) = sheet.properties.iter().find(|p| p.name == SHEET_REF_SUFFIX_FIELD) else {
         return String::new();
     };
@@ -238,15 +258,16 @@ fn sheet_ref_suffix(sheet: &Sheet, above: &[&[Property]]) -> String {
         return String::new();
     }
 
+    let Ok(_loan) = budget.lend_for_text(&text.value) else { return String::new() };
+
     let mut scopes = vec![sheet.properties.as_slice()];
     scopes.extend_from_slice(above);
-    let budget = Cell::new(MAX_EXPANSION);
-    let expanded = expand_text_vars(&unescape(&text.value), 0, &|token| {
-        suffix_field(&scopes, token, 0, &budget)
-    });
+    let text = unescape_within(&text.value, budget);
+    let budget = TextBudget::new(budget);
+    let expanded = expand_text_vars(&text, 0, &|token| suffix_field(&scopes, token, 0, &budget));
 
     // A suffix that outgrew the budget is not a usable suffix.
-    if budget.get() == 0 { String::new() } else { expanded }
+    if budget.is_used_up() { String::new() } else { expanded }
 }
 
 /// The value of the first user field named `token` in `scopes`, with its own references
@@ -255,25 +276,26 @@ fn sheet_ref_suffix(sheet: &Sheet, above: &[&[Property]]) -> String {
 /// Every value found is charged to `budget`. Once it runs out, references are left unresolved
 /// (KiCad has no limit, so a field referring to itself many times grows exponentially with
 /// [`MAX_DEPTH`]).
-fn suffix_field(
-    scopes: &[&[Property]],
+fn suffix_field<'a>(
+    scopes: &[&'a [Property]],
     token: &str,
     depth: usize,
-    budget: &Cell<usize>,
-) -> Option<String> {
+    budget: &TextBudget<'_>,
+) -> Option<Cow<'a, str>> {
     let property = scopes.iter().find_map(|fields| fields.iter().find(|p| p.name == token))?;
 
     if [SHEET_NAME_FIELD, SHEET_FILE_FIELD, SHEET_REF_SUFFIX_FIELD].contains(&token) {
         return None;
     }
 
-    let value = charge(budget, unescape(&property.value))?;
+    let _loan = budget.all().lend_for_text(&property.value).ok()?;
+    let value = budget.charge(unescape_within(&property.value, budget.all()))?;
 
     if value.contains("${") && depth < MAX_DEPTH {
         let depth = depth + 1;
         let expanded =
             expand_text_vars(&value, depth, &|token| suffix_field(scopes, token, depth, budget));
-        charge(budget, expanded)
+        budget.charge(expanded.into())
     } else {
         Some(value)
     }

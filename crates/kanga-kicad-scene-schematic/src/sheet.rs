@@ -1,14 +1,10 @@
 //! The boxes that stand for other sheets.
 
 use {
-    crate::{
-        Drawing, SchematicLayer, SheetPart, at,
-        text::{measured_style, with_name},
-    },
-    kanga_kicad_common::{Property, SchCoord},
-    kanga_kicad_scene_shape::{Canvas, corners, is_vertical, paint, polyline, text_bounds},
+    crate::{Drawing, SchematicLayer, SheetPart, at, text::measured_style},
+    kanga_kicad_common::{Budget, Property, SchCoord},
+    kanga_kicad_scene_shape::{corners, is_vertical, paint, polyline, text_bounds},
     kanga_kicad_schematic::{SHEET_FILE_FIELD, SHEET_NAME_FIELD, Sheet, SheetSide},
-    kanga_kicad_symbol::unescape,
     kanga_scene::{Bounds, Geometry, ItemId, Paint, Shape, Stroke},
 };
 
@@ -31,7 +27,7 @@ impl Drawing<'_> {
         let outline = [[left, top], [right, top], [right, bottom], [left, bottom]];
         let outline = polyline(&outline, true);
 
-        let mut canvas = Canvas::default();
+        let mut canvas = self.canvas();
         if let Paint::Color(color) = paint(sheet.background_color)
             && color.a > 0
         {
@@ -58,7 +54,7 @@ impl Drawing<'_> {
                 SheetSide::Top => start[1],
                 SheetSide::Bottom => start[1] + size[1],
             };
-            let text = self.child_text(child, &unescape(&pin.name));
+            let text = self.child_text(child, &self.unescape(&pin.name));
             let area = self.sheet_pin(pin, sheet.uuid, text, edge as i64, not_fitted);
             whole = whole.union(area);
         }
@@ -70,13 +66,13 @@ impl Drawing<'_> {
                 _ => SchematicLayer::SheetField,
             };
             let text = match child {
-                Some(child) => self.text().shown_sheet_field(child, &field.name),
-                None => unescape(&field.value),
+                Some(child) => self.text().shown_sheet_field(child, &field.name).into(),
+                None => self.unescape(&field.value),
             };
-            let text = with_name(field, text);
+            let text = self.with_name(field, text);
             self.field(sheet.uuid, (index, field), layer, &text, [0; 2], not_fitted);
             if !field.hidden {
-                whole = whole.union(field_bounds(field, &text));
+                whole = whole.union(field_bounds(field, &text, self.design.budget()));
             }
         }
 
@@ -93,8 +89,8 @@ impl Drawing<'_> {
 }
 
 /// The area a field covers that is not part of a symbol.
-fn field_bounds(field: &Property, text: &str) -> Bounds {
-    let area = text_bounds(text, &measured_style(field), is_vertical(field.angle));
+fn field_bounds(field: &Property, text: &str, budget: &Budget) -> Bounds {
+    let area = text_bounds(text, &measured_style(field), is_vertical(field.angle), budget);
     let (x, y) = (field.position.x.to_i64(), field.position.y.to_i64());
     Bounds {
         left: area.left + x,

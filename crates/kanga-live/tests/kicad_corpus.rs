@@ -36,7 +36,7 @@ fn load(path: &Path) -> Option<Project> {
 /// each of its files leads to the right scenes. Gives the number of sheets that changed.
 fn check(path: &Path) -> usize {
     let Some(mut project) = load(path) else { return 0 };
-    let view = |project: &Project| View::new(project, &DesignOptions::default());
+    let view = |project: &Project| View::new(project, &DesignOptions::default()).unwrap();
     let first = LiveProject::new(Uuid([1; 16]), view(&project));
     let again = load(path).map(|project| view(&project)).unwrap();
     assert!(first.updated(again).is_none(), "{} changes by itself", path.display());

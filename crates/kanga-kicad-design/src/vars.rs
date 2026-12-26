@@ -7,14 +7,14 @@ use {
         Attributes, Design,
         sheet::sheet_attributes,
         symbol::{field_text, symbol_attributes, unit_name, variant_lib_symbol},
-        text::{MAX_EXPANSION, charge, expand_text_vars, finalize, resolve_text_vars},
+        text::{TextBudget, expand_text_vars, finalize, resolve_text_vars},
     },
-    kanga_kicad_common::{TitleBlock, Uuid},
+    kanga_kicad_common::{Budget, Loan, OverBudget, TitleBlock, Uuid},
     kanga_kicad_schematic::{
         PlacedPin, SHEET_FILE_FIELD, SHEET_NAME_FIELD, SHEET_REF_SUFFIX_FIELD, Variant,
     },
-    kanga_kicad_symbol::{Pin, Symbol, unescape},
-    std::cell::Cell,
+    kanga_kicad_symbol::{Pin, Symbol, unescape_within},
+    std::borrow::Cow,
 };
 
 /// Field names that simulation models use; a symbol without them reads them as empty.
@@ -82,30 +82,31 @@ pub enum Nets<'a> {
 pub struct DesignText<'a> {
     design: &'a Design<'a>,
     nets: Nets<'a>,
+    budget: &'a Budget,
 }
 
-impl DesignText<'_> {
+impl<'a> DesignText<'a> {
     /// The text of the symbol use's field `name` as KiCad shows it (KiCad's
     /// `SCH_FIELD::GetShownText`), with text variables resolved, or `None` if the symbol has no
     /// such field. `Reference` is the [reference with the unit](crate::DesignSymbol::unit_reference).
     pub fn shown_field(&self, symbol: usize, name: &str) -> Option<String> {
         let use_ = self.design.symbols.get(symbol)?;
         let index = use_.symbol.properties.iter().position(|p| p.name == name)?;
-        let run = Run::new(self.nets);
+        let run = self.run();
         let variant = self.design.variant();
-        Some(finalize(self.design.symbol_field_shown(&run, symbol, index, variant, 0)))
+        Some(self.finish(self.design.symbol_field_shown(&run, symbol, index, variant, 0)))
     }
 
     /// `text` with the text variables in it resolved for the symbol use `symbol`, as in one of
     /// its fields.
     pub fn resolve_symbol_text(&self, symbol: usize, text: &str) -> String {
         if symbol >= self.design.symbols.len() {
-            return text.to_owned();
+            return self.keep(text.into());
         }
 
-        let run = Run::new(self.nets);
+        let run = self.run();
         let variant = self.design.variant();
-        finalize(resolve_text_vars(text, 0, &run.budget, &|token, depth| {
+        self.finish(resolve_text_vars(text.into(), 0, &run.budget, &|token, depth| {
             self.design.symbol_var(&run, symbol, variant, token, depth + 1)
         }))
     }
@@ -119,18 +120,21 @@ impl DesignText<'_> {
     /// Like [`resolve_sheet_text`](Self::resolve_sheet_text), for text of something with
     /// variables of its own, such as a label. `variables` gives their values, and comes before the
     /// sheet's.
-    pub fn resolve_sheet_text_with(
+    pub fn resolve_sheet_text_with<'v>(
         &self,
         sheet: usize,
         text: &str,
-        variables: impl Fn(&str) -> Option<String>,
-    ) -> String {
+        variables: impl Fn(&str) -> Option<Cow<'v, str>>,
+    ) -> String
+    where
+        'a: 'v,
+    {
         if sheet >= self.design.sheets.len() {
-            return text.to_owned();
+            return self.keep(text.into());
         }
 
-        let run = Run::new(self.nets);
-        finalize(resolve_text_vars(text, 0, &run.budget, &|token, depth| {
+        let run = self.run();
+        self.finish(resolve_text_vars(text.into(), 0, &run.budget, &|token, depth| {
             variables(token).or_else(|| self.design.sheet_var(&run, sheet, token, depth + 1))
         }))
     }
@@ -141,39 +145,67 @@ impl DesignText<'_> {
         if sheet >= self.design.sheets.len() {
             return String::new();
         }
-        finalize(self.design.sheet_field_shown(&Run::new(self.nets), sheet, name, 0))
+        self.finish(self.design.sheet_field_shown(&self.run(), sheet, name, 0))
+    }
+
+    /// Text as it is shown, or nothing if there is not enough memory for it. Whoever gets it keeps
+    /// it for as long as they like, so it is charged. It has no room for more than that.
+    fn finish(&self, text: Cow<'_, str>) -> String {
+        self.keep(finalize(text, self.budget))
+    }
+
+    fn keep(&self, text: Cow<'_, str>) -> String {
+        if self.budget.spend(text.len()).is_ok() { text.into_owned() } else { String::new() }
+    }
+
+    fn run(&self) -> Run<'a> {
+        Run { budget: TextBudget::new(self.budget), nets: self.nets }
     }
 }
 
 impl Design<'_> {
     /// Resolves text variables in the design's text, with what is known of its nets.
+    ///
+    /// The text counts toward the design's [budget](Self::budget). Once that is exceeded, variables
+    /// are left as written, or there is no text.
     pub fn text<'a>(&'a self, nets: Nets<'a>) -> DesignText<'a> {
-        DesignText { design: self, nets }
+        DesignText { design: self, nets, budget: &self.budget }
     }
 
-    /// [`DesignText::shown_field`] without the design's nets.
+    /// Resolves text for files, which does not count toward the design's budget. How much one piece
+    /// of text can expand to is still limited.
+    fn text_for_files<'a>(&'a self, budget: &'a Budget) -> DesignText<'a> {
+        DesignText { design: self, nets: Nets::Unknown, budget }
+    }
+
+    /// [`DesignText::shown_field`] without the design's nets, and without counting toward its
+    /// [budget](Self::budget).
     pub fn shown_field(&self, symbol: usize, name: &str) -> Option<String> {
-        self.text(Nets::Unknown).shown_field(symbol, name)
+        self.text_for_files(&Budget::unlimited()).shown_field(symbol, name)
     }
 
-    /// [`DesignText::resolve_symbol_text`] without the design's nets.
+    /// [`DesignText::resolve_symbol_text`] without the design's nets, and without counting toward
+    /// its [budget](Self::budget).
     pub fn resolve_symbol_text(&self, symbol: usize, text: &str) -> String {
-        self.text(Nets::Unknown).resolve_symbol_text(symbol, text)
+        self.text_for_files(&Budget::unlimited()).resolve_symbol_text(symbol, text)
     }
 
-    /// [`DesignText::resolve_sheet_text`] without the design's nets.
+    /// [`DesignText::resolve_sheet_text`] without the design's nets, and without counting toward its
+    /// [budget](Self::budget).
     pub fn resolve_sheet_text(&self, sheet: usize, text: &str) -> String {
-        self.text(Nets::Unknown).resolve_sheet_text(sheet, text)
+        self.text_for_files(&Budget::unlimited()).resolve_sheet_text(sheet, text)
     }
 
     /// `text` with the project's text variables in it resolved, as KiCad's `ExpandTextVars` with
     /// only a project does (for title blocks in netlists, for example): the project's own
     /// variables, `${PROJECTNAME}`, and the current date and time when the
-    /// [options](crate::DesignOptions) give them. Other variables are left as written.
+    /// [options](crate::DesignOptions) give them. Other variables are left as written. This does not
+    /// count toward the design's [budget](Self::budget).
     pub fn resolve_project_text(&self, text: &str) -> String {
-        let budget = Cell::new(MAX_EXPANSION);
+        let budget = Budget::unlimited();
+        let budget = TextBudget::new(&budget);
         expand_text_vars(text, 0, &|token| {
-            self.project_var(token).and_then(|value| charge(&budget, value))
+            self.project_var(token).and_then(|value| budget.charge(value))
         })
     }
 
@@ -181,7 +213,7 @@ impl Design<'_> {
     /// `SCH_SYMBOL::SubReference`): `A` for unit 1 by default.
     pub fn unit_name(&self, symbol: usize) -> String {
         self.symbols.get(symbol).map_or_else(String::new, |use_| {
-            unit_name(use_.lib_symbol, use_.unit, &self.unit_naming, true)
+            unit_name(use_.lib_symbol, use_.unit, &self.unit_naming, true).concat()
         })
     }
 
@@ -189,21 +221,24 @@ impl Design<'_> {
     /// with the project's separator before it if `with_separator` is set.
     pub fn unit_name_of(&self, symbol: usize, unit: i32, with_separator: bool) -> String {
         self.symbols.get(symbol).map_or_else(String::new, |use_| {
-            unit_name(use_.lib_symbol, unit, &self.unit_naming, with_separator)
+            unit_name(use_.lib_symbol, unit, &self.unit_naming, with_separator).concat()
         })
     }
 
     /// The names of the project's template fields (`schematic.drawing.field_names`): fields
     /// symbols are expected to have, which read as empty where a symbol lacks them.
     pub fn template_field_names(&self) -> Vec<String> {
+        self.template_names().map(str::to_owned).collect()
+    }
+
+    fn template_names(&self) -> impl Iterator<Item = &str> {
         let names = self.project.file.json.pointer(&["schematic", "drawing", "field_names"]);
 
         names
             .and_then(|names| names.as_array())
             .into_iter()
             .flatten()
-            .filter_map(|entry| entry.get("name")?.as_str().map(str::to_owned))
-            .collect()
+            .filter_map(|entry| entry.get("name")?.as_str())
     }
 
     /// The symbol use's attributes in `variant`, with those of its sheets.
@@ -254,8 +289,14 @@ impl Design<'_> {
         variant.and_then(|name| use_.instance?.variants.get(name))
     }
 
-    /// The definition `variant` replaces the symbol use's with, if any.
-    fn replacement(&self, symbol: usize, variant: Option<&str>) -> Option<&Symbol> {
+    /// The definition `variant` replaces the symbol use's with, if any. There is none if `budget`
+    /// is not enough to find it.
+    fn replacement(
+        &self,
+        symbol: usize,
+        variant: Option<&str>,
+        budget: &Budget,
+    ) -> Option<&Symbol> {
         let use_ = self.symbols.get(symbol)?;
 
         if variant == self.variant() {
@@ -268,73 +309,62 @@ impl Design<'_> {
             use_.symbol,
             use_.lib_symbol,
             self.variant_data(symbol, variant),
+            budget,
         )
+        .ok()?
     }
 
     /// A field's text, resolved (KiCad's `SCH_FIELD::GetShownText` on a symbol).
-    fn symbol_field_shown(
-        &self,
-        run: &Run<'_>,
+    fn symbol_field_shown<'r>(
+        &'r self,
+        run: &Run<'r>,
         symbol: usize,
         index: usize,
         variant: Option<&str>,
         depth: usize,
-    ) -> String {
+    ) -> Cow<'r, str> {
         let use_ = &self.symbols[symbol];
-        let Some(property) = use_.symbol.properties.get(index) else { return String::new() };
+        let Some(property) = use_.symbol.properties.get(index) else { return "".into() };
         let data = self.variant_data(symbol, variant);
+        let replacement = self.replacement(symbol, variant, run.budget.all());
 
         // The field's own text is unescaped; a variant's is used as written.
         let text = if property.name == "Reference" {
-            use_.unit_reference.clone()
+            use_.unit_reference.as_str().into()
         } else if data.is_some_and(|data| data.fields.contains_key(&property.name))
-            || self.replacement(symbol, variant).is_some_and(|replacement| {
+            || replacement.is_some_and(|replacement| {
                 replacement.property(&property.name).is_some_and(|f| !f.value.is_empty())
             })
         {
-            field_text(property, &use_.base_reference, data, self.replacement(symbol, variant))
+            field_text(property, &use_.base_reference, data, replacement).into()
         } else {
-            unescape(&property.value)
+            unescape_within(&property.value, run.budget.all())
         };
 
-        if !text.contains("${") && !text.contains("@{") {
-            return text;
-        }
-
-        resolve_text_vars(&text, depth, &run.budget, &|token, depth| {
+        resolve_text_vars(text, depth, &run.budget, &|token, depth| {
             self.symbol_var(run, symbol, variant, token, depth + 1)
         })
     }
 
-    /// A field's text in `variant` as written, by name (KiCad's `GetFieldText`).
-    fn symbol_field_text(&self, symbol: usize, name: &str, variant: Option<&str>) -> String {
-        let use_ = &self.symbols[symbol];
-        let Some(property) = use_.symbol.property(name) else { return String::new() };
-        field_text(
-            property,
-            &use_.base_reference,
-            self.variant_data(symbol, variant),
-            self.replacement(symbol, variant),
-        )
-    }
-
     /// KiCad's `SCH_SYMBOL::ResolveTextVar`.
-    fn symbol_var(
-        &self,
-        run: &Run<'_>,
+    fn symbol_var<'r>(
+        &'r self,
+        run: &Run<'r>,
         symbol: usize,
         variant: Option<&str>,
         token: &str,
         depth: usize,
-    ) -> Option<String> {
+    ) -> Option<Cow<'r, str>> {
         let use_ = &self.symbols[symbol];
 
         let is_result = is_operating_point(token);
         if is_result || NET_FUNCTIONS.iter().any(|f| token.starts_with(f)) {
             match run.nets {
                 Nets::Unknown => return None,
-                Nets::Pending => return Some(String::new()),
-                Nets::Known(_) if is_result => return Some(self.missing_result(symbol, token)),
+                Nets::Pending => return Some("".into()),
+                Nets::Known(_) if is_result => {
+                    return Some(self.missing_result(run, symbol, token).into());
+                }
                 Nets::Known(_) => {}
             }
         }
@@ -346,15 +376,16 @@ impl Design<'_> {
         for (index, property) in use_.symbol.properties.iter().enumerate() {
             // A field whose text is only a reference to itself stops resolution of any token,
             // leaving the token's name: KiCad checks this before comparing names.
-            let own: String = property.value.chars().filter(|c| *c != ' ').collect();
+            let own = property.value.bytes().filter(|byte| *byte != b' ');
+            let reference = b"${".iter().chain(property.name.as_bytes()).chain(b"}");
 
-            if own.eq_ignore_ascii_case(&format!("${{{}}}", property.name)) {
-                return Some(token.to_owned());
+            if own.map(|byte| byte.to_ascii_lowercase()).eq(reference.map(u8::to_ascii_lowercase)) {
+                return Some(token.to_owned().into());
             }
 
             if token.eq_ignore_ascii_case(&property.name) {
                 return Some(if property.name == "Reference" {
-                    use_.unit_reference.clone()
+                    use_.unit_reference.as_str().into()
                 } else {
                     self.symbol_field_shown(run, symbol, index, variant, depth + 1)
                 });
@@ -362,19 +393,18 @@ impl Design<'_> {
         }
 
         if SIM_FIELDS.contains(&token) {
-            return Some(String::new());
+            return Some("".into());
         }
 
-        if self
-            .template_field_names()
-            .iter()
-            .any(|name| token == name || token == name.to_uppercase())
-        {
-            return Some(String::new());
+        let is_in_uppercase =
+            |name: &str| token.chars().eq(name.chars().flat_map(char::to_uppercase));
+
+        if self.template_names().any(|name| token == name || is_in_uppercase(name)) {
+            return Some("".into());
         }
 
-        let flag = |on: bool, text: &str| Some(if on { text.to_owned() } else { String::new() });
-        let lib_id = &use_.symbol.lib_id;
+        let flag = |on: bool, text: &'static str| Some(if on { text } else { "" }.into());
+        let lib_id = use_.symbol.lib_id.as_str();
 
         match token {
             "FOOTPRINT_LIBRARY" | "FOOTPRINT_NAME" => {
@@ -388,24 +418,27 @@ impl Design<'_> {
                 let mut parts = footprint.split(':').filter(|_| !footprint.is_empty());
                 let library = parts.next().unwrap_or_default();
                 let name = parts.next().unwrap_or_default();
-                return Some(if token == "FOOTPRINT_LIBRARY" { library } else { name }.to_owned());
+                let part = if token == "FOOTPRINT_LIBRARY" { library } else { name };
+                return Some(run.budget.join([part]).into());
             }
-            "UNIT" => return Some(unit_name(use_.lib_symbol, use_.unit, &self.unit_naming, true)),
-            "SHORT_REFERENCE" => return Some(use_.reference.clone()),
+            "UNIT" => {
+                let name = unit_name(use_.lib_symbol, use_.unit, &self.unit_naming, true);
+                return Some(run.budget.join(name.iter().map(Cow::as_ref)).into());
+            }
+            "SHORT_REFERENCE" => return Some(use_.reference.as_str().into()),
             "SYMBOL_LIBRARY" => {
-                return Some(lib_id.split_once(':').map_or("", |(lib, _)| lib).to_owned());
+                return Some(lib_id.split_once(':').map_or("", |(lib, _)| lib).into());
             }
             "SYMBOL_NAME" => {
-                return Some(lib_id.split_once(':').map_or(lib_id.as_str(), |(_, n)| n).to_owned());
+                return Some(lib_id.split_once(':').map_or(lib_id, |(_, name)| name).into());
             }
             "SYMBOL_DESCRIPTION" => {
                 let description = use_.lib_symbol.and_then(Symbol::description);
-                return Some(description.map(unescape).unwrap_or_default());
+                return Some(unescape_within(description.unwrap_or_default(), run.budget.all()));
             }
             "SYMBOL_KEYWORDS" => {
-                return Some(
-                    use_.lib_symbol.map(|lib| unescape(&lib.keywords)).unwrap_or_default(),
-                );
+                let keywords = use_.lib_symbol.map(|lib| lib.keywords.as_str());
+                return Some(unescape_within(keywords.unwrap_or_default(), run.budget.all()));
             }
             "SYMBOL_IS_POWER" => return flag(use_.is_power(), "Power Symbol"),
             "SYMBOL_IS_LOCAL_POWER" => {
@@ -448,15 +481,15 @@ impl Design<'_> {
     /// of a pin that its simulation model does not have.
     ///
     /// Models are not read, so all pins of a symbol that has one are taken to be in it.
-    fn missing_result(&self, symbol: usize, token: &str) -> String {
+    fn missing_result(&self, run: &Run<'_>, symbol: usize, token: &str) -> &'static str {
         let use_ = &self.symbols[symbol];
         let pin = token.strip_prefix("OP:").map(|rest| rest.split('.').next().unwrap_or_default());
-        let Some(pin) = pin.map(str::to_lowercase).filter(|pin| !pin.is_empty() && pin != "power")
+        let Some(pin) = pin.filter(|pin| !pin.is_empty() && !is_same_in_lowercase(pin, "power"))
         else {
-            return "--".to_owned();
+            return "--";
         };
 
-        let pins = self.shown_pins(symbol);
+        let Ok((pins, _loan)) = self.shown_pins(run, symbol) else { return "" };
         let is_set = |name| use_.symbol.property(name).is_some_and(|field| !field.value.is_empty());
         let prefix = use_.reference.chars().next().unwrap_or_default();
         // Two-pin parts with these references have a model made from their value.
@@ -464,43 +497,62 @@ impl Design<'_> {
             || (pins.len() == 2 && "RLCVI".contains(prefix) && is_set("Value"));
         let found = pins.iter().any(|placed| {
             let name = placed.alternate.unwrap_or(&placed.pin.name);
-            name.to_lowercase() == pin || placed.pin.number.to_lowercase() == pin
+            is_same_in_lowercase(name, pin) || is_same_in_lowercase(&placed.pin.number, pin)
         });
-        if has_model && found { "--" } else { "?" }.to_owned()
+        if has_model && found { "--" } else { "?" }
     }
 
-    /// The pins of a symbol use's unit and body style.
-    fn shown_pins(&self, symbol: usize) -> Vec<PlacedPin<'_>> {
+    /// The pins of a symbol use's unit and body style, and the loan of what they take.
+    fn shown_pins<'r>(
+        &'r self,
+        run: &Run<'r>,
+        symbol: usize,
+    ) -> Result<(Vec<PlacedPin<'r>>, Option<Loan<'r>>), OverBudget> {
         let use_ = &self.symbols[symbol];
         let unit = u32::try_from(use_.unit).unwrap_or(0);
         let body_style = u32::try_from(use_.symbol.body_style).unwrap_or(0);
-        let pins = use_.lib_symbol.map(|lib| use_.symbol.placed_pins(lib)).unwrap_or_default();
-        pins.into_iter().filter(|pin| pin.part.is_part_of(unit, body_style)).collect()
+        let Some(lib) = use_.lib_symbol else { return Ok((Vec::new(), None)) };
+        let (mut pins, loan) = use_.placed_pins(lib, run.budget.all())?;
+        pins.retain(|pin| pin.part.is_part_of(unit, body_style));
+        Ok((pins, Some(loan)))
     }
 
     /// What `NET_NAME(n)`, `SHORT_NET_NAME(n)`, or `NET_CLASS(n)` gives for a pin of a symbol use,
     /// which is empty if the pin is not on a net.
-    fn net_function(&self, run: &Run<'_>, symbol: usize, number: &str, token: &str) -> String {
-        let Nets::Known(nets) = run.nets else { return String::new() };
+    fn net_function<'r>(
+        &'r self,
+        run: &Run<'r>,
+        symbol: usize,
+        number: &str,
+        token: &str,
+    ) -> &'r str {
+        let Nets::Known(nets) = run.nets else { return "" };
         let sheet = self.symbols[symbol].sheet;
-        let pin = self.shown_pins(symbol).into_iter().find(|pin| pin.pin.number == number);
-        let Some(pin) = pin else { return String::new() };
+        let Ok((pins, _loan)) = self.shown_pins(run, symbol) else { return "" };
+        let Some(pin) = pins.iter().find(|pin| pin.pin.number == number) else { return "" };
 
         if token.starts_with("SHORT_NET_NAME(") {
+            const UNCONNECTED: &str = "unconnected";
             let name = nets.short_net_name(sheet, pin.uuid).unwrap_or_default();
-            if name.to_lowercase().starts_with("unconnected") { "NC" } else { name }.to_owned()
+            let start = name.char_indices().nth(UNCONNECTED.len()).map_or(name.len(), |(at, _)| at);
+            if is_same_in_lowercase(&name[..start], UNCONNECTED) { "NC" } else { name }
         } else {
             let name = if token.starts_with("NET_CLASS(") {
                 nets.net_class(sheet, pin.uuid)
             } else {
                 nets.net_name(sheet, pin.uuid)
             };
-            name.unwrap_or_default().to_owned()
+            name.unwrap_or_default()
         }
     }
 
     /// The functions of a pin number, in [`PIN_FUNCTIONS`].
-    fn pin_function(&self, run: &Run<'_>, symbol: usize, token: &str) -> Option<String> {
+    fn pin_function<'r>(
+        &'r self,
+        run: &Run<'r>,
+        symbol: usize,
+        token: &str,
+    ) -> Option<Cow<'r, str>> {
         let use_ = &self.symbols[symbol];
         let number = token.split_once('(').map_or("", |(_, rest)| rest);
         let number = number.rsplit_once(')').map_or(number, |(inside, _)| inside);
@@ -511,26 +563,26 @@ impl Design<'_> {
                 unit.items.iter().filter_map(|item| item.as_pin()).map(move |pin| (unit, pin))
             })
         };
-        let alternates = |pin: &Pin| pin.alternates.keys().cloned().collect::<Vec<_>>().join(", ");
+        let alternates = |pin: &Pin| {
+            let names = pin.alternates.keys().enumerate();
+            run.budget.join(names.flat_map(|(i, name)| [if i > 0 { ", " } else { "" }, name]))
+        };
 
         if ["REFERENCE(", "SHORT_REFERENCE(", "UNIT("].iter().any(|f| token.starts_with(f)) {
             let (unit, _) = all_pins().find(|(_, pin)| pin.number == number)?;
             let unit = i32::try_from(unit.unit).unwrap_or(0);
 
-            return Some(if token.starts_with("REFERENCE(") {
-                if unit == 0 {
-                    use_.reference.clone()
-                } else {
-                    let suffix = &self.sheets[use_.sheet].ref_suffix;
-                    let name = unit_name(use_.lib_symbol, unit, &self.unit_naming, false);
-                    format!("{}{name}{suffix}", use_.base_reference)
-                }
-            } else if token.starts_with("SHORT_REFERENCE(") {
-                use_.reference.clone()
+            let [_, name] = unit_name(use_.lib_symbol, unit, &self.unit_naming, false);
+
+            return Some(if token.starts_with("REFERENCE(") && unit != 0 {
+                let suffix = &self.sheets[use_.sheet].ref_suffix;
+                run.budget.join([&use_.base_reference, &*name, suffix]).into()
+            } else if !token.starts_with("UNIT(") {
+                use_.reference.as_str().into()
             } else if unit == 0 {
-                String::new()
+                "".into()
             } else {
-                unit_name(use_.lib_symbol, unit, &self.unit_naming, false)
+                name
             });
         }
 
@@ -541,26 +593,26 @@ impl Design<'_> {
 
         if let Some((_, pin)) = all_pins().find(|(unit, pin)| shown(unit) && pin.number == number) {
             if is_net {
-                return Some(self.net_function(run, symbol, number, token));
+                return Some(self.net_function(run, symbol, number, token).into());
             }
 
             return Some(if token.starts_with("PIN_NAME(") {
-                selected_alternate(use_.symbol, &pin.number).unwrap_or_else(|| pin.name.clone())
+                use_.symbol.alternate_of(&pin.number).unwrap_or(&pin.name).into()
             } else if token.starts_with("PIN_BASE_NAME(") {
-                pin.name.clone()
+                pin.name.as_str().into()
             } else {
-                alternates(pin)
+                alternates(pin).into()
             });
         }
 
         let Some((unit, pin)) = all_pins().find(|(_, pin)| pin.number == number) else {
-            return Some(format!("<Unresolved: pin {number}>"));
+            return Some(run.budget.join(["<Unresolved: pin ", number, ">"]).into());
         };
 
         if token.starts_with("PIN_BASE_NAME(") {
-            return Some(pin.name.clone());
+            return Some(pin.name.as_str().into());
         } else if token.starts_with("PIN_ALT_LIST(") {
-            return Some(alternates(pin));
+            return Some(alternates(pin).into());
         }
 
         // Another unit's pin: find where that unit is placed.
@@ -571,22 +623,26 @@ impl Design<'_> {
             .position(|other| other.reference == use_.reference && other.unit == unit);
 
         let Some(placed) = placed else {
-            let name = unit_name(use_.lib_symbol, unit, &self.unit_naming, false);
-            return Some(format!("<Unit {name} not placed>"));
+            let [_, name] = unit_name(use_.lib_symbol, unit, &self.unit_naming, false);
+            return Some(run.budget.join(["<Unit ", &*name, " not placed>"]).into());
         };
 
         if is_net {
-            return Some(self.net_function(run, placed, number, token));
+            return Some(self.net_function(run, placed, number, token).into());
         }
 
-        Some(
-            selected_alternate(self.symbols[placed].symbol, &pin.number)
-                .unwrap_or_else(|| pin.name.clone()),
-        )
+        let placed = self.symbols[placed].symbol;
+        Some(placed.alternate_of(&pin.number).unwrap_or(&pin.name).into())
     }
 
     /// KiCad's `SCH_SHEET::ResolveTextVar`, for the sheet use `sheet`.
-    fn sheet_var(&self, run: &Run<'_>, sheet: usize, token: &str, depth: usize) -> Option<String> {
+    fn sheet_var<'r>(
+        &'r self,
+        run: &Run<'r>,
+        sheet: usize,
+        token: &str,
+        depth: usize,
+    ) -> Option<Cow<'r, str>> {
         let use_ = self.sheets.get(sheet)?;
 
         if token.contains(':') {
@@ -607,8 +663,8 @@ impl Design<'_> {
                     }
                 }
             }
-            None if token == "SHEETNAME" => return Some(use_.path.name.clone()),
-            None if token == "SHEETFILE" => return Some(use_.path.file.clone()),
+            None if token == "SHEETNAME" => return Some(use_.path.name.as_str().into()),
+            None if token == "SHEETFILE" => return Some(use_.path.file.as_str().into()),
             None => {}
         }
 
@@ -618,12 +674,12 @@ impl Design<'_> {
             return Some(value);
         }
 
-        let flag = |on: bool, text: &str| Some(if on { text.to_owned() } else { String::new() });
+        let flag = |on: bool, text: &'static str| Some(if on { text } else { "" }.into());
 
         match token {
-            "#" => return Some(use_.path.page.clone()),
-            "##" => return Some(self.sheets.len().to_string()),
-            "SHEETPATH" => return Some(self.sheet_path_text(run, sheet, depth + 1)),
+            "#" => return Some(use_.path.page.as_str().into()),
+            "##" => return Some(self.sheets.len().to_string().into()),
+            "SHEETPATH" => return Some(self.sheet_path_text(run, sheet, depth + 1).into()),
             "EXCLUDE_FROM_BOM" => {
                 return flag(use_.attributes.exclude_from_bom, "Excluded from BOM");
             }
@@ -644,24 +700,29 @@ impl Design<'_> {
     }
 
     /// A sheet box's field, resolved (KiCad's `SCH_FIELD::GetShownText` on a sheet).
-    fn sheet_field_shown(&self, run: &Run<'_>, sheet: usize, name: &str, depth: usize) -> String {
+    fn sheet_field_shown<'r>(
+        &'r self,
+        run: &Run<'r>,
+        sheet: usize,
+        name: &str,
+        depth: usize,
+    ) -> Cow<'r, str> {
         let use_ = &self.sheets[sheet];
         let Some(property) = use_.sheet.and_then(|b| b.properties.iter().find(|p| p.name == name))
         else {
-            return String::new();
+            return "".into();
         };
 
         // The variant's text is used as written; the field's own is unescaped.
         let overridden = (name != SHEET_REF_SUFFIX_FIELD)
             .then(|| self.variant().and_then(|v| use_.instance?.variants.get(v)?.fields.get(name)))
             .flatten();
-        let text = overridden.cloned().unwrap_or_else(|| unescape(&property.value));
+        let text = overridden.map_or_else(
+            || unescape_within(&property.value, run.budget.all()),
+            |text| text.as_str().into(),
+        );
 
-        if !text.contains("${") && !text.contains("@{") {
-            return text;
-        }
-
-        resolve_text_vars(&text, depth, &run.budget, &|token, depth| {
+        resolve_text_vars(text, depth, &run.budget, &|token, depth| {
             self.sheet_var(run, sheet, token, depth + 1)
         })
     }
@@ -680,43 +741,47 @@ impl Design<'_> {
         }
 
         chain.reverse();
-        let mut text = String::from("/");
+        let mut names: Vec<Cow<'_, str>> = Vec::with_capacity(chain.len());
 
         for (position, &index) in chain.iter().enumerate() {
-            let use_ = &self.sheets[index];
-
-            if position == 0 {
-                if self.project.top_level.len() > 1 {
-                    text.push_str(&use_.path.name);
-                    text.push('/');
+            if position > 0 {
+                // KiCad shows the name (`FOR_GUI`), removing escapes, so an escaped reference in a
+                // sheet name is expanded by the next pass over the text using the path.
+                let budget = run.budget.all();
+                let name = self.sheet_field_shown(run, index, SHEET_NAME_FIELD, depth);
+                let name = finalize(name, budget);
+                // These are kept until all are known.
+                if budget.spend(name.len()).is_err() {
+                    return String::new();
                 }
-
-                continue;
+                names.push(name);
+            } else if self.project.top_level.len() > 1 {
+                names.push(self.sheets[index].path.name.as_str().into());
             }
-
-            // KiCad shows the name (`FOR_GUI`), removing escapes, so an escaped reference in a
-            // sheet name is expanded by the next pass over the text using the path.
-            text.push_str(&finalize(self.sheet_field_shown(run, index, SHEET_NAME_FIELD, depth)));
-            text.push('/');
         }
 
-        text
+        run.budget.join(["/"].into_iter().chain(names.iter().flat_map(|name| [&**name, "/"])))
     }
 
     /// KiCad's `SCHEMATIC::ResolveTextVar`, for the top-level sheet use `sheet`.
-    fn schematic_var(&self, run: &Run<'_>, sheet: usize, token: &str) -> Option<String> {
+    fn schematic_var<'r>(
+        &'r self,
+        run: &Run<'r>,
+        sheet: usize,
+        token: &str,
+    ) -> Option<Cow<'r, str>> {
         let use_ = self.sheets.get(sheet)?;
         let root_file = self.project.top_level.first().map(String::as_str).unwrap_or_default();
 
         match token {
-            "#" => return Some(use_.path.page.clone()),
-            "##" => return Some(self.sheets.len().to_string()),
-            "SHEETPATH" => return Some(self.sheet_path_text(run, sheet, 0)),
-            "SHEETNAME" => return Some(use_.path.name.clone()),
-            "FILENAME" => return Some(root_file.rsplit('/').next().unwrap_or_default().to_owned()),
-            "FILEPATH" => return Some(root_file.to_owned()),
-            "PROJECTNAME" => return Some(self.project.name.clone()),
-            "VARIANTNAME" | "VARIANT" => return Some(self.variant.clone().unwrap_or_default()),
+            "#" => return Some(use_.path.page.as_str().into()),
+            "##" => return Some(self.sheets.len().to_string().into()),
+            "SHEETPATH" => return Some(self.sheet_path_text(run, sheet, 0).into()),
+            "SHEETNAME" => return Some(use_.path.name.as_str().into()),
+            "FILENAME" => return Some(root_file.rsplit('/').next().unwrap_or_default().into()),
+            "FILEPATH" => return Some(root_file.into()),
+            "PROJECTNAME" => return Some(self.project.name.as_str().into()),
+            "VARIANTNAME" | "VARIANT" => return Some(self.variant().unwrap_or_default().into()),
             _ => {}
         }
 
@@ -731,43 +796,46 @@ impl Design<'_> {
 
     /// KiCad's `TITLE_BLOCK::TextVarResolver`: the title block's entries, with the project's
     /// variables in them expanded (each charged to the run's budget).
-    fn title_block_var(
-        &self,
-        run: &Run<'_>,
+    fn title_block_var<'r>(
+        &'r self,
+        run: &Run<'r>,
         title_block: &TitleBlock,
         token: &str,
-    ) -> Option<String> {
+    ) -> Option<Cow<'r, str>> {
         let value = match token {
-            "ISSUE_DATE" => title_block.date.clone(),
-            "CURRENT_DATE" => return self.current_date.clone(),
-            "CURRENT_TIME_HH_MM_SS" => return self.current_time.clone(),
-            "REVISION" => title_block.revision.clone(),
-            "TITLE" => title_block.title.clone(),
-            "COMPANY" => title_block.company.clone(),
+            "ISSUE_DATE" => &title_block.date,
+            "CURRENT_DATE" => return self.current_date.as_deref().map(Cow::from),
+            "CURRENT_TIME_HH_MM_SS" => return self.current_time.as_deref().map(Cow::from),
+            "REVISION" => &title_block.revision,
+            "TITLE" => &title_block.title,
+            "COMPANY" => &title_block.company,
             _ => {
                 let index = token
                     .strip_prefix("COMMENT")
                     .filter(|n| n.len() == 1)
                     .and_then(|n| n.parse::<usize>().ok())
                     .filter(|n| (1..=9).contains(n))?;
-                title_block.comments.get(index - 1)?.clone()
+                title_block.comments.get(index - 1)?
             }
         };
+        let _loan = run.budget.all().lend_for_text(value).ok()?;
 
-        let value = expand_text_vars(&value, 0, &|token| {
-            self.project_var(token).and_then(|value| charge(&run.budget, value))
+        let value = expand_text_vars(value, 0, &|token| {
+            self.project_var(token).and_then(|value| run.budget.charge(value))
         });
-        (value != format!("${{{token}}}")).then_some(value)
+        let itself = value.strip_prefix("${").and_then(|rest| rest.strip_suffix('}'));
+        (itself != Some(token)).then(|| value.into())
     }
 
     /// KiCad's `PROJECT::TextVarResolver`.
-    fn project_var(&self, token: &str) -> Option<String> {
-        match token {
-            "PROJECTNAME" => Some(self.project.name.clone()),
-            "CURRENT_DATE" => self.current_date.clone(),
-            "CURRENT_TIME_HH_MM_SS" => self.current_time.clone(),
-            _ => self.text_variables.get(token).cloned(),
-        }
+    fn project_var(&self, token: &str) -> Option<Cow<'_, str>> {
+        let value = match token {
+            "PROJECTNAME" => Some(&self.project.name),
+            "CURRENT_DATE" => self.current_date.as_ref(),
+            "CURRENT_TIME_HH_MM_SS" => self.current_time.as_ref(),
+            _ => self.text_variables.get(token),
+        };
+        value.map(|value| value.as_str().into())
     }
 
     /// KiCad's `SCHEMATIC::ResolveCrossReference`: `REF:FIELD` or `REF:FIELD:VARIANT`, where
@@ -776,7 +844,7 @@ impl Design<'_> {
     /// Depth grows through each resolver as in KiCad, so a target's own nested references can
     /// run out of depth and come back unresolved, to be resolved by the referring symbol's next
     /// pass, as KiCad does.
-    fn cross_reference(&self, run: &Run<'_>, token: &str, depth: usize) -> String {
+    fn cross_reference<'r>(&'r self, run: &Run<'r>, token: &str, depth: usize) -> Cow<'r, str> {
         let (reference, remainder) = token.split_once(':').unwrap_or((token, ""));
         let (field, variant) = match remainder.split_once(':') {
             Some((field, variant)) => (field, Some(variant)),
@@ -811,7 +879,7 @@ impl Design<'_> {
             if let Some(sheet) = sheet {
                 return self.sheet_var(run, sheet, remainder, depth + 1).unwrap_or_else(|| {
                     let name = &self.sheets[sheet].path.name;
-                    format!("<Unresolved: {name}:{remainder}>")
+                    run.budget.join(["<Unresolved: ", name, ":", remainder, ">"]).into()
                 });
             }
         }
@@ -837,26 +905,29 @@ impl Design<'_> {
 
         match found {
             Some(symbol) => self.resolve_on_symbol(run, symbol, field, variant, depth),
-            None => format!("<Unresolved: {reference}>"),
+            None => run.budget.join(["<Unresolved: ", reference, ">"]).into(),
         }
     }
 
     /// Resolves `field` on the symbol use `symbol` in `variant` (none if not given), for a
     /// cross-reference.
-    fn resolve_on_symbol(
-        &self,
-        run: &Run<'_>,
+    fn resolve_on_symbol<'r>(
+        &'r self,
+        run: &Run<'r>,
         symbol: usize,
         field: &str,
         variant: Option<&str>,
         depth: usize,
-    ) -> String {
-        self.symbol_var(run, symbol, variant, field, depth + 1)
-            .unwrap_or_else(|| format!("<Unresolved: {}:{field}>", self.symbols[symbol].reference))
+    ) -> Cow<'r, str> {
+        self.symbol_var(run, symbol, variant, field, depth + 1).unwrap_or_else(|| {
+            let reference = &self.symbols[symbol].reference;
+            run.budget.join(["<Unresolved: ", reference, ":", field, ">"]).into()
+        })
     }
 
     /// The field `name`'s text as written in `variant` for a symbol use, unresolved. Used by
-    /// bills of materials, which resolve it themselves.
+    /// bills of materials, which resolve it themselves. This does not count toward the design's
+    /// [budget](Self::budget).
     pub fn field_text_in(
         &self,
         symbol: usize,
@@ -864,8 +935,10 @@ impl Design<'_> {
         variant: Option<&str>,
     ) -> Option<String> {
         let use_ = self.symbols.get(symbol)?;
-        use_.symbol.property(name)?;
-        Some(self.symbol_field_text(symbol, name, variant))
+        let property = use_.symbol.property(name)?;
+        let data = self.variant_data(symbol, variant);
+        let replacement = self.replacement(symbol, variant, &Budget::unlimited());
+        Some(field_text(property, &use_.base_reference, data, replacement).to_owned())
     }
 }
 
@@ -875,12 +948,10 @@ fn parent_of<'s>(sheet: &'s crate::DesignSheet<'_>) -> &'s [Uuid] {
     &path[..path.len().saturating_sub(1)]
 }
 
-/// The alternate function selected for pin `number` of a placed symbol.
-fn selected_alternate(
-    symbol: &kanga_kicad_schematic::PlacedSymbol,
-    number: &str,
-) -> Option<String> {
-    symbol.alternate_of(number).map(str::to_owned)
+/// Whether two texts are the same but for the case of their letters, each of which is changed on its
+/// own, as `wxString::Lower` does. A `Σ` at the end of a word is `σ` in KiCad too, not `ς`.
+fn is_same_in_lowercase(a: &str, b: &str) -> bool {
+    a.chars().flat_map(char::to_lowercase).eq(b.chars().flat_map(char::to_lowercase))
 }
 
 /// Whether `token` asks for a simulation result: `OP`, optionally with `:pin` and
@@ -918,14 +989,8 @@ fn is_result_format(rest: &str) -> bool {
 
 /// What everything that one resolution does shares.
 struct Run<'a> {
-    budget: Cell<usize>,
+    budget: TextBudget<'a>,
     nets: Nets<'a>,
-}
-
-impl<'a> Run<'a> {
-    fn new(nets: Nets<'a>) -> Self {
-        Self { budget: Cell::new(MAX_EXPANSION), nets }
-    }
 }
 
 #[cfg(test)]
@@ -935,6 +1000,9 @@ mod tests {
     #[test]
     fn operating_points() {
         // KiCad's pattern also takes `OPEN`, reading `E` as the separator.
+        assert!(is_same_in_lowercase("Out", "oUT") && is_same_in_lowercase("ΟΣ", "οσ"));
+        assert!(!is_same_in_lowercase("ΟΣ", "ος") && !is_same_in_lowercase("OUT", "OUT1"));
+
         for token in ["OP", "OP:1", "OP:out.3V", "OP.2mA", "OP:power", "OPx", "OPEN"] {
             assert!(is_operating_point(token), "{token}");
         }

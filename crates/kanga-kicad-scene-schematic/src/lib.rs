@@ -22,7 +22,7 @@
 //!
 //! let design = Design::new(&project, &DesignOptions::default());
 //! let nets = Connectivity::new(&design);
-//! let options = SheetOptions::from_project_file(&project.file);
+//! let options = SheetOptions::from_project_file(&project.file, design.budget());
 //! let scene = sheet_scene(&design, &nets, 0, &options);
 //! assert_eq!(scene.items[0].shapes[0].layer, SchematicLayer::Wire as u32);
 //! ```
@@ -58,17 +58,17 @@ use {
         layer::{GRAPHIC_LAYERS, RULE_AREA_LAYERS},
     },
     kanga_image_header::Header,
-    kanga_kicad_common::{Point as KicadPoint, SchCoord, Uuid},
+    kanga_kicad_common::{Point as KicadPoint, Property, SchCoord, Uuid},
     kanga_kicad_connectivity::{Connectivity, NetKind},
     kanga_kicad_design::{Design, DesignText, Nets},
     kanga_kicad_net_class::EffectiveClass,
     kanga_kicad_scene_shape::{Canvas, FileShape, Vector, point},
     kanga_kicad_schematic::{Image, Item, RuleArea, Shape, ShapeKind},
-    kanga_kicad_symbol::unescape,
+    kanga_kicad_symbol::{Polyline, ShapeStyle, unescape_within},
     kanga_scene::{
         Geometry, Image as SceneImage, Item as SceneItem, ItemId, Scene, Shape as SceneShape,
     },
-    std::sync::OnceLock,
+    std::{borrow::Cow, sync::OnceLock},
 };
 
 pub use {
@@ -116,7 +116,8 @@ impl<'a> SheetScenes<'a> {
     }
 
     /// Draws one use of a sheet: the one at the index `sheet` in [`Design::sheets`]. The scene is
-    /// empty if there is none, or if its file could not be read.
+    /// empty if there is none, or if its file could not be read, and incomplete if the design's
+    /// [budget](Design::budget) is not enough.
     pub fn scene(&self, sheet: usize) -> Scene {
         let mut drawing = Drawing {
             design: self.design,
@@ -179,6 +180,10 @@ impl Drawing<'_> {
         let mut symbols = symbols.filter(|(_, symbol)| symbol.sheet == sheet).peekable();
 
         for item in items {
+            if design.budget().is_exceeded() {
+                return;
+            }
+
             match item {
                 Item::Symbol(symbol) => {
                     if let Some((index, _)) =
@@ -204,6 +209,11 @@ impl Drawing<'_> {
         }
     }
 
+    /// Where to draw an item.
+    fn canvas(&self) -> Canvas<'_> {
+        Canvas::new(self.design.budget())
+    }
+
     /// Adds an item, if there is anything to see.
     fn push(&mut self, id: Uuid, shapes: Vec<SceneShape>) {
         self.push_part(ItemId(id.0), None, false, shapes);
@@ -218,13 +228,30 @@ impl Drawing<'_> {
     ) {
         if !shapes.is_empty() {
             let parent = parent.map(|parent| ItemId(parent.0));
-            self.items.push(SceneItem { id, parent, faded, shapes });
+            let item = SceneItem { id, parent, faded, shapes };
+            // If there is no room for this, the budget tells.
+            let _ = self.design.budget().push(&mut self.items, item);
         }
     }
 
     /// Text as it is shown, with the variables of the sheet.
     fn shown(&self, text: &str) -> String {
-        self.text().resolve_sheet_text(self.sheet, &unescape(text))
+        self.text().resolve_sheet_text(self.sheet, &self.unescape(text))
+    }
+
+    /// Text without its escapes, or nothing if there is not enough memory for that.
+    fn unescape<'t>(&self, text: &'t str) -> Cow<'t, str> {
+        unescape_within(text, self.design.budget())
+    }
+
+    /// The text of a field with its name, if that is shown.
+    fn with_name<'t>(&self, field: &Property, text: Cow<'t, str>) -> Cow<'t, str> {
+        let names = [field.name.len(), 2, text.len()];
+        if field.show_name && self.design.budget().spend_all(names).is_ok() {
+            [&field.name, ": ", &text].concat().into()
+        } else {
+            text
+        }
     }
 
     /// Resolves text variables.
@@ -242,7 +269,7 @@ impl Drawing<'_> {
     }
 
     fn shape(&mut self, shape: &Shape) {
-        let mut canvas = Canvas::default();
+        let mut canvas = self.canvas();
         let file_shape = match &shape.kind {
             ShapeKind::Arc(arc) => FileShape::Arc(arc),
             ShapeKind::Bezier(bezier) => FileShape::Bezier(bezier),
@@ -257,18 +284,36 @@ impl Drawing<'_> {
 
     fn rule_area(&mut self, area: &RuleArea) {
         // The line back to the start may be missing in the file.
-        let mut outline = area.outline.clone();
-        if outline.points.first() != outline.points.last() {
-            outline.points.extend(outline.points.first().copied());
+        let mut outline = Cow::Borrowed(&area.outline);
+        if let (Some(&first), Some(&last)) = (outline.points.first(), outline.points.last())
+            && first != last
+        {
+            let count = outline.points.len() + 1;
+            if self.design.budget().spend_each(count, size_of::<KicadPoint>()).is_err() {
+                return;
+            }
+            let mut points = Vec::with_capacity(count);
+            points.extend_from_slice(&outline.points);
+            points.push(first);
+
+            // What the user added to the style is not drawn, and can be long.
+            let Polyline { start_ending, end_ending, ref style, .. } = *outline;
+            let ShapeStyle { private, stroke, fill, .. } = *style;
+            let style = ShapeStyle { private, stroke, fill, ..ShapeStyle::default() };
+            outline = Cow::Owned(Polyline { points, start_ending, end_ending, style });
         }
 
-        let mut canvas = Canvas::default();
+        let mut canvas = self.canvas();
         let shape = FileShape::Polyline(&outline);
         shape.draw(&mut canvas, RULE_AREA_LAYERS, at, &self.options.lines);
         self.push(area.uuid, canvas.shapes);
     }
 
     fn image(&mut self, image: &Image) {
+        // This is somewhat more than the file has.
+        if self.design.budget().spend(image.data.len()).is_err() {
+            return;
+        }
         let Some(data) = image.file() else { return };
         let Some(header) = Header::read(&data) else { return };
         let media_type = header.format.media_type();
@@ -293,7 +338,7 @@ impl Drawing<'_> {
             corners,
             opacity: (image.opacity.clamp(0.0, 1.0) * 255.0).round() as u8,
         };
-        let mut canvas = Canvas::default();
+        let mut canvas = self.canvas();
         canvas.shape(SchematicLayer::Image, None, None, geometry);
         self.push(image.uuid, canvas.shapes);
     }
