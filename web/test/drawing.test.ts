@@ -19,10 +19,14 @@ function read({ primitives }: Drawing) {
   const data = new DataView(primitives.buffer, 0, primitives.byteLength);
   return Array.from({ length: data.byteLength / PRIMITIVE_BYTES }, (_, index) => {
     const at = index * PRIMITIVE_BYTES;
+    const high = data.getInt32(at + 24, true);
     return {
-      points: Array.from({ length: 6 }, (_, point) => data.getInt32(at + point * 4, true)),
-      radius: data.getFloat32(at + 24, true),
-      color: Array.from({ length: 4 }, (_, part) => data.getUint8(at + 28 + part)),
+      points: Array.from({ length: 6 }, (_, point) => {
+        const top = (high << (28 - 4 * point)) >> 28;
+        return top * 2 ** 32 + data.getUint32(at + point * 4, true);
+      }),
+      radius: data.getFloat32(at + 28, true),
+      color: Array.from({ length: 4 }, (_, part) => data.getUint8(at + 32 + part)),
     };
   });
 }
@@ -160,6 +164,25 @@ test("arcs go through their points", () => {
   assert.deepEqual(arcLine([0, 0, 1, 1, 2, 2], 1), [0, 0, 1, 1, 2, 2]);
 });
 
+test("circles can reach beyond the coordinates of a scene", () => {
+  const [min, max] = [-(2 ** 31), 2 ** 31 - 1];
+  for (const [x, y, radius] of [
+    [max - 50, 0, 100],
+    [min, max, 2 ** 32 - 1],
+    [max, min, 2 ** 32 - 1],
+  ] as const) {
+    const circle = shape({ type: "circle", center: [x, y], radius }, { stroke: solid });
+    const primitives = read(buildDrawing(scene([circle]), NO_PAGE));
+    assert.equal(primitives[0]?.points[0], x + radius);
+    for (const { points } of primitives) {
+      for (let at = 0; at < 6; at += 2) {
+        const distance = Math.hypot(points[at]! - x, points[at + 1]! - y);
+        assert.ok(Math.abs(distance - radius) < 2, `${points}`);
+      }
+    }
+  }
+});
+
 test("dashes go on around corners", () => {
   assert.deepEqual(dashedLines([0, 0, 10, 0, 10, 10], [6, 2]), [
     [0, 0, 6, 0],
@@ -180,4 +203,8 @@ test("dashes go on around corners", () => {
   for (const dashes of [[], [0, 0], [1, 1]]) {
     assert.equal(dashedLines([0, 0, 1e6, 0], dashes), null);
   }
+  // However long the period is, all that comes before its end can be on the first unit.
+  const none = (count: number) => [...Array<number>(count).fill(0), 2 ** 32 - 1];
+  assert.equal(dashedLines([0, 0, 1, 0], none(40_000)), null);
+  assert.equal(dashedLines([0, 0, 1, 0], none(1_000))?.length, 501);
 });

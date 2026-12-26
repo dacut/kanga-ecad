@@ -84,7 +84,8 @@ before(async () => {
 
 after(async () => {
   await browser?.close();
-  if (server?.exitCode === null) await stop();
+  // One that was killed has no exit code.
+  if (server && server.exitCode === null && server.signalCode === null) await stop();
   rmSync(directory, { force: true, recursive: true });
 });
 
@@ -234,6 +235,34 @@ test("changes do not hide that a sheet does not exist", async () => {
   await page.goBack();
   await message.waitFor({ state: "hidden" });
   await expectColor(100, 80, RED);
+  expectNoErrors();
+});
+
+/** A scene with a thick red line, as the server would send it. The points are in 0.1 µm. */
+function lineScene(from: readonly [number, number], to: readonly [number, number]): Buffer {
+  const number = (value: number) => {
+    const bytes = [];
+    for (; value >= 128; value = Math.floor(value / 128)) bytes.push((value % 128) + 128);
+    return [...bytes, value];
+  };
+  const distance = (value: number) => number(((value << 1) ^ (value >> 31)) >>> 0);
+  const layers = [1, 4, ...Buffer.from("Wire"), 255, 0, 0, 255];
+  const item = [...Array<number>(16).fill(1), 0];
+  const shape = [8, 0, ...number(40_000), 2, ...from.flatMap(distance)];
+  shape.push(...to.flatMap((value, axis) => distance((value - from[axis]!) | 0)));
+  const head = [...Buffer.from("KSCN"), 3, ...number(10_000)];
+  return Buffer.from([...head, ...layers, 0, 1, ...item, 1, ...shape]);
+}
+
+test("lines can start at the end of all coordinates", async () => {
+  // Files cannot have such coordinates, but the format can.
+  await page.route("**/api/scene?*", async (route) => {
+    const body = lineScene([-(2 ** 31), 1_200_000], [600_000, 1_200_000]);
+    await route.fulfill({ response: await route.fetch(), body });
+  });
+  await open();
+  await expectColor(30, 120, RED);
+  await expectColor(100, 120, PAGE);
   expectNoErrors();
 });
 

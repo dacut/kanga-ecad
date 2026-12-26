@@ -19,6 +19,9 @@ export interface Layer {
 
 export interface Image {
   readonly mediaType: string;
+  /** In pixels. Decoding it takes memory for all of them, however small the file is. */
+  readonly width: number;
+  readonly height: number;
   readonly data: Uint8Array<ArrayBuffer>;
 }
 
@@ -80,7 +83,7 @@ interface SceneChange {
 }
 
 /** The only version of the transfer format that this reads. */
-const VERSION = 2;
+const VERSION = 3;
 
 /** Bytes are not a scene, or a change does not fit the scene. */
 export class SceneError extends Error {
@@ -262,8 +265,13 @@ function decodeLayer(input: Input): Layer {
 }
 
 function decodeImage(input: Input): Image {
-  // A copy, so that the image does not keep all of the message.
-  return { mediaType: input.text(), data: new Uint8Array(input.take(input.number())) };
+  return {
+    mediaType: input.text(),
+    width: input.number(),
+    height: input.number(),
+    // A copy, so that the image does not keep all of the message.
+    data: new Uint8Array(input.take(input.number())),
+  };
 }
 
 function decodeItem(input: Input): Item {

@@ -33,5 +33,6 @@ Tests of the formats read the same example files as the tests in Rust, so the tw
 - Lines that are partly transparent are darker where they bend, since each straight part is drawn on
   its own.
 - Areas whose outline crosses itself may be filled differently than in KiCad.
+- Images are left out once those of a sheet have 67 million pixels together.
 - Very large drawings have less detail: after four million lines and triangles, dashed lines are
   solid, and arcs have few corners.

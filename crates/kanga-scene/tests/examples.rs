@@ -37,14 +37,19 @@ fn before() -> Scene {
         shape(solid, None, Geometry::Arc { start, mid, end }),
         shape(None, None, Geometry::Image { image: 1, corners, opacity: 77 }),
     ];
-    let image = |data: &[u8]| Image { media_type: "image/png".to_owned(), data: data.to_vec() };
+    let image = |width, height, data: &[u8]| Image {
+        media_type: "image/png".to_owned(),
+        width,
+        height,
+        data: data.to_vec(),
+    };
     Scene {
         units_per_mm: 10_000,
         layers: vec![
             Layer { name: "Größe".to_owned(), color: Color::rgb(1, 2, 3) },
             Layer { name: "Wires".to_owned(), color: Color { r: 0, g: 150, b: 0, a: 200 } },
         ],
-        images: vec![image(&[1, 2, 3]), image(&[0, 255])],
+        images: vec![image(1, 200, &[1, 2, 3]), image(u32::MAX, 0, &[0, 255])],
         items: vec![
             item(1, first),
             Item { parent: Some(ItemId([1; 16])), faded: true, ..item(2, second) },
@@ -59,7 +64,8 @@ fn after() -> Scene {
     let mut scene = before();
     scene.layers[0].color = Color::rgb(4, 5, 6);
     scene.images.swap(0, 1);
-    scene.images.push(Image { media_type: "image/jpeg".to_owned(), data: vec![9] });
+    let media_type = "image/jpeg".to_owned();
+    scene.images.push(Image { media_type, width: 7, height: 8, data: vec![9] });
     let dot = Geometry::Circle { center: Point { x: -1, y: 1 }, radius: 7 };
     let dot = Shape { layer: 0, stroke: None, fill: Some(Paint::Layer), geometry: dot };
     scene.items[2] = item(5, vec![dot]);

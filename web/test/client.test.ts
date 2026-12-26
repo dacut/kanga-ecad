@@ -242,6 +242,26 @@ test("a sheet can go and come back", async (context) => {
   assert.equal(seen.projects, 4);
 });
 
+test("a sheet that is gone does not come back from an older answer", async (context) => {
+  const server = new FakeServer();
+  const { client, seen } = start(context, server);
+  client.follow("a");
+  await settle();
+  server.socket.open();
+  const watched = server.socket.sent.length;
+  server.socket.tell({ type: "reload", sheet: "a" });
+  server.socket.tell({ type: "gone", sheet: "a" });
+  await settle();
+  assert.equal(server.scenes(), 2);
+  assert.deepEqual(seen.sheets.at(-1), ["a", null]);
+  assert.equal(server.socket.sent.length, watched);
+
+  // It is not still waiting for that answer.
+  client.retry();
+  await settle();
+  assert.equal(seen.sheets.at(-1)?.[1]?.images.length, 2);
+});
+
 test("a project is only requested if it changed", async (context) => {
   const server = new FakeServer();
   const { seen } = start(context, server);

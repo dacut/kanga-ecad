@@ -1,8 +1,9 @@
 /** Shows a drawing in an element of a page, to look around in. */
 
 import { Camera, type Rectangle } from "./camera.ts";
+import { arcCircle } from "./drawing.ts";
 import { Renderer, type Theme } from "./renderer.ts";
-import type { Scene } from "./scene.ts";
+import type { Geometry, Points, Scene } from "./scene.ts";
 
 export interface Sheet {
   readonly scene: Scene;
@@ -225,8 +226,35 @@ export function isSame(a: Sheet | null, b: Sheet | null): boolean {
   return a?.scene === b?.scene && a?.size?.[0] === b?.size?.[0] && a?.size?.[1] === b?.size?.[1];
 }
 
+/** Points that reach as far as the shape does. */
+function outline(geometry: Geometry & { type: "polyline" | "arc" | "image" }): Points {
+  switch (geometry.type) {
+    case "polyline":
+      return geometry.points;
+    case "image": {
+      const { corners } = geometry;
+      const fourth = [0, 1].map((axis) => corners[2 + axis]! + corners[4 + axis]! - corners[axis]!);
+      return [...corners, ...fourth];
+    }
+    case "arc": {
+      const circle = arcCircle(geometry.points);
+      if (!circle) return geometry.points;
+      const { x, y, radius, from, sweep } = circle;
+      // Besides its ends, it can only reach farthest at the sides, the top, and the bottom of the
+      // circle.
+      const points = [...geometry.points];
+      const [first, last] = [Math.min(from, from + sweep), Math.max(from, from + sweep)];
+      const quarter = Math.PI / 2;
+      for (let turn = Math.ceil(first / quarter); turn * quarter <= last; turn++) {
+        points.push(x + radius * Math.cos(turn * quarter), y + radius * Math.sin(turn * quarter));
+      }
+      return points;
+    }
+  }
+}
+
 /** The page, or without one, all that is drawn. */
-function sheetArea({ scene, size }: Sheet): Rectangle {
+export function sheetArea({ scene, size }: Sheet): Rectangle {
   if (size) {
     const [width, height] = size;
     return { left: 0, top: 0, right: width * scene.unitsPerMm, bottom: height * scene.unitsPerMm };
@@ -244,11 +272,7 @@ function sheetArea({ scene, size }: Sheet): Rectangle {
       add(geometry.center[0]!, geometry.center[1]!, geometry.radius + margin);
       continue;
     }
-    const lines =
-      geometry.type === "lines"
-        ? geometry.lines
-        : [geometry.type === "image" ? geometry.corners : geometry.points];
-    for (const line of lines) {
+    for (const line of geometry.type === "lines" ? geometry.lines : [outline(geometry)]) {
       for (let at = 0; at < line.length; at += 2) add(line[at]!, line[at + 1]!, margin);
     }
   }

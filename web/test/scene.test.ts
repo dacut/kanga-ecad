@@ -13,7 +13,12 @@ const [MIN, MAX] = [-(2 ** 31), 2 ** 31 - 1];
 const red = [255, 0, 1, 128] as const;
 const solid = { width: 1524, paint: null, dashes: [] };
 const dashed = { width: 300, paint: red, dashes: [10, 2 ** 32 - 1] };
-const png = (...data: number[]) => ({ mediaType: "image/png", data: new Uint8Array(data) });
+const png = (width: number, height: number, ...data: number[]) => ({
+  mediaType: "image/png",
+  width,
+  height,
+  data: new Uint8Array(data),
+});
 const id = (digit: number) => `0${digit}`.repeat(16);
 const empty = (digit: number) => ({ id: id(digit), parent: null, faded: false, shapes: [] });
 const polyline = (points: number[], closed: boolean) =>
@@ -25,7 +30,7 @@ const before: Scene = {
     { name: "Größe", color: [1, 2, 3, 255] },
     { name: "Wires", color: [0, 150, 0, 200] },
   ],
-  images: [png(1, 2, 3), png(0, 255)],
+  images: [png(1, 200, 1, 2, 3), png(2 ** 32 - 1, 0, 0, 255)],
   items: [
     {
       ...empty(1),

@@ -234,7 +234,11 @@ export class ProjectClient {
         return;
       case "gone":
         this.sheets.delete(message.sheet);
-        if (message.sheet === this.current) this.events.sheet(message.sheet, null);
+        if (message.sheet !== this.current) return;
+        // What is still being loaded is from before that.
+        this.request++;
+        this.isLoading = false;
+        this.events.sheet(message.sheet, null);
         return;
     }
   }

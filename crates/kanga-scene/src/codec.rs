@@ -7,7 +7,8 @@
 //!   all bytes but the last. Lists and text start with their length.
 //! - *Colors* are four bytes: red, green, blue, and opacity.
 //! - A *layer* is its name, in UTF-8, and its color.
-//! - An *image* is its media type, in UTF-8, and the bytes of the file, after their count.
+//! - An *image* is its media type, in UTF-8, its width and height, and the bytes of the file, after
+//!   their count.
 //! - An *item* is its ID, a byte that is the sum of 1 if it has a parent and 2 if it is faded, the
 //!   parent's ID if it has one, and its shapes.
 //! - A *shape* is a byte of flags (below), its layer, what the flags say is there of the line
@@ -46,7 +47,7 @@ use {
 };
 
 /// The version of the transfer format, for scenes and changes. Only this version can be decoded.
-pub const VERSION: u8 = 2;
+pub const VERSION: u8 = 3;
 
 const MAGIC: [u8; 4] = *b"KSCN";
 const CHANGE_MAGIC: [u8; 4] = *b"KSCC";
@@ -247,6 +248,8 @@ fn encode_layer(out: &mut impl Sink, layer: &Layer) {
 
 fn encode_image(out: &mut impl Sink, image: &Image) {
     byte_string(out, image.media_type.as_bytes());
+    number(out, image.width);
+    number(out, image.height);
     byte_string(out, &image.data);
 }
 
@@ -432,7 +435,12 @@ fn decode_layer(input: &mut Input<'_>) -> Result<Layer, DecodeError> {
 }
 
 fn decode_image(input: &mut Input<'_>) -> Result<Image, DecodeError> {
-    Ok(Image { media_type: input.text()?, data: input.byte_string()?.to_vec() })
+    Ok(Image {
+        media_type: input.text()?,
+        width: input.number()?,
+        height: input.number()?,
+        data: input.byte_string()?.to_vec(),
+    })
 }
 
 fn decode_item(
@@ -530,7 +538,12 @@ mod tests {
                 Layer { name: "Größe".to_owned(), color: Color::rgb(1, 2, 3) },
                 Layer::default(),
             ],
-            images: vec![Image { media_type: "image/png".to_owned(), data: vec![0, 255, 1] }],
+            images: vec![Image {
+                media_type: "image/png".to_owned(),
+                width: u32::MAX,
+                height: 0,
+                data: vec![0, 255, 1],
+            }],
             items: vec![
                 Item {
                     id: ItemId([7; 16]),
@@ -607,13 +620,17 @@ mod tests {
         assert_eq!(Scene::decode(&Scene::default().encode()), Ok(Scene::default()));
     }
 
+    fn image() -> Image {
+        Image { media_type: "B".to_owned(), width: 6, height: 128, data: vec![4, 5] }
+    }
+
     /// The exact bytes, since other programs read them. A change here needs a new [`VERSION`].
     #[test]
     fn format() {
         let scene = Scene {
             units_per_mm: 300,
             layers: vec![Layer { name: "A".to_owned(), color: Color::rgb(1, 2, 3) }],
-            images: vec![Image { media_type: "B".to_owned(), data: vec![4, 5] }],
+            images: vec![image()],
             items: vec![Item {
                 id: ItemId([9; 16]),
                 parent: None,
@@ -630,10 +647,10 @@ mod tests {
             }],
         };
 
-        let mut expected = b"KSCN\x02".to_vec();
+        let mut expected = b"KSCN\x03".to_vec();
         expected.extend([0xac, 0x02]);
         expected.extend([1, 1, b'A', 1, 2, 3, 255]);
-        expected.extend([1, 1, b'B', 2, 4, 5]);
+        expected.extend([1, 1, b'B', 6, 0x80, 0x01, 2, 4, 5]);
         expected.push(1);
         expected.extend([9; 16]);
         expected.extend([0, 1]);
@@ -650,20 +667,17 @@ mod tests {
         let change = SceneChange {
             units_per_mm: 300,
             layers: vec![Layer { name: "A".to_owned(), color: Color::rgb(1, 2, 3) }],
-            images: vec![
-                ImageSource::Kept(7),
-                ImageSource::New(Image { media_type: "B".to_owned(), data: vec![4, 5] }),
-            ],
+            images: vec![ImageSource::Kept(7), ImageSource::New(image())],
             items: vec![
                 ItemsChange { kept: 128, removed: 2, added: vec![item] },
                 ItemsChange { kept: 1, removed: 3, added: Vec::new() },
             ],
         };
 
-        let mut expected = b"KSCC\x02".to_vec();
+        let mut expected = b"KSCC\x03".to_vec();
         expected.extend([0xac, 0x02]);
         expected.extend([1, 1, b'A', 1, 2, 3, 255]);
-        expected.extend([2, 0, 7, 1, 1, b'B', 2, 4, 5]);
+        expected.extend([2, 0, 7, 1, 1, b'B', 6, 0x80, 0x01, 2, 4, 5]);
         expected.extend([2, 0x80, 0x01, 2, 1]);
         expected.extend([9; 16]);
         expected.extend([2, 0]);
@@ -691,11 +705,11 @@ mod tests {
         assert_eq!(Scene::decode(&extra), Err(DecodeError::Invalid("bytes after the end")));
 
         // A list said to have four billion elements.
-        let huge = b"KSCN\x02\x01\xff\xff\xff\xff\x0f";
+        let huge = b"KSCN\x03\x01\xff\xff\xff\xff\x0f";
         assert_eq!(Scene::decode(huge), Err(DecodeError::Truncated));
-        let long = b"KSCN\x02\xff\xff\xff\xff\xff\x01";
+        let long = b"KSCN\x03\xff\xff\xff\xff\xff\x01";
         assert_eq!(Scene::decode(long), Err(DecodeError::Invalid("number too long")));
-        let large = b"KSCN\x02\xff\xff\xff\xff\x7f";
+        let large = b"KSCN\x03\xff\xff\xff\xff\x7f";
         assert_eq!(Scene::decode(large), Err(DecodeError::Invalid("number too large")));
     }
 

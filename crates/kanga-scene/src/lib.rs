@@ -80,6 +80,13 @@ pub struct Image {
     /// The kind of file, such as `image/png`.
     pub media_type: String,
 
+    /// How many pixels it is wide, as the file says. Decoding it takes memory for all of them,
+    /// however small the file is.
+    pub width: u32,
+
+    /// How many pixels it is high.
+    pub height: u32,
+
     /// The file.
     pub data: Vec<u8>,
 }

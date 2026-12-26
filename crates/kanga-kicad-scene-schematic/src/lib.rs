@@ -316,11 +316,12 @@ impl Drawing<'_> {
         }
         let Some(data) = image.file() else { return };
         let Some(header) = Header::read(&data) else { return };
-        let media_type = header.format.media_type();
 
         let index = self.images.iter().position(|other| other.data == data);
         let index = index.unwrap_or_else(|| {
-            self.images.push(SceneImage { media_type: media_type.to_owned(), data });
+            let media_type = header.format.media_type().to_owned();
+            let Header { width, height, .. } = header;
+            self.images.push(SceneImage { media_type, width, height, data });
             self.images.len() - 1
         });
 

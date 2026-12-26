@@ -5,12 +5,16 @@ import type { Color, Geometry, Paint, Points, Scene, Stroke } from "./scene.ts";
 
 /**
  * The bytes of a primitive, which is a line with round ends or a triangle: three points, of which
- * lines only use two, as pairs of 32-bit integers; half the width of a line, or -1 for a triangle,
- * as a 32-bit float; and a color, as four bytes.
+ * lines only use two; half the width of a line, or -1 for a triangle, as a 32-bit float; and a
+ * color, as four bytes.
+ *
+ * Circles and arcs can reach beyond what the coordinates in a scene can be, so those here have 36
+ * bits: first the lowest 32 bits of each, and then the other four bits of all, in a 32-bit integer
+ * with those of the first coordinate lowest.
  *
  * With one kind of primitive for everything, a whole layer is drawn at once and in order.
  */
-export const PRIMITIVE_BYTES = 32;
+export const PRIMITIVE_BYTES = 36;
 
 /** Primitives, by the index of the first and their count, or an image. */
 export type Batch =
@@ -37,7 +41,7 @@ const ARC_TOLERANCE = 0.001;
 /** The most lines for an arc. */
 const MAX_ARC_LINES = 512;
 
-/** The most dashes in a line. Those with more would look solid anyway. */
+/** The most dashes and gaps in a line. Those with more would look solid anyway. */
 const MAX_DASHES = 10_000;
 
 /**
@@ -69,7 +73,7 @@ export function buildDrawing(scene: Scene, page: PageStyle, maxDetailed = MAX_DE
     const corners = [0, 0, right, 0, right, bottom, 0, bottom];
     builder.fill(corners, page.color);
     const width = Math.round(PAGE_EDGE * scene.unitsPerMm);
-    builder.stroke([...corners, 0, 0], { width, dashes: [] }, page.edge);
+    builder.stroke([...corners, 0, 0], { width, dashes: [], period: 0 }, page.edge);
   }
   const pageBatches = builder.takeBatches();
 
@@ -159,7 +163,8 @@ class Builder {
     }
   }
 
-  strokeShape(geometry: Geometry, stroke: Pen, color: Color) {
+  strokeShape(geometry: Geometry, { width, dashes }: Stroke, color: Color) {
+    const stroke = { width, dashes, period: total(dashes) };
     switch (geometry.type) {
       case "polyline": {
         const { points, closed } = geometry;
@@ -195,13 +200,13 @@ class Builder {
     }
   }
 
-  stroke(points: Points, { width, dashes }: Pen, color: Color) {
+  stroke(points: Points, { width, dashes, period }: Pen, color: Color) {
     const radius = width / 2;
     if (points.length === 2) {
       this.line(points[0]!, points[1]!, points[0]!, points[1]!, radius, color);
     }
     const isDashed = width > 0 && this.isDetailed;
-    const lines = (isDashed ? dashedLines(points, dashes) : null) ?? [points];
+    const lines = (isDashed ? dashedLines(points, dashes, period) : null) ?? [points];
     for (const line of lines) {
       for (let at = 0; at + 3 < line.length; at += 2) {
         this.line(line[at]!, line[at + 1]!, line[at + 2]!, line[at + 3]!, radius, color);
@@ -220,12 +225,17 @@ class Builder {
       larger.set(new Uint8Array(this.data.buffer));
       this.data = new DataView(larger.buffer);
     }
-    for (const coordinate of points) {
-      this.data.setInt32(at, Math.round(coordinate), true);
+    let high = 0;
+    for (const [index, coordinate] of points.entries()) {
+      const rounded = Math.round(coordinate);
+      // This takes the lowest bits.
+      this.data.setInt32(at, rounded, true);
+      high |= (Math.floor(rounded / 2 ** 32) & 15) << (4 * index);
       at += 4;
     }
-    this.data.setFloat32(at, radius, true);
-    for (const [index, part] of color.entries()) this.data.setUint8(at + 4 + index, part);
+    this.data.setInt32(at, high, true);
+    this.data.setFloat32(at + 4, radius, true);
+    for (const [index, part] of color.entries()) this.data.setUint8(at + 8 + index, part);
     this.count++;
   }
 
@@ -236,10 +246,25 @@ class Builder {
   }
 }
 
-type Pen = Pick<Stroke, "width" | "dashes">;
+/** How lines are drawn. The period is how long all dashes and gaps are together. */
+type Pen = Pick<Stroke, "width" | "dashes"> & { readonly period: number };
 
-/** An arc through three points as connected lines. */
-export function arcLine(points: Points, tolerance: number, maxLines = MAX_ARC_LINES): Points {
+function total(lengths: readonly number[]): number {
+  return lengths.reduce((sum, length) => sum + length, 0);
+}
+
+/** The circle that an arc is part of. Angles are in radians, clockwise from the right. */
+export interface ArcCircle {
+  readonly x: number;
+  readonly y: number;
+  readonly radius: number;
+  readonly from: number;
+  /** How far it turns: less than zero if that is counterclockwise. */
+  readonly sweep: number;
+}
+
+/** The circle of an arc through three points, or `null` if they are on one line. */
+export function arcCircle(points: Points): ArcCircle | null {
   const [startX, startY, midX, midY, endX, endY] = points as [
     number,
     number,
@@ -251,7 +276,7 @@ export function arcLine(points: Points, tolerance: number, maxLines = MAX_ARC_LI
   // Measured from the start, so that the numbers stay small.
   const [ax, ay, bx, by] = [midX - startX, midY - startY, endX - startX, endY - startY];
   const turn = ax * by - ay * bx;
-  if (turn === 0) return points;
+  if (turn === 0) return null;
 
   const [a, b] = [ax * ax + ay * ay, bx * bx + by * by];
   const x = (by * a - ay * b) / (2 * turn);
@@ -261,18 +286,18 @@ export function arcLine(points: Points, tolerance: number, maxLines = MAX_ARC_LI
   // It turns the way that its points do.
   if (turn > 0 && sweep <= 0) sweep += 2 * Math.PI;
   if (turn < 0 && sweep >= 0) sweep -= 2 * Math.PI;
-  const line = arcPoints(
-    startX + x,
-    startY + y,
-    Math.hypot(x, y),
-    from,
-    sweep,
-    tolerance,
-    maxLines,
-  );
+  return { x: startX + x, y: startY + y, radius: Math.hypot(x, y), from, sweep };
+}
+
+/** An arc through three points as connected lines. */
+export function arcLine(points: Points, tolerance: number, maxLines = MAX_ARC_LINES): Points {
+  const circle = arcCircle(points);
+  if (!circle) return points;
+  const { x, y, radius, from, sweep } = circle;
+  const line = arcPoints(x, y, radius, from, sweep, tolerance, maxLines);
   // The ends are known better than that.
-  line.splice(0, 2, startX, startY);
-  line.splice(-2, 2, endX, endY);
+  line.splice(0, 2, points[0]!, points[1]!);
+  line.splice(-2, 2, points[4]!, points[5]!);
   return line;
 }
 
@@ -297,19 +322,22 @@ function arcPoints(
 }
 
 /** The dashes of a line, each as connected lines, or `null` if it is drawn solid. */
-export function dashedLines(points: Points, dashes: readonly number[]): number[][] | null {
-  // With an odd number of lengths, what is a dash the first time is a gap the next.
-  const pattern = dashes.length % 2 === 1 ? [...dashes, ...dashes] : dashes;
-  const period = pattern.reduce((sum, length) => sum + length, 0);
+export function dashedLines(
+  points: Points,
+  dashes: readonly number[],
+  period = total(dashes),
+): number[][] | null {
   let length = 0;
   for (let at = 0; at + 3 < points.length; at += 2) {
     length += Math.hypot(points[at + 2]! - points[at]!, points[at + 3]! - points[at + 1]!);
   }
-  if (period <= 0 || (length / period) * pattern.length > MAX_DASHES) return null;
+  // Any number of them can be at the start of the last period, as some have no length.
+  if (period <= 0 || (Math.floor(length / period) + 1) * dashes.length > MAX_DASHES) return null;
 
   const lines: number[][] = [];
+  // With an odd number of lengths, what is a dash the first time is a gap the next.
   let index = 0;
-  let left = pattern[0]!;
+  let left = dashes[0]!;
   let dash: number[] | null = [points[0]!, points[1]!];
   for (let at = 0; at + 3 < points.length; at += 2) {
     const [x, y] = [points[at]!, points[at + 1]!];
@@ -323,8 +351,8 @@ export function dashedLines(points: Points, dashes: readonly number[]): number[]
         dash.push(endX, endY);
         lines.push(dash);
       }
-      index = (index + 1) % pattern.length;
-      left = pattern[index]!;
+      index++;
+      left = dashes[index % dashes.length]!;
       dash = index % 2 === 0 ? [endX, endY] : null;
     }
     left -= side - done;
