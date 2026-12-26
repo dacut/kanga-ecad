@@ -68,7 +68,17 @@ async fn projects() {
     {
         fs::create_dir(&root).unwrap();
         check_unavailable().await;
-        fs::write(root.join("z.kicad_pro"), "other").unwrap();
+        let file = root.join("z.kicad_pro");
+        fs::write(&file, "other").unwrap();
+        check_unavailable().await;
+        fs::write(&file, "more than the limit").unwrap();
+        check_unavailable().await;
+        fs::remove_file(&file).unwrap();
+        // These would be other errors if the directory were the right one.
+        std::os::unix::fs::symlink("../outside", &file).unwrap();
+        check_unavailable().await;
+        fs::remove_file(&file).unwrap();
+        fs::create_dir(&file).unwrap();
         check_unavailable().await;
         fs::remove_dir_all(&root).unwrap();
     }

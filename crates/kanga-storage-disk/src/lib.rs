@@ -97,16 +97,22 @@ impl DiskStorage {
         &self.root.path
     }
 
-    /// Runs `work` where it can wait for the disk.
+    /// Runs `work` where it can wait for the disk. Whatever comes of it, errors included, says
+    /// nothing about this storage if the directory is no longer there after it.
     fn run<'a, T: Send + 'static>(
         &self,
         path: &'a str,
-        work: impl FnOnce(&Root, &str) -> Result<T, FileError> + Send + 'static,
+        work: impl FnOnce(&Path, &str) -> Result<T, FileError> + Send + 'static,
     ) -> BoxFuture<'a, Result<T, FileError>> {
         let root = self.root.clone();
         Box::pin(async move {
             let owned = path.to_owned();
-            spawn_blocking(move || work(&root, &owned)).await.unwrap_or_else(|error| {
+            let work = move || {
+                let result = work(&root.path, &owned);
+                root.check(&owned)?;
+                result
+            };
+            spawn_blocking(work).await.unwrap_or_else(|error| {
                 Err(FileError::new(path, FileErrorKind::Other, error.to_string()))
             })
         })
@@ -132,13 +138,7 @@ impl Storage for DiskStorage {
 }
 
 /// Finds the file at `path`. Gives its real path, or `None` if there is none.
-fn find(root: &Root, path: &str) -> Result<Option<(PathBuf, Metadata)>, FileError> {
-    let found = find_in_root(&root.path, path)?;
-    root.check(path)?;
-    Ok(found)
-}
-
-fn find_in_root(root: &Path, path: &str) -> Result<Option<(PathBuf, Metadata)>, FileError> {
+fn find(root: &Path, path: &str) -> Result<Option<(PathBuf, Metadata)>, FileError> {
     let Some(real) = resolve(root, path)? else { return Ok(None) };
     let metadata = match fs::metadata(&real) {
         Ok(metadata) => metadata,
@@ -182,7 +182,7 @@ fn is_missing(error: &io::Error) -> bool {
     matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
 }
 
-fn read(root: &Root, path: &str, max_bytes: usize) -> Result<Option<StoredFile>, FileError> {
+fn read(root: &Path, path: &str, max_bytes: usize) -> Result<Option<StoredFile>, FileError> {
     for _ in 0..MAX_TRIES {
         let Some((real, metadata)) = find(root, path)? else { return Ok(None) };
         let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX);
@@ -243,12 +243,11 @@ fn version(metadata: &Metadata) -> Version {
 /// Finds the project files in `root` and the directories in it, but not hidden files or those in
 /// hidden directories, nor what cannot be read from this storage. On some disks, macOS puts a
 /// hidden file `._x.kicad_pro` beside `x.kicad_pro`, for one.
-fn find_projects(root: &Root, max_entries: usize) -> Result<Vec<String>, FileError> {
-    root.check("")?;
+fn find_projects(root: &Path, max_entries: usize) -> Result<Vec<String>, FileError> {
     let mut projects = Vec::new();
     let mut entries = 0;
     // Links are not followed, so this ends.
-    let mut directories = vec![(root.path.clone(), String::new())];
+    let mut directories = vec![(root.to_owned(), String::new())];
 
     while let Some((directory, prefix)) = directories.pop() {
         let listing = fs::read_dir(&directory);
@@ -288,8 +287,6 @@ fn find_projects(root: &Root, max_entries: usize) -> Result<Vec<String>, FileErr
         }
     }
 
-    // What was skipped as missing may only have been so because all of it is gone.
-    root.check("")?;
     projects.sort_unstable();
     Ok(projects)
 }
@@ -331,7 +328,7 @@ mod tests {
             fs::write(root.join(format!("a:b/{index}.kicad_pro")), "{}").unwrap();
         }
         fs::write(root.join("x.kicad_pro"), "{}").unwrap();
-        let projects = find_projects(&Root::new(&root).unwrap(), 5);
+        let projects = find_projects(&root, 5);
         fs::remove_dir_all(&root).unwrap();
         assert_eq!(projects.unwrap(), ["x.kicad_pro"]);
     }
@@ -345,7 +342,7 @@ mod tests {
 
     #[test]
     fn too_many_files() {
-        let root = &Root::new(Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         assert_eq!(find_projects(root, 100), Ok(Vec::new()));
         assert_eq!(find_projects(root, 2).unwrap_err().kind, FileErrorKind::TooLarge);
     }
