@@ -6,6 +6,7 @@ use {
     std::{
         env,
         net::{IpAddr, SocketAddr},
+        path::PathBuf,
         process::ExitCode,
         sync::Arc,
     },
@@ -13,7 +14,8 @@ use {
 };
 
 const USAGE: &str = "\
-Usage: kanga-server [--listen ADDRESS:PORT] [--host NAME]... [--https] DIRECTORY
+Usage: kanga-server [--listen ADDRESS:PORT] [--host NAME]... [--https] [--web DIRECTORY]
+                    DIRECTORY
 
 Serves the KiCad projects in DIRECTORY to web viewers. Files are only read.
 
@@ -24,19 +26,21 @@ Serves the KiCad projects in DIRECTORY to web viewers. Files are only read.
                          for localhost and the address to listen on.
   --https                Browsers reach the server with HTTPS, through a proxy. It only has HTTP
                          itself.
+  --web DIRECTORY        The web viewer to serve, as `npm run build` makes it in web/dist.
 ";
 
 struct Arguments {
     listen: SocketAddr,
     hosts: Vec<String>,
     https: bool,
+    web: Option<PathBuf>,
     directory: String,
 }
 
 /// Reads the arguments, or gives `None` if they ask for help.
 fn arguments(mut arguments: impl Iterator<Item = String>) -> Result<Option<Arguments>, String> {
     let mut listen = SocketAddr::from(([127, 0, 0, 1], 8017));
-    let (mut hosts, mut https, mut directory) = (Vec::new(), false, None);
+    let (mut hosts, mut https, mut web, mut directory) = (Vec::new(), false, None, None);
     while let Some(argument) = arguments.next() {
         let mut value = || arguments.next().ok_or(format!("{argument} needs a value"));
         match argument.as_str() {
@@ -54,13 +58,14 @@ fn arguments(mut arguments: impl Iterator<Item = String>) -> Result<Option<Argum
                 hosts.push(value);
             }
             "--https" => https = true,
+            "--web" => web = Some(value()?.into()),
             option if option.starts_with('-') => return Err(format!("unknown option: {option}")),
             _ if directory.is_some() => return Err("only one directory can be served".to_owned()),
             _ => directory = Some(argument),
         }
     }
     let directory = directory.ok_or("no directory given")?;
-    Ok(Some(Arguments { listen, hosts, https, directory }))
+    Ok(Some(Arguments { listen, hosts, https, web, directory }))
 }
 
 /// An address as it is in the URLs that lead to it.
@@ -96,10 +101,16 @@ async fn main() -> ExitCode {
 }
 
 async fn run(arguments: Arguments) -> Result<(), String> {
-    let Arguments { listen, hosts, https, directory } = arguments;
+    let Arguments { listen, hosts, https, web, directory } = arguments;
     let storage = DiskStorage::new(&directory).map_err(|e| format!("{directory}: {e}"))?;
     let root = storage.root().display().to_string();
-    let mut options = ServerOptions { https, ..ServerOptions::default() };
+    // Otherwise every page would just be missing.
+    if let Some(web) = &web
+        && !web.join("index.html").is_file()
+    {
+        return Err(format!("{} does not have the web viewer; build it first", web.display()));
+    }
+    let mut options = ServerOptions { https, web, ..ServerOptions::default() };
     options.hosts.push(host(listen.ip()));
     options.hosts.extend(hosts);
 
@@ -124,16 +135,23 @@ mod tests {
         let read_all = |line| read(line).unwrap().unwrap();
         let plain = read_all("designs");
         assert_eq!((plain.listen.to_string(), plain.hosts.len()), ("127.0.0.1:8017".into(), 0));
-        let all = read_all("--host a --listen [::]:80 designs --host b");
+        let all = read_all("--host a --listen [::]:80 designs --host b --web c");
         assert_eq!((all.listen.to_string(), all.directory), ("[::]:80".into(), "designs".into()));
-        assert_eq!(all.hosts, ["a", "b"]);
+        assert_eq!((all.hosts, all.web), (vec!["a".into(), "b".into()], Some("c".into())));
         assert!(!all.https && read_all("--https a").https);
         assert_eq!(read_all("--host [::2] a").hosts, ["[::2]"]);
         assert_eq!(host(all.listen.ip()), "[::]");
         assert_eq!(host(plain.listen.ip()), "127.0.0.1");
         assert!(read("designs --help").unwrap().is_none());
-        for bad in ["", "--listen", "--listen x designs", "--port 1 designs", "a b", "--host a:1 b"]
-        {
+        for bad in [
+            "",
+            "--listen",
+            "designs --web",
+            "--listen x designs",
+            "--port 1 designs",
+            "a b",
+            "--host a:1 b",
+        ] {
             assert!(read(bad).is_err(), "{bad}");
         }
     }

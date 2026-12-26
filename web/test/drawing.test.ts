@@ -1,0 +1,183 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import {
+  type Drawing,
+  PRIMITIVE_BYTES,
+  type PageStyle,
+  arcLine,
+  buildDrawing,
+  dashedLines,
+} from "../src/drawing.ts";
+import type { Color, Geometry, Scene, Shape } from "../src/scene.ts";
+
+const WHITE: Color = [255, 255, 255, 255];
+const GREEN: Color = [0, 150, 0, 255];
+const RED: Color = [201, 0, 0, 128];
+const NO_PAGE: PageStyle = { size: null, color: WHITE, edge: RED };
+
+function read({ primitives }: Drawing) {
+  const data = new DataView(primitives.buffer, 0, primitives.byteLength);
+  return Array.from({ length: data.byteLength / PRIMITIVE_BYTES }, (_, index) => {
+    const at = index * PRIMITIVE_BYTES;
+    return {
+      points: Array.from({ length: 6 }, (_, point) => data.getInt32(at + point * 4, true)),
+      radius: data.getFloat32(at + 24, true),
+      color: Array.from({ length: 4 }, (_, part) => data.getUint8(at + 28 + part)),
+    };
+  });
+}
+
+function shape(geometry: Geometry, properties: Partial<Shape> = {}): Shape {
+  return { layer: 0, stroke: null, fill: undefined, geometry, ...properties };
+}
+
+function scene(shapes: Shape[], faded = false): Scene {
+  return {
+    unitsPerMm: 10_000,
+    layers: [
+      { name: "Wires", color: GREEN },
+      { name: "Text", color: RED },
+    ],
+    images: [],
+    items: [{ id: "", parent: null, faded, shapes }],
+  };
+}
+
+const solid = { width: 10, paint: null, dashes: [] };
+const square = [0, 0, 100, 0, 100, 100, 0, 100];
+
+test("lines and points", () => {
+  const drawing = buildDrawing(
+    scene([
+      shape({ type: "polyline", points: [1, 2, 3, 4, 5, 6], closed: false }, { stroke: solid }),
+      shape({ type: "lines", lines: [[], [7, 8]] }, { stroke: { ...solid, paint: RED } }),
+    ]),
+    NO_PAGE,
+  );
+  assert.deepEqual(read(drawing), [
+    { points: [1, 2, 3, 4, 3, 4], radius: 5, color: GREEN },
+    { points: [3, 4, 5, 6, 5, 6], radius: 5, color: GREEN },
+    { points: [7, 8, 7, 8, 7, 8], radius: 5, color: RED },
+  ]);
+  assert.deepEqual(drawing.layers, [[{ type: "primitives", start: 0, count: 3 }], []]);
+});
+
+test("fills are below their outlines", () => {
+  const geometry = { type: "polyline", points: square, closed: true } as const;
+  const primitives = read(
+    buildDrawing(scene([shape(geometry, { fill: RED, stroke: solid })]), NO_PAGE),
+  );
+  assert.deepEqual(
+    primitives.map(({ radius }) => radius),
+    [-1, -1, 5, 5, 5, 5],
+  );
+  // The last line leads back to the first point.
+  assert.deepEqual(primitives.at(-1)?.points, [0, 100, 0, 0, 0, 0]);
+
+  const circle = shape({ type: "circle", center: [5, 6], radius: 9 }, { fill: null });
+  assert.deepEqual(read(buildDrawing(scene([circle]), NO_PAGE)), [
+    { points: [5, 6, 5, 6, 5, 6], radius: 9, color: GREEN },
+  ]);
+});
+
+test("layers, images, and the page are drawn in order", () => {
+  const line = { type: "polyline", points: [0, 0, 1, 1], closed: false } as const;
+  const corners = [0, 0, 1, 0, 0, 1];
+  const image = { type: "image", image: 0, corners, opacity: 51 } as const;
+  const shapes = [
+    shape(line, { stroke: solid, layer: 1 }),
+    shape(line, { stroke: solid }),
+    shape(image),
+    shape(line, { stroke: solid }),
+  ];
+  const drawing = buildDrawing(scene(shapes), { ...NO_PAGE, size: [1, 2] });
+  assert.deepEqual(read(drawing)[2]?.points, [0, 0, 10_000, 0, 10_000, 0]);
+  assert.deepEqual(drawing.page, [{ type: "primitives", start: 0, count: 6 }]);
+  assert.deepEqual(drawing.layers, [
+    [
+      { type: "primitives", start: 6, count: 1 },
+      { type: "image", image: 0, corners, opacity: 0.2 },
+      { type: "primitives", start: 7, count: 1 },
+    ],
+    [{ type: "primitives", start: 8, count: 1 }],
+  ]);
+});
+
+test("what is faded is halfway to the page", () => {
+  const line = { type: "polyline", points: [0, 0, 1, 1], closed: false } as const;
+  const shapes = [shape(line, { stroke: { ...solid, paint: RED } })];
+  const [primitive] = read(buildDrawing(scene(shapes, true), NO_PAGE));
+  assert.deepEqual(primitive?.color, [228, 127, 127, 128]);
+});
+
+test("many primitives", () => {
+  const points = Array.from({ length: 10_000 }, (_, index) => index);
+  const shapes = [shape({ type: "polyline", points, closed: false }, { stroke: solid })];
+  const primitives = read(buildDrawing(scene(shapes), NO_PAGE));
+  assert.equal(primitives.length, 4_999);
+  assert.deepEqual(primitives.at(-1)?.points, [9996, 9997, 9998, 9999, 9998, 9999]);
+});
+
+test("large drawings have less detail", () => {
+  const dashed = { stroke: { ...solid, dashes: [10, 10] } };
+  const shapes = [
+    shape({ type: "circle", center: [0, 0], radius: 100_000 }, { stroke: solid }),
+    shape({ type: "polyline", points: [0, 0, 100, 0], closed: false }, dashed),
+    shape({ type: "arc", points: [100_000, 0, 0, 100_000, -100_000, 0] }, { stroke: solid }),
+  ];
+  const count = (maxDetailed?: number) =>
+    read(buildDrawing(scene(shapes), NO_PAGE, maxDetailed)).length;
+  const all = count();
+  assert.ok(all > 200, `${all}`);
+  assert.equal(count(all), all);
+  // The circle has 16 lines, the line is solid, and the arc has as many as it needs up to 16.
+  assert.equal(count(0), 16 + 1 + 16);
+  // Only what comes after the limit is reached.
+  const circle = read(buildDrawing(scene(shapes.slice(0, 1)), NO_PAGE)).length;
+  assert.equal(count(1), circle + 1 + 16);
+});
+
+test("arcs go through their points", () => {
+  const isOn = (line: readonly number[], x: number, y: number) =>
+    line.some((_, at) => at % 2 === 0 && Math.hypot(line[at]! - x, line[at + 1]! - y) < 30);
+  for (const [points, sideX, sideY] of [
+    [[1000, 0, 707, 707, 0, 1000], 924, 383],
+    [[1000, 0, -707, -707, 0, 1000], 0, -1000],
+    [[0, 1000, 707, 707, 1000, 0], 924, 383],
+    [[1000, 0, -707, 707, 0, -1000], 0, 1000],
+  ] as const) {
+    const line = arcLine(points, 0.1);
+    assert.deepEqual(
+      [...line.slice(0, 2), ...line.slice(-2)],
+      [...points.slice(0, 2), ...points.slice(-2)],
+    );
+    assert.ok(isOn(line, points[2], points[3]), `${points}`);
+    assert.ok(isOn(line, sideX, sideY), `${points}`);
+    for (let at = 0; at < line.length; at += 2) {
+      assert.ok(Math.abs(Math.hypot(line[at]!, line[at + 1]!) - 1000) < 1);
+    }
+  }
+  assert.deepEqual(arcLine([0, 0, 1, 1, 2, 2], 1), [0, 0, 1, 1, 2, 2]);
+});
+
+test("dashes go on around corners", () => {
+  assert.deepEqual(dashedLines([0, 0, 10, 0, 10, 10], [6, 2]), [
+    [0, 0, 6, 0],
+    [8, 0, 10, 0, 10, 4],
+    [10, 6, 10, 10],
+  ]);
+  // The third length is a dash the first time and a gap the second.
+  assert.deepEqual(dashedLines([0, 0, 12, 0], [1, 2, 3]), [
+    [0, 0, 1, 0],
+    [3, 0, 6, 0],
+    [7, 0, 9, 0],
+  ]);
+  assert.deepEqual(dashedLines([0, 0, 5, 0], [0, 2]), [
+    [0, 0, 0, 0],
+    [2, 0, 2, 0],
+    [4, 0, 4, 0],
+  ]);
+  for (const dashes of [[], [0, 0], [1, 1]]) {
+    assert.equal(dashedLines([0, 0, 1e6, 0], dashes), null);
+  }
+});

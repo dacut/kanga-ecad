@@ -197,7 +197,7 @@ Electron can run the server as a separate process instead.
    the page is still missing.
 3. **Viewer.** A read-only server on local disk and the web viewer. The protocol has revision numbers
    and live changes from the start. Try Tauri on Linux here. *Done:* the server, which has no
-   sign-in yet and so only listens on its own computer unless told otherwise.
+   sign-in yet and so only listens on its own computer unless told otherwise, and the web viewer.
 4. **Footprints and boards** in the viewer.
 5. **Editing.** Commands, the log, undo, saving, and conflicts, for schematics: moving, properties,
    and wires first, then placing symbols from libraries. Tests run several simulated clients with

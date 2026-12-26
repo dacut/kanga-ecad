@@ -70,6 +70,47 @@ jobs:
       # (with a message) since there is no KiCad checkout here.
       - run: cargo test --workspace --all-features
 
+  web:
+    name: Web viewer
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - id: rust-version
+        run: echo "version=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.rust-version.outputs.version }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - run: cargo build -p kanga-server
+
+      - run: npm ci
+        working-directory: web
+
+      - run: npm run check && npm test && npm run build
+        working-directory: web
+
+      # WebKit is what Tauri uses on Linux and macOS.
+      - run: npx playwright install --with-deps chromium-headless-shell webkit
+        working-directory: web
+
+      - run: npm run test:browser
+        working-directory: web
+
+      - run: npm run test:browser
+        working-directory: web
+        env:
+          KANGA_BROWSER: webkit
+
   # Everything has to build for the browser, even though the server does the work for now (see
   # docs/architecture.md). This catches dependencies and code that do not; it does not catch uses
   # of threads or the clock, which build but fail when they run.

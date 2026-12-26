@@ -1,0 +1,28 @@
+{
+  "name": "@kanga-ecad/web",
+  "version": "0.1.0",
+  "description": "The web viewer of kanga-ecad",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "build": "node build.ts",
+    "check": "tsc && prettier --check .",
+    "format": "prettier --write .",
+    "test": "node --test 'test/*.test.ts'",
+    "test:browser": "node --test 'test/browser/*.test.ts'"
+  },
+  "dependencies": {
+    "earcut": "3.3.0"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.12",
+    "esbuild": "0.28.2",
+    "playwright": "1.66.1",
+    "prettier": "3.10.3",
+    "typescript": "7.1.2"
+  }
+}
