@@ -68,6 +68,10 @@ pub enum ParseErrorKind {
     /// [`parse`](crate::parse) found more than one top-level value. The error offset points at
     /// the second one.
     TrailingContent,
+
+    /// Reading the text takes more memory than
+    /// [`ParseOptions::max_memory`](crate::ParseOptions::max_memory).
+    TooLarge,
 }
 
 impl fmt::Display for ParseErrorKind {
@@ -80,6 +84,7 @@ impl fmt::Display for ParseErrorKind {
             Self::TooDeep => "lists nested too deeply",
             Self::NoValue => "expected an S-expression",
             Self::TrailingContent => "unexpected content after S-expression",
+            Self::TooLarge => "too large to read with the memory allowed",
         })
     }
 }

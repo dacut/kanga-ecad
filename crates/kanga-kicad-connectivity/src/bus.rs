@@ -3,7 +3,7 @@
 
 use {
     crate::names::{Name, escaped_name, joined_name},
-    kanga_kicad_common::Budget,
+    kanga_kicad_common::{Budget, Loan, OverBudget},
     kanga_kicad_net_name::{
         GroupBus, MAX_MEMBER_BYTES, MAX_MEMBERS, escape_net_name, escaped_len, parse_group,
         parse_vector,
@@ -22,8 +22,23 @@ const MAX_STEPS: usize = 4 * MAX_MEMBERS;
 /// The deepest aliases may nest.
 const MAX_DEPTH: usize = 64;
 
-/// Bus aliases: a name and the members it stands for.
-pub(crate) type BusAliases = BTreeMap<String, Vec<String>>;
+/// Bus aliases: a name (without spaces around it) and the members it stands for.
+pub(crate) struct BusAliases<'a> {
+    by_name: BTreeMap<&'a str, &'a [String]>,
+    _loan: Loan<'a>,
+}
+
+impl<'a> BusAliases<'a> {
+    pub fn new(
+        aliases: &'a BTreeMap<String, Vec<String>>,
+        budget: &'a Budget,
+    ) -> Result<Self, OverBudget> {
+        let entry = 2 * size_of::<(&str, &[String])>();
+        let _loan = budget.lend(aliases.len().saturating_mul(entry))?;
+        let by_name = aliases.iter().map(|(k, v)| (k.trim(), v.as_slice())).collect();
+        Ok(Self { by_name, _loan })
+    }
+}
 
 /// The shape of a bus.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -67,11 +82,9 @@ impl BusSchema {
     /// Parses bus text (escaped for nets), or `None` for a name that is not a bus, text that is
     /// malformed, or an alias that refers to itself. Its members are charged to `budget`, without
     /// which there is no bus either.
-    pub fn parse(text: &str, aliases: &BusAliases, budget: &Budget) -> Option<Self> {
-        let entry = 2 * size_of::<(&str, &Vec<String>)>();
-        let _loan = budget.lend(aliases.len().saturating_mul(entry)).ok()?;
+    pub fn parse(text: &str, aliases: &BusAliases<'_>, budget: &Budget) -> Option<Self> {
         let mut parser = Parser {
-            aliases: aliases.iter().map(|(k, v)| (k.trim(), v)).collect(),
+            aliases,
             active: BTreeSet::new(),
             steps: 0,
             bytes: 0,
@@ -138,7 +151,7 @@ pub(crate) fn align(left: &BusSchema, right: &BusSchema) -> (Vec<(usize, usize)>
 }
 
 struct Parser<'a> {
-    aliases: BTreeMap<&'a str, &'a Vec<String>>,
+    aliases: &'a BusAliases<'a>,
     active: BTreeSet<String>,
     steps: usize,
 
@@ -227,7 +240,7 @@ impl Parser<'_> {
         let Ok(_loan) = self.budget.lend_for_text(text) else { return false };
         let key = unescape(text).replace("\\ ", " ").trim().to_owned();
 
-        let Some(members) = self.aliases.get(key.as_str()).copied() else {
+        let Some(members) = self.aliases.by_name.get(key.as_str()).copied() else {
             return self.expand(text, prefix, path, false);
         };
 
@@ -299,8 +312,11 @@ fn find_prefix_end(escaped: &str, plain: &str, plain_end: usize) -> Option<usize
 mod tests {
     use super::*;
 
-    fn parse(text: &str, aliases: &BusAliases) -> Option<BusSchema> {
-        BusSchema::parse(text, aliases, &Budget::unlimited())
+    type Aliases = BTreeMap<String, Vec<String>>;
+
+    fn parse(text: &str, aliases: &Aliases) -> Option<BusSchema> {
+        let budget = Budget::unlimited();
+        BusSchema::parse(text, &BusAliases::new(aliases, &budget).unwrap(), &budget)
     }
 
     fn names(schema: &BusSchema) -> Vec<&str> {
@@ -309,7 +325,7 @@ mod tests {
 
     #[test]
     fn vectors() {
-        let none = BusAliases::new();
+        let none = Aliases::new();
         let d = parse("D[0..3]", &none).unwrap();
         assert_eq!(d.shape, Shape::Vector);
         assert_eq!(d.prefix, "D");
@@ -325,7 +341,7 @@ mod tests {
 
     #[test]
     fn groups_and_aliases() {
-        let mut aliases = BusAliases::new();
+        let mut aliases = Aliases::new();
         aliases.insert("SPI".to_owned(), vec!["MOSI".to_owned(), "MISO".to_owned()]);
         aliases.insert("LOOP".to_owned(), vec!["LOOP".to_owned()]);
 
@@ -357,7 +373,8 @@ mod tests {
 
     #[test]
     fn memory() {
-        let none = BusAliases::new();
+        let (none, unlimited) = (Aliases::new(), Budget::unlimited());
+        let none = BusAliases::new(&none, &unlimited).unwrap();
         let spent = |text: &str| {
             let budget = Budget::unlimited();
             let schema = BusSchema::parse(text, &none, &budget).unwrap();
@@ -383,7 +400,7 @@ mod tests {
 
     #[test]
     fn limits() {
-        let mut aliases = BusAliases::new();
+        let mut aliases = Aliases::new();
 
         // Too many members in all, though each vector is within the limit.
         assert!(parse("{A[0..40000] B[0..40000]}", &aliases).is_none());

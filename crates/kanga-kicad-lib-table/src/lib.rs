@@ -28,7 +28,7 @@ mod options;
 
 use kanga_kicad_sexpr::{
     Context, DecodeError, EncodeError, FormatMode, FromSexpr, List, ListDecoder, ParseOptions,
-    ReadError, StringSyntax, ToSexpr, Value, from_str,
+    ReadError, StringSyntax, ToSexpr, Value, from_str, shorten,
 };
 
 pub use options::{OPTION_SEPARATOR, UnwritableOptions, format_options, parse_options};
@@ -158,7 +158,9 @@ impl FromSexpr for LibTable {
 fn parse_version(child: ListDecoder<'_>, ctx: &Context) -> Result<u32, DecodeError> {
     let value = child.value();
     let text: String = child.single(ctx)?;
-    text.parse().map_err(|_| DecodeError::invalid(format!("invalid table version `{text}`"), value))
+    text.parse().map_err(|_| {
+        DecodeError::invalid(format!("invalid table version `{}`", shorten(&text)), value)
+    })
 }
 
 impl ToSexpr for LibTable {

@@ -76,6 +76,7 @@ mod bus;
 mod geometry;
 mod graph;
 mod names;
+mod points;
 
 use {
     crate::graph::{ItemKey, NetKind as GraphKind},

@@ -11,7 +11,7 @@ use {
     kanga_kicad_common::{Angle, PcbCoord, PcbPoint},
     kanga_kicad_layer::Layer,
     kanga_kicad_sexpr::{
-        Atom, Context, DecodeError, EncodeError, FromSexpr, List, ListDecoder, Value, pair,
+        Atom, Context, DecodeError, EncodeError, FromSexpr, List, ListDecoder, Value, pair, shorten,
     },
     std::{cmp::Ordering, collections::BTreeMap},
 };
@@ -392,7 +392,7 @@ impl PadstackReader {
         }
 
         let layer = Layer::from_name(&name).filter(|layer| layer.is_copper()).ok_or_else(|| {
-            DecodeError::invalid(format!("`{name}` is not a copper layer"), value)
+            DecodeError::invalid(format!("`{}` is not a copper layer", shorten(&name)), value)
         })?;
 
         let target = match self.mode {

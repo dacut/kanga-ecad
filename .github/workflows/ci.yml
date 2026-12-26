@@ -89,7 +89,9 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      # The server needs a network, which Tokio does not have there.
+      #
       # Zstandard, in kanga-kicad-package, is C, which Clang compiles for WebAssembly.
-      - run: cargo build --workspace --all-features --target wasm32-unknown-unknown
+      - run: cargo build --workspace --exclude kanga-server --all-features --target wasm32-unknown-unknown
         env:
           CC_wasm32_unknown_unknown: clang

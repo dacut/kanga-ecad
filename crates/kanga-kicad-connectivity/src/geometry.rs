@@ -2,7 +2,10 @@
 //! (KiCad's `ExtractScreenFacts` and `BuildScreenIslands`).
 
 use {
-    crate::area::{Area, squared_distance},
+    crate::{
+        area::{Area, squared_distance},
+        points::PointTree,
+    },
     kanga_kicad_common::{Budget, OverBudget, Point, Property, Uuid},
     kanga_kicad_design::Design,
     kanga_kicad_net_class::ClassNames,
@@ -473,6 +476,53 @@ struct Port {
     contact: Contact,
 }
 
+/// Connects segments to the points inside them.
+fn add_points_inside(
+    items: &[ItemFact],
+    points: &mut BTreeMap<Position, Vec<Port>>,
+    budget: &Budget,
+) -> Result<(), OverBudget> {
+    let count = items.iter().filter(|item| item.segment.is_some()).count();
+    // The points of all segments, and of one, whose list can have room for twice as many.
+    let _loan = budget.lend(
+        count
+            .saturating_mul(size_of::<((Position, Position), usize)>())
+            .saturating_add(points.len().saturating_mul(size_of::<&mut Vec<Port>>()))
+            .saturating_add(points.len().saturating_mul(2 * size_of::<usize>())),
+    )?;
+    let mut segments = Vec::with_capacity(count);
+    segments.extend(items.iter().enumerate().filter_map(|(index, item)| {
+        let (a, b) = item.segment?;
+        Some(((a.min(b), a.max(b)), index))
+    }));
+    segments.sort_unstable();
+    let tree = PointTree::new(points.keys().copied(), budget)?;
+    let mut points: Vec<&mut Vec<Port>> = points.values_mut().collect();
+    let mut inside = Vec::new();
+
+    // All segments can be on top of each other, so points are only looked for once for the same.
+    for same in segments.chunk_by(|(left, _), (right, _)| left == right) {
+        let (a, b) = same[0].0;
+        inside.clear();
+        tree.near(a, b, &mut |position, at| {
+            if position != a && position != b && on_segment(a, b, position) {
+                inside.push(at);
+            }
+        });
+
+        for &(_, index) in same {
+            let contact = if items[index].kind == Kind::Bus { Contact::Bus } else { Contact::Wire };
+            budget.spend_each(inside.len(), 2 * size_of::<Port>())?;
+
+            for &at in &inside {
+                points[at].push(Port { item: index, contact });
+            }
+        }
+    }
+
+    Ok(())
+}
+
 /// Unites items that meet (KiCad's `BuildScreenIslands`).
 fn build_islands(items: &[ItemFact], budget: &Budget) -> Vec<Island> {
     let mut points: BTreeMap<Position, Vec<Port>> = BTreeMap::new();
@@ -494,47 +544,13 @@ fn build_islands(items: &[ItemFact], budget: &Budget) -> Vec<Island> {
         }
     }
 
-    // Segments, by their leftmost x, to find the points inside them. Points are visited from left
-    // to right; segments are active from their leftmost x to their rightmost.
-    let mut segments: Vec<(i64, i64, usize)> = items
-        .iter()
-        .enumerate()
-        .filter_map(|(index, item)| {
-            let (a, b) = item.segment?;
-            Some((a.0.min(b.0) - 2, a.0.max(b.0) + 2, index))
-        })
-        .collect();
-    segments.sort_unstable();
+    if add_points_inside(items, &mut points, budget).is_err() {
+        return Vec::new();
+    }
 
     let mut sets = UnionFind::new(items.len());
-    let (mut next, mut active): (usize, Vec<(i64, usize)>) = (0, Vec::new());
 
-    for (&position, ports) in &mut points {
-        while let Some(&(min_x, max_x, index)) = segments.get(next)
-            && min_x <= position.0
-        {
-            active.push((max_x, index));
-            next += 1;
-        }
-
-        active.retain(|(max_x, _)| *max_x >= position.0);
-        let before = ports.len();
-
-        for &(_, index) in &active {
-            let Some((a, b)) = items[index].segment else { continue };
-
-            if position != a && position != b && on_segment(a, b, position) {
-                let contact =
-                    if items[index].kind == Kind::Bus { Contact::Bus } else { Contact::Wire };
-                ports.push(Port { item: index, contact });
-            }
-        }
-
-        // All segments can be on top of each other.
-        if budget.spend_each(ports.len() - before, size_of::<Port>()).is_err() {
-            return Vec::new();
-        }
-
+    for ports in points.values_mut() {
         let has_bus = ports.iter().any(|p| p.contact == Contact::Bus);
 
         for port in ports.iter_mut() {

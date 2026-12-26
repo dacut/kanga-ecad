@@ -5,7 +5,7 @@ use {
         InstancePath, PinMapOverride, ProjectInstances, Variant, VariantBase, VariantOwner,
         decode_projects, encode_projects, encode_variants,
     },
-    kanga_kicad_common::{CustomProperties, Point, Property, Uuid},
+    kanga_kicad_common::{CustomProperties, FieldNames, Point, Property, Uuid},
     kanga_kicad_sexpr::{
         Atom, Context, DecodeError, EncodeError, Entry, FromSexpr, List, ListDecoder, ToSexpr,
         Value, pair,
@@ -241,7 +241,13 @@ impl PlacedSymbol {
     /// regard to case) replaces the existing one, unless that name was already read, in which
     /// case it becomes a user field; a user field with a taken name is renamed `name_1` through
     /// `name_9`, or dropped.
-    fn add_field(&mut self, mut property: Property, mandatory_read: &mut [bool; 5]) {
+    /// `names` has the names of the fields so far.
+    fn add_field(
+        &mut self,
+        mut property: Property,
+        mandatory_read: &mut [bool; 5],
+        names: &mut FieldNames,
+    ) {
         if let Some(index) =
             SYMBOL_FIELDS.iter().position(|n| n.eq_ignore_ascii_case(&property.name))
             && !mandatory_read[index]
@@ -252,19 +258,10 @@ impl PlacedSymbol {
             return;
         }
 
-        if self.properties.iter().any(|p| p.name == property.name) {
-            let base = property.name.clone();
-
-            match (1..=9)
-                .map(|n| format!("{base}_{n}"))
-                .find(|name| !self.properties.iter().any(|p| &p.name == name))
-            {
-                Some(name) => property.name = name,
-                None => return,
-            }
+        if let Some(name) = names.take(property.name) {
+            property.name = name;
+            self.properties.push(property);
         }
-
-        self.properties.push(property);
     }
 
     fn set_field_text(&mut self, index: usize, mut text: String, ctx: &Context) {
@@ -282,6 +279,7 @@ impl FromSexpr for PlacedSymbol {
         let mut d = ListDecoder::new(value, "symbol")?;
         let mut symbol = Self::new("");
         let mut mandatory_read = [false; 5];
+        let mut names = FieldNames::new(SYMBOL_FIELDS);
 
         let mut instances = Vec::new();
 
@@ -379,7 +377,7 @@ impl FromSexpr for PlacedSymbol {
                     } else if property.name == LEGACY_SIM_ENABLE {
                         symbol.exclude_from_sim = property.value == "N";
                     } else {
-                        symbol.add_field(property, &mut mandatory_read);
+                        symbol.add_field(property, &mut mandatory_read, &mut names);
                     }
                 }
 

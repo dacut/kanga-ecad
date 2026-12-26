@@ -1,0 +1,36 @@
+[package]
+name = "kanga-server"
+description = "Serves electronic designs to web viewers"
+keywords = ["eda", "kicad", "server", "viewer"]
+categories = ["web-programming::http-server"]
+authors.workspace = true
+edition.workspace = true
+homepage.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[dependencies]
+axum.workspace = true
+getrandom.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+kanga-kicad-common.workspace = true
+kanga-kicad-design.workspace = true
+kanga-kicad-project.workspace = true
+kanga-live.workspace = true
+kanga-protocol.workspace = true
+kanga-storage.workspace = true
+kanga-storage-disk.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+tower-http.workspace = true
+
+[dev-dependencies]
+futures-util.workspace = true
+kanga-scene.workspace = true
+tokio = { workspace = true, features = ["io-util", "test-util"] }
+tokio-tungstenite.workspace = true
+tower.workspace = true

@@ -5,17 +5,26 @@ use {
         DesignLimits, FileError, LoadError, LoadOptions, Problem, Project, ProjectFile,
         TopLevelSheet, files,
     },
-    kanga_kicad_common::Uuid,
+    kanga_kicad_common::{Budget, OverBudget, Uuid},
     kanga_kicad_schematic::{Schematic, Sheet},
     kanga_kicad_sexpr::ReadError,
     std::{
         collections::{BTreeMap, HashMap, HashSet},
+        fmt::{self, Write as _},
         iter,
     },
 };
 
 /// The longest path that variables can make if the design is limited, in bytes.
 const MAX_EXPANDED_BYTES: usize = 32 << 10;
+
+/// The most memory that a project file takes for each byte of its text, and what is made from it.
+/// An object with one short value takes the most.
+const PROJECT_FILE_MEMORY: u64 = 128;
+
+/// The most memory that a top-level sheet in the project file takes besides, which is written again
+/// if one of them is missing.
+const TOP_LEVEL_SHEET_MEMORY: u64 = 2_000;
 
 /// Loads a project without reading files itself: it says which files it wants, and its caller
 /// supplies them.
@@ -82,6 +91,9 @@ struct DesignSize {
     /// The same for [`DesignLimits::sheets`].
     least_sheets: usize,
 
+    /// How much is left of [`DesignLimits::memory`].
+    memory_left: u64,
+
     /// Whether it is certain that the design is larger than allowed.
     is_exceeded: bool,
 }
@@ -120,6 +132,7 @@ impl ProjectLoader {
                 contents: HashMap::new(),
                 least_bytes: 0,
                 least_sheets: 0,
+                memory_left: limits.memory,
                 is_exceeded: false,
             }),
         }
@@ -150,15 +163,19 @@ impl ProjectLoader {
         };
 
         if self.file.is_none() {
-            self.supply_project_file(text);
+            self.supply_project_file(bytes, text);
         } else {
             self.supply_schematic(path, bytes, text);
         }
     }
 
-    fn supply_project_file(&mut self, text: Result<Option<String>, FileError>) {
+    fn supply_project_file(&mut self, bytes: u64, text: Result<Option<String>, FileError>) {
+        self.use_memory(bytes.saturating_mul(PROJECT_FILE_MEMORY));
+
         let missing = matches!(text, Ok(None));
         let file = match text {
+            // This is not looked at again.
+            Ok(Some(_)) if self.is_exceeded() => Ok(ProjectFile::default()),
             Ok(Some(text)) => ProjectFile::parse(&text).map_err(LoadError::InvalidProjectFile),
             Ok(None) => Ok(ProjectFile::default()),
             Err(error) => Err(LoadError::Unreadable(error)),
@@ -183,13 +200,15 @@ impl ProjectLoader {
 
         for root in roots {
             // Each counts, even if they all have the same file.
+            let file = self.in_project(&root.filename);
             self.count_use(1);
+            self.use_memory(TOP_LEVEL_SHEET_MEMORY + file_memory(&file));
 
             if self.is_exceeded() {
                 break;
             }
 
-            self.want(self.in_project(&root.filename), None);
+            self.want(file, None);
         }
     }
 
@@ -212,20 +231,33 @@ impl ProjectLoader {
 
         let supplied = match text {
             Ok(Some(text)) => {
-                let parsed = if self.options.lenient {
-                    Schematic::parse_lenient(&text)
-                } else {
-                    Schematic::parse(&text)
-                };
+                let memory_left = self.size.as_ref().map_or(u64::MAX, |size| size.memory_left);
 
-                match parsed {
-                    Ok(schematic) => Supplied::Read(Box::new(schematic)),
+                match Schematic::parse_within(&text, self.options.lenient, memory_left) {
+                    Ok((schematic, memory)) => {
+                        self.use_memory(memory);
+                        Supplied::Read(Box::new(schematic))
+                    }
+                    Err(ReadError::TooLarge) => {
+                        self.exceed();
+                        return;
+                    }
                     Err(error) => Supplied::Invalid(error),
                 }
             }
             Ok(None) => Supplied::Missing,
             Err(error) => Supplied::Unreadable(error),
         };
+
+        match &supplied {
+            Supplied::Invalid(error) => self.use_memory(problem_memory(path, error) as u64),
+            Supplied::Unreadable(error) => self.use_memory(problem_memory(path, error) as u64),
+            Supplied::Missing | Supplied::Read(_) => {}
+        }
+
+        if self.is_exceeded() {
+            return;
+        }
 
         let files = match &supplied {
             Supplied::Read(schematic) => self.want_children(path, schematic),
@@ -271,6 +303,11 @@ impl ProjectLoader {
                     break;
                 };
                 self.count((path.len() + child.len()) as u64);
+                self.use_memory(file_memory(&child));
+
+                if self.is_exceeded() {
+                    break;
+                }
 
                 if is_limited {
                     files.push(child.clone());
@@ -280,10 +317,7 @@ impl ProjectLoader {
                     }
                 }
 
-                if self.is_exceeded() {
-                    break;
-                }
-
+                // This does nothing if that was too much.
                 self.want(child, index);
             }
         }
@@ -334,6 +368,18 @@ impl ProjectLoader {
             None => u64::MAX,
         };
 
+        let memory = match &self.size {
+            Some(size) => Budget::new(size.memory_left),
+            None => Budget::unlimited(),
+        };
+        let limits = self.options.limits.unwrap_or(DesignLimits {
+            bytes: u64::MAX,
+            sheets: usize::MAX,
+            depth: usize::MAX,
+            memory: u64::MAX,
+        });
+        let too_large = |_: OverBudget| LoadError::TooLarge(limits);
+
         let mut project = Project {
             name: self.name().to_owned(),
             file_path: self.file_path.clone(),
@@ -350,19 +396,20 @@ impl ProjectLoader {
                 .push(Problem::MissingFile { file: self.file_path, referenced_by: None });
         }
 
-        let mut assembler =
-            Assembler { files: self.schematics, variables: &variables, project: &mut project };
+        let mut assembler = Assembler {
+            files: self.schematics,
+            variables: &variables,
+            project: &mut project,
+            memory: &memory,
+        };
 
         for file in &top_level {
-            assembler.load(file, None, &mut Vec::new());
+            assembler.load(file, None, &mut Vec::new()).map_err(too_large)?;
         }
 
         project.top_level = top_level;
-
-        match (project.repair_within(bytes_left), self.options.limits) {
-            (Err(_), Some(limits)) => Err(LoadError::TooLarge(limits)),
-            _ => Ok(project),
-        }
+        project.repair_within(bytes_left, &memory).map_err(too_large)?;
+        Ok(project)
     }
 
     /// As KiCad's `PROJECT_FILE::LoadFromFile`: a project file without `top_level_sheets` gets
@@ -473,6 +520,16 @@ impl ProjectLoader {
         }
     }
 
+    /// Uses up memory that the files take.
+    fn use_memory(&mut self, bytes: u64) {
+        if let Some(size) = &mut self.size {
+            match size.memory_left.checked_sub(bytes) {
+                Some(left) => size.memory_left = left,
+                None => self.exceed(),
+            }
+        }
+    }
+
     fn is_exceeded(&self) -> bool {
         self.size.as_ref().is_some_and(|size| size.is_exceeded)
     }
@@ -533,6 +590,30 @@ impl DesignSize {
     }
 }
 
+/// The most memory that the path of a file takes that a sheet has, in all of the lists that it is
+/// in.
+fn file_memory(path: &str) -> u64 {
+    1_000 + 8 * path.len() as u64
+}
+
+/// How much memory a problem with a file takes, given what it is.
+fn problem_memory(file: &str, error: &impl fmt::Display) -> usize {
+    /// Counts what is written.
+    struct Length(usize);
+
+    impl fmt::Write for Length {
+        fn write_str(&mut self, text: &str) -> fmt::Result {
+            self.0 += text.len();
+            Ok(())
+        }
+    }
+
+    let mut length = Length(0);
+    // What is counted so far is enough if this fails.
+    let _ = write!(length, "{error}");
+    4 * size_of::<Problem>() + file.len() + 2 * length.0
+}
+
 /// The files of the sheets in `schematic`, which is at `file`, with `None` for those that variables
 /// make longer than `max_bytes`.
 fn children(
@@ -553,14 +634,33 @@ struct Assembler<'a> {
     files: BTreeMap<String, Supplied>,
     variables: &'a BTreeMap<String, String>,
     project: &'a mut Project,
+
+    /// What is left for problems, which there can be for every use of a file.
+    memory: &'a Budget,
 }
 
 impl Assembler<'_> {
-    fn load(&mut self, file: &str, referenced_by: Option<&str>, ancestors: &mut Vec<String>) {
+    fn load(
+        &mut self,
+        file: &str,
+        referenced_by: Option<&str>,
+        ancestors: &mut Vec<String>,
+    ) -> Result<(), OverBudget> {
         if !self.project.schematics.contains_key(file) {
             let owned = file.to_owned();
 
             // Problems stay, to be reported for each sheet that uses the file.
+            match self.files.get(file) {
+                Some(Supplied::Read(_)) => {}
+                Some(Supplied::Unreadable(error)) => {
+                    self.memory.spend(problem_memory(file, error))?;
+                }
+                Some(Supplied::Invalid(error)) => self.memory.spend(problem_memory(file, error))?,
+                Some(Supplied::Missing) | None => {
+                    self.memory.spend(problem_memory(file, &referenced_by.unwrap_or_default()))?;
+                }
+            }
+
             let problem = match self.files.get(file) {
                 Some(Supplied::Read(_)) => None,
                 Some(Supplied::Unreadable(error)) => {
@@ -577,7 +677,7 @@ impl Assembler<'_> {
 
             if let Some(problem) = problem {
                 self.project.problems.push(problem);
-                return;
+                return Ok(());
             }
 
             if let Some(Supplied::Read(schematic)) = self.files.remove(file) {
@@ -585,10 +685,10 @@ impl Assembler<'_> {
             }
         } else if !ancestors.is_empty() {
             // Already loaded through another sheet; its subsheets have been followed.
-            return;
+            return Ok(());
         }
 
-        let Some(schematic) = self.project.schematics.get(file) else { return };
+        let Some(schematic) = self.project.schematics.get(file) else { return Ok(()) };
         let children: Vec<String> =
             children(file, schematic, self.variables, usize::MAX).flatten().collect();
 
@@ -596,14 +696,16 @@ impl Assembler<'_> {
 
         for child in children {
             if ancestors.contains(&child) {
+                self.memory.spend(problem_memory(file, &child))?;
                 self.project
                     .problems
                     .push(Problem::Recursion { file: child, referenced_by: file.to_owned() });
             } else {
-                self.load(&child, Some(file), ancestors);
+                self.load(&child, Some(file), ancestors)?;
             }
         }
 
         ancestors.pop();
+        Ok(())
     }
 }

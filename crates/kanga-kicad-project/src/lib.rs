@@ -36,7 +36,7 @@ mod project_file;
 mod repair;
 
 use {
-    kanga_kicad_common::Uuid,
+    kanga_kicad_common::{Budget, OverBudget, Uuid},
     kanga_kicad_schematic::{InstancePath, Item, Schematic, Sheet},
     kanga_kicad_sexpr::{EncodeError, ReadError},
     std::{collections::BTreeMap, error::Error, fmt},
@@ -82,6 +82,11 @@ pub struct DesignLimits {
     /// This also keeps loading from running out of stack, which would end the program. Up to 300 is
     /// safe on threads with 2 MiB of stack, which is what Rust gives them.
     pub depth: usize,
+
+    /// The most memory that the project can take, in bytes, roughly. This includes what it takes to
+    /// read its files, whose text can be hundreds of times smaller, and to repair it. KiCad's own
+    /// demos count as 20 to 40 times the size of their files.
+    pub memory: u64,
 }
 
 impl DesignLimits {
@@ -184,10 +189,10 @@ impl fmt::Display for LoadError {
             Self::Unreadable(e) => write!(f, "cannot read the project file: {e}"),
             Self::InvalidProjectFile(e) => write!(f, "invalid project file: {e}"),
             Self::Incomplete(files) => write!(f, "files not supplied: {}", files.join(", ")),
-            Self::TooLarge(DesignLimits { bytes, sheets, depth }) => write!(
+            Self::TooLarge(DesignLimits { bytes, sheets, depth, memory }) => write!(
                 f,
                 "the design has more than {bytes} bytes or {sheets} sheets, counting each use, or \
-                 more than {depth} levels of sheets"
+                 more than {depth} levels of sheets, or takes more than {memory} bytes of memory"
             ),
         }
     }
@@ -314,6 +319,13 @@ impl Project {
     /// A sheet whose file is missing is still a use of a sheet (with nothing inside it), as in
     /// KiCad; one whose file is one of its own ancestors is left out.
     pub fn rebuild_hierarchy(&mut self) {
+        // This cannot be exceeded.
+        let _ = self.rebuild_hierarchy_within(&Budget::unlimited());
+    }
+
+    /// Does what [`rebuild_hierarchy`](Self::rebuild_hierarchy) does, but stops if there is not
+    /// enough `memory`.
+    fn rebuild_hierarchy_within(&mut self, memory: &Budget) -> Result<(), OverBudget> {
         // KiCad keeps the top-level sheets on a virtual root and visits them as it does any
         // sheets: all are at the origin, so in UUID order.
         let mut roots = self.top_level_sheets();
@@ -341,11 +353,13 @@ impl Project {
                 page,
                 virtual_page: hierarchy.len() + 1,
             };
-            self.collect_paths(path, &variables, &mut hierarchy, &mut vec![root.filename]);
+            let ancestors = &mut vec![root.filename];
+            self.collect_paths(path, &variables, &mut hierarchy, ancestors, memory)?;
         }
 
         hierarchy.sort_by(hierarchy::compare_sheet_paths);
         self.hierarchy = hierarchy;
+        Ok(())
     }
 
     /// Adds `path` and, depth first, the sheets inside it (KiCad's `BuildSheetList`).
@@ -355,12 +369,14 @@ impl Project {
         variables: &BTreeMap<String, String>,
         out: &mut Vec<SheetPath>,
         ancestors: &mut Vec<String>,
-    ) {
+        memory: &Budget,
+    ) -> Result<(), OverBudget> {
+        memory.spend(path.memory())?;
         let file = path.file.clone();
         let parent = path.path.clone();
         out.push(path);
 
-        let Some(schematic) = self.schematics.get(&file) else { return };
+        let Some(schematic) = self.schematics.get(&file) else { return Ok(()) };
 
         for sheet in sorted_sheets(schematic) {
             let Some(child_file) = sheet.file_name() else { continue };
@@ -394,9 +410,11 @@ impl Project {
             };
 
             ancestors.push(child_file);
-            self.collect_paths(child, variables, out, ancestors);
+            self.collect_paths(child, variables, out, ancestors, memory)?;
             ancestors.pop();
         }
+
+        Ok(())
     }
 
     /// Whether `path` belongs to this project: it starts at one of the top-level sheets

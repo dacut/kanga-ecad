@@ -1,8 +1,11 @@
 //! Tokenizing and parsing, following KiCad's `DSNLEXER` (non-Specctra mode) in
 //! `common/dsnlexer.cpp`.
 
-use crate::{
-    Atom, AtomKind, Comment, Document, Item, List, ParseError, ParseErrorKind, Span, Value,
+use {
+    crate::{
+        Atom, AtomKind, Comment, Document, Item, List, ParseError, ParseErrorKind, Span, Value,
+    },
+    std::cell::Cell,
 };
 
 /// The deepest list nesting the parser accepts.
@@ -18,17 +21,28 @@ pub const MAX_DEPTH: usize = 256;
 pub struct ParseOptions {
     /// How quoted strings are read.
     pub strings: StringSyntax,
+
+    /// The most memory that reading the text can take, in bytes, or `None` if there is no limit.
+    /// Lists of short values take many times the memory that their text does. What a value counts
+    /// as is its [`parsing_memory`](Value::parsing_memory).
+    pub max_memory: Option<u64>,
 }
 
 impl ParseOptions {
     /// The default options, suitable for all KiCad files except library tables.
     pub const fn new() -> Self {
-        Self { strings: StringSyntax::Standard }
+        Self { strings: StringSyntax::Standard, max_memory: None }
     }
 
     /// Returns these options with `strings` set.
     pub const fn with_strings(mut self, strings: StringSyntax) -> Self {
         self.strings = strings;
+        self
+    }
+
+    /// Returns these options with `max_memory` set.
+    pub const fn with_max_memory(mut self, bytes: u64) -> Self {
+        self.max_memory = Some(bytes);
         self
     }
 }
@@ -100,6 +114,15 @@ pub fn parse_document_with(source: &str, options: &ParseOptions) -> Result<Docum
 
     // Open lists: offset of the '(' and the items collected so far.
     let mut stack: Vec<(usize, Vec<Value>)> = Vec::new();
+    let memory_left = Cell::new(options.max_memory.unwrap_or(u64::MAX));
+
+    // Uses up what something at an offset takes.
+    let count = |bytes: u64, offset| {
+        let left = memory_left.get().checked_sub(bytes);
+        memory_left
+            .set(left.ok_or_else(|| ParseError::new(ParseErrorKind::TooLarge, source, offset))?);
+        Ok(())
+    };
 
     loop {
         while pos < bytes.len() && space(bytes[pos]) {
@@ -126,7 +149,9 @@ pub fn parse_document_with(source: &str, options: &ParseOptions) -> Result<Docum
 
             // KiCad ignores comments entirely; keep the ones that can be written back.
             if stack.is_empty() {
-                let text = source[pos + 1..text_end].to_owned();
+                let text = &source[pos + 1..text_end];
+                count(LIST_MEMORY + text_memory(text), start)?;
+                let text = text.to_owned();
                 items.push(Item::Comment(Comment::parsed(text, Span::new(start, text_end))));
             }
 
@@ -142,6 +167,7 @@ pub fn parse_document_with(source: &str, options: &ParseOptions) -> Result<Docum
                     return Err(ParseError::new(ParseErrorKind::TooDeep, source, pos));
                 }
 
+                count(LIST_MEMORY, start)?;
                 stack.push((pos, Vec::new()));
                 pos += 1;
                 continue;
@@ -157,11 +183,14 @@ pub fn parse_document_with(source: &str, options: &ParseOptions) -> Result<Docum
             }
 
             b'"' => {
+                // Its length is only known once it was read, so that stops when it is too long.
+                let max_len = usize::try_from(memory_left.get() / 2).unwrap_or(usize::MAX);
                 let (text, end) = match options.strings {
-                    StringSyntax::Standard => lex_string(source, pos)?,
-                    StringSyntax::LibraryTable => lex_library_table_string(source, pos)?,
+                    StringSyntax::Standard => lex_string(source, pos, max_len)?,
+                    StringSyntax::LibraryTable => lex_library_table_string(source, pos, max_len)?,
                 };
                 pos = end;
+                count(ATOM_MEMORY + text_memory(&text), start)?;
                 Value::Atom(Atom::parsed(AtomKind::String, text, Span::new(start, end)))
             }
 
@@ -173,7 +202,9 @@ pub fn parse_document_with(source: &str, options: &ParseOptions) -> Result<Docum
 
                 let token = &bytes[start..pos];
                 let kind = if is_number(token) { AtomKind::Number } else { AtomKind::Symbol };
-                let text = source[start..pos].to_owned();
+                let text = &source[start..pos];
+                count(ATOM_MEMORY + text_memory(text), start)?;
+                let text = text.to_owned();
                 Value::Atom(Atom::parsed(kind, text, Span::new(start, pos)))
             }
         };
@@ -191,15 +222,45 @@ pub fn parse_document_with(source: &str, options: &ParseOptions) -> Result<Docum
     Ok(Document { items })
 }
 
+/// The most memory that a value takes in the list it is in: while that grows, there is the old room
+/// and the new, which is twice as large.
+const ATOM_MEMORY: u64 = 3 * size_of::<Value>() as u64;
+
+/// The same for a list, which has room for four values at first.
+const LIST_MEMORY: u64 = ATOM_MEMORY + 4 * size_of::<Value>() as u64;
+
+/// The most memory that the text of an atom takes. It may have more room than it needs.
+fn text_memory(text: &str) -> u64 {
+    2 * text.len() as u64 + 8
+}
+
+impl Value {
+    /// The most memory that parsing the value takes, in bytes, roughly. See
+    /// [`ParseOptions::max_memory`].
+    pub fn parsing_memory(&self) -> u64 {
+        match self {
+            Self::Atom(atom) => ATOM_MEMORY + text_memory(atom.text()),
+            Self::List(list) => {
+                LIST_MEMORY + list.items.iter().map(Self::parsing_memory).sum::<u64>()
+            }
+        }
+    }
+}
+
 /// Lexes a [`StringSyntax::Standard`] string starting at the opening quote at `start`. Returns
-/// the decoded contents and the offset just past the closing quote.
-fn lex_string(source: &str, start: usize) -> Result<(String, usize), ParseError> {
+/// the decoded contents and the offset just past the closing quote. Stops if the contents are
+/// longer than `max_len` bytes.
+fn lex_string(source: &str, start: usize, max_len: usize) -> Result<(String, usize), ParseError> {
     let bytes = source.as_bytes();
     let unterminated = || ParseError::new(ParseErrorKind::UnterminatedString, source, start);
     let mut buf = Vec::new();
     let mut i = start + 1;
 
     loop {
+        if buf.len() > max_len {
+            return Err(ParseError::new(ParseErrorKind::TooLarge, source, start));
+        }
+
         match bytes.get(i).copied() {
             None | Some(b'\n') => return Err(unterminated()),
 
@@ -255,13 +316,21 @@ fn lex_string(source: &str, start: usize) -> Result<(String, usize), ParseError>
 
 /// Lexes a [`StringSyntax::LibraryTable`] string, following `QUOTED_TEXT` in KiCad's
 /// `library_table_grammar.h` and its unescaping in `library_table_parser.cpp`.
-fn lex_library_table_string(source: &str, start: usize) -> Result<(String, usize), ParseError> {
+fn lex_library_table_string(
+    source: &str,
+    start: usize,
+    max_len: usize,
+) -> Result<(String, usize), ParseError> {
     let bytes = source.as_bytes();
     let unterminated = || ParseError::new(ParseErrorKind::UnterminatedString, source, start);
     let mut buf = Vec::new();
     let mut i = start + 1;
 
     loop {
+        if buf.len() > max_len {
+            return Err(ParseError::new(ParseErrorKind::TooLarge, source, start));
+        }
+
         match bytes.get(i).copied() {
             None => return Err(unterminated()),
 
@@ -512,6 +581,41 @@ mod tests {
 
         let ok = format!("{}{}", "(".repeat(MAX_DEPTH), ")".repeat(MAX_DEPTH));
         assert!(parse(&ok).is_ok());
+    }
+
+    #[test]
+    fn limited_memory() {
+        let text = "(a \"b\" (c 1.5 ()))";
+        let value = parse(text).unwrap();
+        let memory = value.parsing_memory();
+        let parse =
+            |text, memory| parse_document_with(text, &ParseOptions::new().with_max_memory(memory));
+        assert_eq!(parse(text, memory).unwrap().values().next(), Some(&value));
+
+        let error = parse(text, memory - 1).unwrap_err();
+        assert_eq!((error.kind(), error.offset()), (ParseErrorKind::TooLarge, 14));
+        assert_eq!(parse(text, 0).unwrap_err().offset(), 0);
+        // Comments count too.
+        assert_eq!(parse("#a", 10).unwrap_err().kind(), ParseErrorKind::TooLarge);
+    }
+
+    /// What a string has inside is limited while it is read.
+    #[test]
+    fn limited_strings() {
+        for syntax in [StringSyntax::Standard, StringSyntax::LibraryTable] {
+            let read = |text: &str, len: u64| {
+                let memory = ATOM_MEMORY + 2 * len + 8;
+                let options = ParseOptions::new().with_strings(syntax).with_max_memory(memory);
+                parse_with(text, &options).map(|_| ()).map_err(|error| error.kind())
+            };
+            let text = format!("\"{}\"", "a".repeat(1_000));
+            assert_eq!(read(&text, 1_000), Ok(()));
+            assert_eq!(read(&text, 999), Err(ParseErrorKind::TooLarge));
+            // It stops long before the end, where it would find that there is no quote.
+            let unterminated = &text[..1_001];
+            assert_eq!(read(unterminated, 1_000), Err(ParseErrorKind::UnterminatedString));
+            assert_eq!(read(unterminated, 500), Err(ParseErrorKind::TooLarge));
+        }
     }
 
     #[test]

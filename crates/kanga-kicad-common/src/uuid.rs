@@ -1,7 +1,9 @@
 //! UUIDs (KiCad's `KIID`).
 
 use {
-    kanga_kicad_sexpr::{Atom, Context, DecodeError, EncodeError, FromSexpr, ToSexpr, Value},
+    kanga_kicad_sexpr::{
+        Atom, Context, DecodeError, EncodeError, FromSexpr, ToSexpr, Value, shorten,
+    },
     std::{error::Error, fmt, str::FromStr},
 };
 
@@ -73,7 +75,7 @@ impl FromStr for Uuid {
     type Err = ParseUuidError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let error = || ParseUuidError(s.to_owned());
+        let error = || ParseUuidError(shorten(s).into_owned());
 
         if !s.is_empty() && s.len() <= 8 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
             let timestamp = u32::from_str_radix(s, 16).map_err(|_| error())?;
@@ -146,7 +148,7 @@ impl ToSexpr for Uuid {
     }
 }
 
-/// An error parsing a [`Uuid`].
+/// An error parsing a [`Uuid`], with the start of the text that is not one.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ParseUuidError(String);
 

@@ -670,6 +670,23 @@ mod tests {
         assert!(text.contains("(property \"ki_locked\" \"\""));
     }
 
+    /// Later entries and maps replace earlier ones, in their places.
+    #[test]
+    fn repeated_pin_maps() {
+        let text = r#"(kicad_symbol_lib (version 20261123) (generator "x") (symbol "R" (pin_maps
+            (pin_map "a" (entry "1" "x"))
+            (pin_map "b" (entry "1" "p") (entry "2" "q") (entry "1" "r"))
+            (pin_map "a" (entry "3" "y")))))"#;
+        let library = SymbolLib::parse(text).unwrap();
+        let maps = &library.symbols[0].pin_maps;
+        let entries = |map: &PinMap| -> Vec<String> {
+            map.entries.iter().map(|(pin, pad)| format!("{pin}{pad}")).collect()
+        };
+        assert_eq!((maps[0].name.as_str(), entries(&maps[0])), ("a", vec!["3y".to_owned()]));
+        let second = vec!["1r".to_owned(), "2q".to_owned()];
+        assert_eq!((maps[1].name.as_str(), entries(&maps[1]), maps.len()), ("b", second, 2));
+    }
+
     #[test]
     fn units_and_root_items() {
         let src = r#"(kicad_symbol_lib (version 20261123) (generator x)

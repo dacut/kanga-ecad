@@ -60,7 +60,7 @@ fn squared(distance: i64) -> i128 {
 }
 
 /// Which way the path from `a` over `b` to `c` turns, by the sign: zero if it is straight.
-fn turn(a: Position, b: Position, c: Position) -> i128 {
+pub(crate) fn turn(a: Position, b: Position, c: Position) -> i128 {
     let (ab_x, ab_y) = (i128::from(b.0 - a.0), i128::from(b.1 - a.1));
     let (ac_x, ac_y) = (i128::from(c.0 - a.0), i128::from(c.1 - a.1));
     ab_x * ac_y - ab_y * ac_x

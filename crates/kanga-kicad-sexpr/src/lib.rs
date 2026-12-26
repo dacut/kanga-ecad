@@ -48,7 +48,7 @@ mod write;
 pub use {
     convert::{
         Context, DecodeError, DecodeErrorKind, EncodeError, Entry, FileFormat, Flag, FromSexpr,
-        ListDecoder, ReadError, ToSexpr, from_str, pair,
+        ListDecoder, ReadError, ToSexpr, from_str, pair, shorten,
     },
     error::{BuildError, ParseError, ParseErrorKind},
     parse::{
