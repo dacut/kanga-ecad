@@ -39,16 +39,26 @@ impl Project {
     ///
     /// The hierarchy is then rebuilt.
     pub fn repair(&mut self) {
+        // More than fits in memory, so it cannot fail.
+        let _ = self.repair_within(u64::MAX);
+    }
+
+    /// Does what [`repair`](Self::repair) does, but stops if what it copies to the uses of sheets
+    /// is more than `max_bytes`. This leaves out what a sheet had for each of its uses before.
+    pub(crate) fn repair_within(&mut self, max_bytes: u64) -> Result<(), OverBudget> {
+        let mut budget = Budget(max_bytes);
+
         for schematic in self.schematics.values_mut() {
             schematic.make_uuids_unique();
         }
 
-        self.migrate_legacy_instances();
+        self.migrate_legacy_instances(&mut budget)?;
         self.rebuild_hierarchy();
-        self.add_missing_symbol_instances();
+        self.add_missing_symbol_instances(&mut budget)?;
         self.prune_project_instances();
         self.repair_page_numbers();
         self.rebuild_hierarchy();
+        Ok(())
     }
 
     /// `SCH_SHEET_LIST::UpdateSymbolInstanceData` and `UpdateSheetInstanceData`, for each
@@ -57,7 +67,7 @@ impl Project {
     /// KiCad migrates only the first top-level sheet's lists, and matches them by the file's
     /// UUID rather than the sheet's, so a later root's, or one the project file gives another
     /// UUID, would lose its references, units, and page numbers.
-    fn migrate_legacy_instances(&mut self) {
+    fn migrate_legacy_instances(&mut self, budget: &mut Budget) -> Result<(), OverBudget> {
         let recorded = self.file.top_level_sheets();
         let roots: Vec<(String, Uuid)> = (0..self.top_level.len())
             .filter_map(|i| self.top_level_sheet(i, &recorded))
@@ -123,7 +133,7 @@ impl Project {
         }
 
         if legacy_symbols.is_empty() && legacy_pages.is_empty() {
-            return;
+            return Ok(());
         }
 
         self.rebuild_hierarchy();
@@ -138,7 +148,7 @@ impl Project {
                 });
 
                 for symbol in symbols {
-                    add_legacy_instances(symbol, &paths, &legacy_symbols, &self.name);
+                    add_legacy_instances(symbol, &paths, &legacy_symbols, &self.name, budget)?;
                 }
             }
         }
@@ -148,18 +158,22 @@ impl Project {
                 self.set_page(sheet_path, page.clone());
             }
         }
+
+        Ok(())
     }
 
     /// `SCH_SHEET_LIST::CheckForMissingSymbolInstances`.
-    fn add_missing_symbol_instances(&mut self) {
+    fn add_missing_symbol_instances(&mut self, budget: &mut Budget) -> Result<(), OverBudget> {
         for (file, paths) in paths_by_file(&self.hierarchy) {
             let Some(schematic) = self.schematics.get_mut(file) else { continue };
 
             for item in &mut schematic.items {
                 let Item::Symbol(symbol) = item else { continue };
-                add_missing_instances(symbol, &paths, &self.name);
+                add_missing_instances(symbol, &paths, &self.name, budget)?;
             }
         }
+
+        Ok(())
     }
 
     /// `SCH_SCREEN::PruneOrphanedSymbolInstances` and `PruneOrphanedSheetInstances`.
@@ -275,6 +289,20 @@ impl Project {
     }
 }
 
+/// How many bytes can still be copied to uses of sheets.
+struct Budget(u64);
+
+/// More would be copied than allowed.
+#[derive(Debug)]
+pub(crate) struct OverBudget;
+
+impl Budget {
+    fn spend(&mut self, bytes: usize) -> Result<(), OverBudget> {
+        self.0 = self.0.checked_sub(bytes as u64).ok_or(OverBudget)?;
+        Ok(())
+    }
+}
+
 /// The paths of the uses of each file, in the order of the hierarchy.
 fn paths_by_file(hierarchy: &[SheetPath]) -> BTreeMap<&str, Vec<&InstancePath>> {
     let mut paths: BTreeMap<&str, Vec<&InstancePath>> = BTreeMap::new();
@@ -292,8 +320,11 @@ fn add_legacy_instances(
     paths: &[&InstancePath],
     legacy: &BTreeMap<InstancePath, LegacySymbolInstance>,
     name: &str,
-) {
+    budget: &mut Budget,
+) -> Result<(), OverBudget> {
     let mut added = None;
+    // Of each field, as they can be from different entries.
+    let mut longest = [0; 3];
 
     for &path in paths {
         let mut key = path.clone();
@@ -318,7 +349,9 @@ fn add_legacy_instances(
             ("Footprint", entry.footprint.as_ref()),
         ];
 
-        for (name, value) in fields {
+        for ((name, value), longest) in fields.into_iter().zip(&mut longest) {
+            *longest = value.map_or(0, String::len).max(*longest);
+
             if let Some(value) = value.filter(|v| !v.is_empty())
                 && let Some(field) = symbol.property_mut(name)
             {
@@ -326,10 +359,18 @@ fn add_legacy_instances(
             }
         }
     }
+
+    // These were in the root's file, but every use of the symbol has them now.
+    budget.spend(longest.iter().sum::<usize>().saturating_mul(paths.len()))
 }
 
 /// Gives `symbol` an instance for each use of its sheet at `paths` that it has none for.
-fn add_missing_instances(symbol: &mut PlacedSymbol, paths: &[&InstancePath], name: &str) {
+fn add_missing_instances(
+    symbol: &mut PlacedSymbol,
+    paths: &[&InstancePath],
+    name: &str,
+    budget: &mut Budget,
+) -> Result<(), OverBudget> {
     let instances = symbol.instances.iter().flat_map(|project| &project.paths);
     let mut present: BTreeSet<Vec<Uuid>> =
         instances.map(|instance| strip_virtual_root(&instance.path).to_vec()).collect();
@@ -339,6 +380,9 @@ fn add_missing_instances(symbol: &mut PlacedSymbol, paths: &[&InstancePath], nam
         if present.contains(&path.0) {
             continue;
         }
+
+        // The rest is as long as in the symbol.
+        budget.spend(size_of_val(path.0.as_slice()))?;
 
         let first = |own: bool| {
             let mut projects = symbol.instances.iter().filter(|p| !own || p.name == name);
@@ -358,6 +402,8 @@ fn add_missing_instances(symbol: &mut PlacedSymbol, paths: &[&InstancePath], nam
         present.insert(strip_virtual_root(path).to_vec());
         added.add(&mut symbol.instances, instance, name);
     }
+
+    Ok(())
 }
 
 /// Adds instances to a symbol (`SCH_SYMBOL::AddHierarchicalReference`). It keeps track of their
