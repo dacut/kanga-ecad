@@ -2,7 +2,8 @@
 
 use {
     crate::{
-        FileError, LoadError, LoadOptions, Problem, Project, ProjectFile, TopLevelSheet, files,
+        DesignLimits, FileError, LoadError, LoadOptions, Problem, Project, ProjectFile,
+        TopLevelSheet, files,
     },
     kanga_kicad_common::Uuid,
     kanga_kicad_schematic::{Schematic, Sheet},
@@ -47,6 +48,9 @@ pub struct ProjectLoader {
     /// The schematics supplied, by path.
     schematics: BTreeMap<String, Supplied>,
 
+    /// How many bytes each schematic has, and the files of the sheets in it, by path.
+    contents: BTreeMap<String, (u64, Vec<String>)>,
+
     /// The files wanted, in the order they were found to be.
     wanted: Vec<String>,
 }
@@ -78,6 +82,7 @@ impl ProjectLoader {
             file_path,
             file: None,
             schematics: BTreeMap::new(),
+            contents: BTreeMap::new(),
         }
     }
 
@@ -140,6 +145,7 @@ impl ProjectLoader {
     }
 
     fn supply_schematic(&mut self, path: &str, text: Result<Option<String>, FileError>) {
+        let bytes = text.iter().flatten().map(|text| text.len() as u64).sum();
         let supplied = match text {
             Ok(Some(text)) => {
                 let parsed = if self.options.lenient {
@@ -174,13 +180,18 @@ impl ProjectLoader {
             Supplied::Unreadable(_) | Supplied::Invalid(_) => Vec::new(),
         };
 
+        if matches!(supplied, Supplied::Read(_)) {
+            self.contents.insert(path.to_owned(), (bytes, more.clone()));
+        }
+
         // Recorded first, so that a sheet that contains itself is not wanted again.
         self.schematics.insert(path.to_owned(), supplied);
         more.into_iter().for_each(|file| self.want(file));
     }
 
     /// Finishes loading. Fails if the project file could not be read, or if files are still
-    /// [`wanted`](Self::wanted); see [`Project::load`] for what becomes of other problems.
+    /// [`wanted`](Self::wanted), or if the design is larger than [allowed](LoadOptions::limits);
+    /// see [`Project::load`] for what becomes of other problems.
     pub fn finish(mut self) -> Result<Project, LoadError> {
         let Some(file) = self.file.take() else { return Err(LoadError::Incomplete(self.wanted)) };
         let SuppliedProjectFile { mut file, missing, variables } = file?;
@@ -193,6 +204,13 @@ impl ProjectLoader {
 
         let top_level: Vec<String> =
             file.top_level_sheets().iter().map(|sheet| self.in_project(&sheet.filename)).collect();
+
+        // From here on, every use of a sheet takes time or memory.
+        if let Some(limits) = self.options.limits
+            && !self.is_within(limits, &top_level)
+        {
+            return Err(LoadError::TooLarge(limits));
+        }
 
         let mut project = Project {
             name: self.name().to_owned(),
@@ -220,6 +238,38 @@ impl ProjectLoader {
         project.top_level = top_level;
         project.repair();
         Ok(project)
+    }
+
+    /// Whether the design with these top-level sheets is within `limits`. This stops as soon as it
+    /// is not, and does not use the stack, however deep the sheets are.
+    fn is_within(&self, limits: DesignLimits, top_level: &[String]) -> bool {
+        let contents = |file: &str| match self.contents.get(file) {
+            Some((bytes, children)) => (*bytes, children.as_slice()),
+            None => (0, [].as_slice()),
+        };
+        let mut left = limits.bytes;
+        // The files from the top-level sheet down, each with the sheets in it that are still to be
+        // looked at. The first stands for the project.
+        let mut open = vec![("", top_level.iter())];
+
+        while let Some((_, sheets)) = open.last_mut() {
+            let Some(file) = sheets.next() else {
+                open.pop();
+                continue;
+            };
+            // Sheets that contain themselves are left out of the project.
+            if open.iter().any(|(ancestor, _)| ancestor == file) {
+                continue;
+            }
+
+            let (bytes, children) = contents(file);
+            match left.checked_sub(bytes.max(DesignLimits::MIN_USE_BYTES)) {
+                Some(rest) if open.len() <= limits.depth => left = rest,
+                _ => return false,
+            }
+            open.push((file, children.iter()));
+        }
+        true
     }
 
     /// As KiCad's `PROJECT_FILE::LoadFromFile`: a project file without `top_level_sheets` gets

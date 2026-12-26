@@ -970,3 +970,54 @@ fn unfinished_loading_is_an_error() {
     let error = loader.finish().unwrap_err();
     assert_eq!(error.to_string(), "files not supplied: demo.kicad_sch");
 }
+
+/// Files that each use the next one twice, so that there are 2^30 uses of the last.
+#[test]
+fn designs_that_are_too_large() {
+    const LEVELS: u32 = 30;
+    let mut files = MemoryFiles::new();
+    files.insert("demo.kicad_pro", "{}");
+    for level in 0..=LEVELS {
+        let name = if level == 0 { "demo".to_owned() } else { level.to_string() };
+        let next = format!("{}.kicad_sch", level + 1);
+        let sheets = [sheet(0xa, 10, "A", &next, &[]), sheet(0xb, 40, "B", &next, &[])].concat();
+        let sheets = if level == LEVELS { "" } else { &sheets };
+        files.insert(format!("{name}.kicad_sch"), schematic(u64::from(level) + 1, sheets));
+    }
+    let limits = DesignLimits { bytes: 1_000_000, depth: 100 };
+    let load =
+        |limits| Project::load(&files, "demo.kicad_pro", &LoadOptions::default().limits(limits));
+    assert_eq!(load(limits), Err(LoadError::TooLarge(limits)));
+    // The depth alone stops it as well.
+    let limits = DesignLimits { bytes: u64::MAX, depth: LEVELS as usize };
+    assert_eq!(load(limits), Err(LoadError::TooLarge(limits)));
+}
+
+#[test]
+fn design_limits() {
+    // Each use counts, and also those of files that are missing.
+    let child = sheet(0xc, 10, "C", "none.kicad_sch", &[]);
+    let mut files = two_uses(&child);
+    let bytes = |files: &MemoryFiles, file: &str| files.0[file].len() as u64;
+    // More than what a use counts as at least.
+    let long = format!("{}\n{}", schematic(2, &child), " ".repeat(2_000));
+    files.insert("sub/child.kicad_sch", long);
+    let root = bytes(&files, "demo.kicad_sch").max(DesignLimits::MIN_USE_BYTES);
+    let size = root + 2 * bytes(&files, "sub/child.kicad_sch") + 2 * DesignLimits::MIN_USE_BYTES;
+
+    let load = |bytes, depth| {
+        let options = LoadOptions::default().limits(DesignLimits { bytes, depth });
+        Project::load(&files, "demo.kicad_pro", &options)
+    };
+    assert_eq!(load(size, 3).unwrap(), self::load(&files));
+    assert!(matches!(load(size - 1, 3), Err(LoadError::TooLarge(_))));
+    assert!(matches!(load(size, 2), Err(LoadError::TooLarge(_))));
+
+    // A sheet that contains itself is not endless.
+    let mut files = MemoryFiles::new();
+    files.insert("demo.kicad_pro", "{}");
+    files.insert("demo.kicad_sch", schematic(1, &sheet(0xa, 10, "A", "demo.kicad_sch", &[])));
+    let options = LoadOptions::default().limits(DesignLimits { bytes: 1_000, depth: 1 });
+    let project = Project::load(&files, "demo.kicad_pro", &options).unwrap();
+    assert!(matches!(project.problems[..], [Problem::Recursion { .. }]));
+}

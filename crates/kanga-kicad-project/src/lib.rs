@@ -56,12 +56,38 @@ pub struct LoadOptions {
     /// Read schematics with [`Schematic::parse_lenient`], keeping items that cannot be read
     /// instead of reporting the whole sheet as invalid.
     pub lenient: bool,
+
+    /// How large the design can be, or `None` for no limit. Use this for projects from strangers.
+    pub limits: Option<DesignLimits>,
+}
+
+/// How large a design can be. A few small files can make a huge design: if each has two sheets that
+/// use the next, there are twice as many sheets on every level.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DesignLimits {
+    /// The most bytes that the schematics can have in all, counting each as often as it is used,
+    /// and each use as at least [`MIN_USE_BYTES`](Self::MIN_USE_BYTES).
+    pub bytes: u64,
+
+    /// How deep sheets can be in others. A top-level sheet has a depth of 1.
+    pub depth: usize,
+}
+
+impl DesignLimits {
+    /// What a use of a schematic counts as at least, even if its file is missing.
+    pub const MIN_USE_BYTES: u64 = 1_000;
 }
 
 impl LoadOptions {
     /// Returns these options with lenient reading set.
     pub const fn lenient(mut self, lenient: bool) -> Self {
         self.lenient = lenient;
+        self
+    }
+
+    /// Returns these options with limits on the size of the design.
+    pub const fn limits(mut self, limits: DesignLimits) -> Self {
+        self.limits = Some(limits);
         self
     }
 }
@@ -136,6 +162,9 @@ pub enum LoadError {
 
     /// A [`ProjectLoader`] was finished without these files it wanted.
     Incomplete(Vec<String>),
+
+    /// The design is larger than its [limits](LoadOptions::limits) allow.
+    TooLarge(DesignLimits),
 }
 
 impl fmt::Display for LoadError {
@@ -144,6 +173,11 @@ impl fmt::Display for LoadError {
             Self::Unreadable(e) => write!(f, "cannot read the project file: {e}"),
             Self::InvalidProjectFile(e) => write!(f, "invalid project file: {e}"),
             Self::Incomplete(files) => write!(f, "files not supplied: {}", files.join(", ")),
+            Self::TooLarge(DesignLimits { bytes, depth }) => write!(
+                f,
+                "the design has more than {bytes} bytes, counting each use of a sheet, or more \
+                 than {depth} levels of sheets"
+            ),
         }
     }
 }
