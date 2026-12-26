@@ -109,18 +109,14 @@ impl SceneChange {
     /// Changes `scene`, which has to be the one this was made for. This cannot always tell if it is
     /// not. If it is an error, `scene` stays as it was.
     pub fn apply(self, scene: &mut Scene) -> Result<(), ChangeMismatch> {
-        let mut images = Vec::new();
-        for source in self.images {
-            images.push(match source {
-                ImageSource::Kept(index) => {
-                    scene.images.get(index as usize).ok_or(ChangeMismatch)?.clone()
-                }
-                ImageSource::New(image) => image,
-            });
-        }
-
         // Check everything first, so that a mismatch changes nothing.
-        let (layer_count, image_count) = (self.layers.len(), images.len());
+        let mut uses = vec![0; scene.images.len()];
+        for source in &self.images {
+            if let ImageSource::Kept(index) = source {
+                *uses.get_mut(*index as usize).ok_or(ChangeMismatch)? += 1;
+            }
+        }
+        let (layer_count, image_count) = (self.layers.len(), self.images.len());
         let mut rest = scene.items.as_slice();
         let check = |items: &[Item]| {
             let fits = items.iter().all(|item| fits(item, layer_count, image_count));
@@ -142,7 +138,19 @@ impl SceneChange {
             scene.items.extend(change.added);
         }
         scene.items.extend(old);
-        (scene.units_per_mm, scene.layers, scene.images) = (self.units_per_mm, self.layers, images);
+
+        // Images can be large, so they are only copied if they are kept more than once.
+        let mut old = mem::take(&mut scene.images);
+        let images = self.images.into_iter().map(|source| match source {
+            ImageSource::Kept(index) => {
+                let index = index as usize;
+                uses[index] -= 1;
+                if uses[index] == 0 { mem::take(&mut old[index]) } else { old[index].clone() }
+            }
+            ImageSource::New(image) => image,
+        });
+        scene.images = images.collect();
+        (scene.units_per_mm, scene.layers) = (self.units_per_mm, self.layers);
         Ok(())
     }
 }
@@ -311,6 +319,15 @@ mod tests {
         assert_eq!(change.images, [ImageSource::Kept(1), ImageSource::New(image(3))]);
         assert_eq!((&change.layers, change.items.len()), (&new.layers, 0));
         assert_eq!(SceneChange::decode(&change.encode()).as_ref(), Ok(&change));
+        let kept = old.images[1].data.as_ptr();
+        change.apply(&mut old).unwrap();
+        assert_eq!(old, new);
+        assert_eq!(old.images[0].data.as_ptr(), kept, "copied");
+
+        // The same image twice.
+        new.images = vec![image(3), image(2), image(3)];
+        let change = SceneChange::between(&old, &new).unwrap();
+        assert_eq!(change.images, [1, 0, 1].map(ImageSource::Kept));
         change.apply(&mut old).unwrap();
         assert_eq!(old, new);
     }
