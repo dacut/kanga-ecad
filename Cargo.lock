@@ -312,6 +312,8 @@ version = "0.1.0"
 dependencies = [
  "kanga-kicad-common",
  "kanga-kicad-design",
+ "kanga-kicad-net-class",
+ "kanga-kicad-net-name",
  "kanga-kicad-project",
  "kanga-kicad-schematic",
  "kanga-kicad-sexpr",
@@ -359,9 +361,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "kanga-kicad-net-class"
+version = "0.1.0"
+dependencies = [
+ "kanga-kicad-common",
+ "kanga-kicad-json",
+ "kanga-kicad-net-name",
+ "kanga-kicad-project",
+ "regex",
+]
+
+[[package]]
+name = "kanga-kicad-net-name"
+version = "0.1.0"
+
+[[package]]
 name = "kanga-kicad-netlist"
 version = "0.1.0"
 dependencies = [
+ "kanga-kicad-cli",
  "kanga-kicad-common",
  "kanga-kicad-connectivity",
  "kanga-kicad-design",
@@ -419,6 +437,7 @@ dependencies = [
  "kanga-kicad-common",
  "kanga-kicad-connectivity",
  "kanga-kicad-design",
+ "kanga-kicad-net-class",
  "kanga-kicad-project",
  "kanga-kicad-scene-compare",
  "kanga-kicad-scene-shape",

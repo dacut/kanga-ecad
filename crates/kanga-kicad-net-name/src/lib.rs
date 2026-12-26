@@ -1,0 +1,450 @@
+//! The names of nets and buses, as KiCad writes them.
+//!
+//! ```
+//! use kanga_kicad_net_name::{escape_net_name, expand_bus, parse_group, parse_vector};
+//!
+//! // `/` separates sheets in the names of nets, so it is escaped in the names of labels.
+//! assert_eq!(escape_net_name("CS/WR"), "CS{slash}WR");
+//!
+//! let data = parse_vector("D[0..2]").unwrap().unwrap();
+//! assert_eq!((data.prefix.as_str(), data.members.join(" ")), ("D", "D0 D1 D2".to_owned()));
+//!
+//! let i2c = parse_group("I2C{SDA SCL}").unwrap();
+//! assert_eq!((i2c.prefix.as_str(), i2c.members.join(" ")), ("I2C", "SDA SCL".to_owned()));
+//!
+//! assert_eq!(expand_bus("{A[1..2] B}"), ["A1", "A2", "B"]);
+//! assert_eq!(expand_bus("VCC"), ["VCC"]);
+//! ```
+
+use std::{error::Error, fmt};
+
+/// The most members a bus may have. KiCad has no limit, but a range such as `D[0..2000000000]`
+/// would exhaust memory.
+pub const MAX_MEMBERS: usize = 1 << 16;
+
+/// The name of a vector bus, such as `D[0..7]`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VectorBus {
+    /// The text before the range.
+    pub prefix: String,
+
+    /// The names of the members, in order, with the prefix.
+    pub members: Vec<String>,
+}
+
+/// The name of a group bus, such as `I2C{SDA SCL}`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GroupBus {
+    /// The text before the list of members, which can be empty.
+    pub prefix: String,
+
+    /// The members, without the prefix. They are escaped for nets, with spaces as `\ `, and can be
+    /// buses or aliases of buses themselves.
+    pub members: Vec<String>,
+
+    /// Where the list of members starts in the name, in characters.
+    pub prefix_end: usize,
+}
+
+/// A vector bus has more than [`MAX_MEMBERS`] members.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TooManyMembers;
+
+impl fmt::Display for TooManyMembers {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "a bus has more than {MAX_MEMBERS} members")
+    }
+}
+
+impl Error for TooManyMembers {}
+
+/// Escapes `text` for a net name, as KiCad's `EscapeString(…, CTX_NETNAME)` does: `/` becomes
+/// `{slash}` (as `/` separates sheets in names), and line breaks are dropped.
+pub fn escape_net_name(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+
+    for c in text.chars() {
+        match c {
+            '/' => out.push_str("{slash}"),
+            '\n' | '\r' => {}
+            _ => out.push(c),
+        }
+    }
+
+    out
+}
+
+/// The members of a bus, with those of the buses in it, or the name itself if it is not a bus, as
+/// KiCad's `NET_SETTINGS::ForEachBusMember` gives them: members of groups are without the group's
+/// prefix, and aliases stay as they are.
+///
+/// Names are taken as they are written, so the `{slash}` of an escaped name makes a group. A bus with
+/// more than [`MAX_MEMBERS`] members in all is not expanded.
+pub fn expand_bus(name: &str) -> Vec<String> {
+    let mut members = Vec::new();
+    match add_members(name, &mut members) {
+        Ok(()) => members,
+        Err(TooManyMembers) => vec![name.to_owned()],
+    }
+}
+
+fn add_members(name: &str, members: &mut Vec<String>) -> Result<(), TooManyMembers> {
+    if let Some(vector) = parse_vector(name) {
+        members.extend(vector?.members);
+    } else if let Some(group) = parse_group(name) {
+        for member in &group.members {
+            // Each is shorter than the name it is in, and groups cannot be nested as written.
+            add_members(member, members)?;
+        }
+    } else {
+        members.push(name.to_owned());
+    }
+    if members.len() > MAX_MEMBERS { Err(TooManyMembers) } else { Ok(()) }
+}
+
+fn is_super_sub_overbar(c: char) -> bool {
+    matches!(c, '_' | '^' | '~')
+}
+
+/// Whether the character at `at` follows an odd number of backslashes.
+fn is_escaped(chars: &[char], at: usize) -> bool {
+    chars[..at].iter().rev().take_while(|c| **c == '\\').count() % 2 == 1
+}
+
+/// Reads the name of a vector bus, `PREFIX[FIRST..LAST]`, as KiCad's `NET_SETTINGS::ParseBusVector`
+/// does, or gives `None` if `bus` is not one.
+pub fn parse_vector(bus: &str) -> Option<Result<VectorBus, TooManyMembers>> {
+    let chars: Vec<char> = bus.chars().collect();
+    let len = chars.len();
+    let mut i = 0;
+    let mut prefix: Vec<char> = Vec::new();
+    let mut nesting: i32 = 0;
+    let mut wraps_name = false;
+    let mut quoted = false;
+
+    while i < len {
+        let c = chars[i];
+
+        if c == '"' && !is_escaped(&chars, i) {
+            quoted = !quoted;
+            i += 1;
+            continue;
+        }
+
+        if quoted {
+            if c == '\\' && i + 1 < len {
+                i += 1;
+            }
+
+            prefix.push(chars[i]);
+            i += 1;
+            continue;
+        }
+
+        match c {
+            '{' if i > 0 && is_super_sub_overbar(chars[i - 1]) => {
+                nesting += 1;
+                prefix.push('{');
+                i += 1;
+                continue;
+            }
+            '{' => return None,
+            '}' => {
+                nesting -= 1;
+                prefix.push('}');
+                i += 1;
+                continue;
+            }
+            '\\' if chars.get(i + 1) == Some(&' ') => {
+                prefix.push(' ');
+                i += 2;
+                continue;
+            }
+            ' ' | ']' => return None,
+            '[' => {
+                if nesting > 0
+                    && let Some(open) = prefix.iter().rposition(|c| *c == '{')
+                    && open > 0
+                    && is_super_sub_overbar(prefix[open - 1])
+                {
+                    if open == prefix.len() - 1 {
+                        // The formatting decorates the range, not the name (`D_{[1..2]}`).
+                        prefix.truncate(open - 1);
+                    } else {
+                        wraps_name = true;
+                    }
+                }
+
+                break;
+            }
+            _ => {}
+        }
+
+        prefix.push(c);
+        i += 1;
+    }
+
+    // The first number, up to `..`.
+    i += 1;
+
+    if i >= len {
+        return None;
+    }
+
+    let mut digits = String::new();
+    let (begin, mut width, mut padded);
+
+    loop {
+        if i >= len {
+            return None;
+        }
+
+        if chars[i] == '.' && chars.get(i + 1) == Some(&'.') {
+            begin = digits.parse::<i64>().ok()?;
+            width = digits.chars().count();
+            padded = width > 1 && digits.starts_with('0');
+            i += 2;
+            break;
+        }
+
+        if !chars[i].is_ascii_digit() {
+            return None;
+        }
+
+        digits.push(chars[i]);
+        i += 1;
+    }
+
+    // The last number, up to `]`.
+    digits.clear();
+    let end;
+
+    loop {
+        if i >= len {
+            return None;
+        }
+
+        if chars[i] == ']' {
+            end = digits.parse::<i64>().ok()?;
+            padded |= digits.chars().count() > 1 && digits.starts_with('0');
+            width = width.max(digits.chars().count());
+            i += 1;
+            break;
+        }
+
+        if !chars[i].is_ascii_digit() {
+            return None;
+        }
+
+        digits.push(chars[i]);
+        i += 1;
+    }
+
+    let mut suffix = String::new();
+
+    for &c in &chars[i..] {
+        match c {
+            '}' => {
+                nesting -= 1;
+
+                if wraps_name {
+                    suffix.push(c);
+                }
+            }
+            '+' | '-' | 'P' | 'N' => suffix.push(c),
+            _ => return None,
+        }
+    }
+
+    if nesting != 0 || begin == end {
+        return None;
+    }
+
+    let (begin, end) = (begin.min(end), begin.max(end));
+
+    if usize::try_from(end - begin).map_or(true, |count| count >= MAX_MEMBERS) {
+        return Some(Err(TooManyMembers));
+    }
+
+    let prefix: String = prefix.into_iter().collect();
+    let members = (begin..=end)
+        .map(|index| {
+            let number = index.to_string();
+            let padding = if padded { width.saturating_sub(number.len()) } else { 0 };
+            format!("{prefix}{}{number}{suffix}", "0".repeat(padding))
+        })
+        .collect();
+
+    Some(Ok(VectorBus { prefix, members }))
+}
+
+/// Reads the name of a group bus, `PREFIX{A B C}`, as KiCad's `NET_SETTINGS::ParseBusGroup` does,
+/// or gives `None` if `group` is not one.
+pub fn parse_group(group: &str) -> Option<GroupBus> {
+    let chars: Vec<char> = group.chars().collect();
+    let len = chars.len();
+    let mut i = 0;
+    let mut prefix = String::new();
+    let mut nesting: i32 = 0;
+    let mut quoted = false;
+    let escape_spaces = |member: &str| escape_net_name(&member.replace(' ', "\\ "));
+
+    while i < len {
+        let c = chars[i];
+
+        if c == '"' && !is_escaped(&chars, i) {
+            quoted = !quoted;
+            i += 1;
+            continue;
+        }
+
+        if quoted {
+            if c == '\\' && i + 1 < len {
+                i += 1;
+            }
+
+            prefix.push(chars[i]);
+            i += 1;
+            continue;
+        }
+
+        match c {
+            '{' if i > 0 && is_super_sub_overbar(chars[i - 1]) => {
+                nesting += 1;
+                prefix.push('{');
+                i += 1;
+                continue;
+            }
+            '{' => break,
+            '}' => {
+                nesting -= 1;
+                prefix.push('}');
+                i += 1;
+                continue;
+            }
+            '\\' if chars.get(i + 1) == Some(&' ') => {
+                prefix.push(' ');
+                i += 2;
+                continue;
+            }
+            ' ' | '[' | ']' => return None,
+            _ => {}
+        }
+
+        prefix.push(c);
+        i += 1;
+    }
+
+    if nesting != 0 {
+        return None;
+    }
+
+    let prefix_end = i;
+    i += 1;
+
+    if i >= len {
+        return None;
+    }
+
+    let mut members = Vec::new();
+    let mut member = String::new();
+    quoted = false;
+
+    while i < len {
+        let c = chars[i];
+
+        if c == '"' && !is_escaped(&chars, i) {
+            quoted = !quoted;
+            i += 1;
+            continue;
+        }
+
+        if quoted {
+            if c == '\\' && i + 1 < len {
+                i += 1;
+            }
+
+            member.push(chars[i]);
+            i += 1;
+            continue;
+        }
+
+        match c {
+            '{' if i > 0 && is_super_sub_overbar(chars[i - 1]) => {
+                nesting += 1;
+                member.push('{');
+            }
+            '{' => return None,
+            '}' if nesting > 0 => {
+                nesting -= 1;
+                member.push('}');
+            }
+            '}' => {
+                if !member.is_empty() {
+                    members.push(escape_spaces(&member));
+                }
+
+                return Some(GroupBus { prefix, members, prefix_end });
+            }
+            '\\' if chars.get(i + 1) == Some(&' ') => {
+                member.push(' ');
+                i += 1;
+            }
+            ' ' | ',' => {
+                if !member.is_empty() {
+                    members.push(escape_spaces(&member));
+                }
+
+                member.clear();
+            }
+            _ => member.push(c),
+        }
+
+        i += 1;
+    }
+
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vector(name: &str) -> Vec<String> {
+        parse_vector(name).unwrap().unwrap().members
+    }
+
+    #[test]
+    fn vectors() {
+        assert_eq!(vector("D[0..3]"), ["D0", "D1", "D2", "D3"]);
+        assert_eq!(vector("A[3..1]"), ["A1", "A2", "A3"]);
+        assert_eq!(vector("A[08..10]"), ["A08", "A09", "A10"]);
+        assert_eq!(vector("LVDS[0..1]+"), ["LVDS0+", "LVDS1+"]);
+        assert_eq!(vector("~{CS[0..1]}"), ["~{CS0}", "~{CS1}"]);
+        for name in ["D[0..0]", "D0", "D[0..", "D[a..b]", "D X[0..1]"] {
+            assert_eq!(parse_vector(name), None, "{name}");
+        }
+        assert_eq!(parse_vector("D[0..2000000000]"), Some(Err(TooManyMembers)));
+    }
+
+    #[test]
+    fn groups() {
+        let group = parse_group(r#"USB{D+ "V BUS",A/B}"#).unwrap();
+        assert_eq!((group.prefix.as_str(), group.prefix_end), ("USB", 3));
+        assert_eq!(group.members, ["D+", r"V\ BUS", "A{slash}B"]);
+        for name in ["X", "X{", "X{A{B}}", "~{X}"] {
+            assert_eq!(parse_group(name), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn buses_in_buses() {
+        assert_eq!(
+            expand_bus("M{A[0..1] ALIAS ~{B[2..3]}}"),
+            ["A0", "A1", "ALIAS", "~{B2}", "~{B3}"]
+        );
+        assert_eq!(expand_bus("/CS{slash}WR"), ["slash"]);
+        let long = "{A[0..40000] B[0..40000]}";
+        assert_eq!(expand_bus(long), [long]);
+    }
+}

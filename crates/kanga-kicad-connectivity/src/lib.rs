@@ -9,6 +9,9 @@
 //! the nets named after their members. Nets that would share a name are told apart with a suffix
 //! (`_1`).
 //!
+//! Nets are in the [net classes](Net::class) of the project whose patterns match their names, and in
+//! those that labels and rule areas give them.
+//!
 //! ```
 //! use {
 //!     kanga_kicad_connectivity::Connectivity,
@@ -63,11 +66,12 @@
 //! # Not yet handled
 //!
 //! - Stacked pin numbers (`[1-3]`) and pin-to-pad maps: a pin's pad is its number.
-//! - Net classes, rule areas, and net chains.
+//! - Net chains, and so the net classes they put nets in.
 //! - `${CONNECTION_TYPE}` in labels; other text variables are resolved.
 //! - Unannotated symbols' nets are named with a hash of the symbol's UUID that may differ from
 //!   KiCad's (which depends on the version of Boost it is built with).
 
+mod area;
 mod bus;
 mod geometry;
 mod graph;
@@ -77,6 +81,7 @@ use {
     crate::graph::{ItemKey, NetKind as GraphKind},
     kanga_kicad_common::{Point, SchCoord, Uuid},
     kanga_kicad_design::{Design, ItemNets},
+    kanga_kicad_net_class::{Assignments, EffectiveClass, NetClasses},
     kanga_kicad_symbol::PinType,
     std::{collections::HashMap, sync::Arc},
 };
@@ -130,7 +135,7 @@ pub struct NetPin {
 }
 
 /// A net or bus.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Net {
     /// The name, escaped as KiCad escapes net names (`/` in a name is `{slash}`).
     pub name: String,
@@ -150,6 +155,9 @@ pub struct Net {
 
     /// Whether a no-connect marker is on it.
     pub no_connect: bool,
+
+    /// The net class, made of all that it is in.
+    pub class: Arc<EffectiveClass>,
 }
 
 /// The nets and buses of a design.
@@ -160,12 +168,14 @@ pub struct Connectivity {
 
     by_item: HashMap<NetItem, usize>,
     short_names: HashMap<NetItem, Arc<str>>,
+    net_classes: NetClasses,
 }
 
 impl Connectivity {
     /// Works out the nets and buses of `design` (in its variant).
     ///
-    /// Bus aliases are the project's ([`Project::bus_aliases`]).
+    /// Bus aliases are the project's ([`Project::bus_aliases`]), and so are net classes, to which
+    /// labels and rule areas in the schematics add nets.
     ///
     /// [`Project::bus_aliases`]: kanga_kicad_project::Project::bus_aliases
     pub fn new(design: &Design<'_>) -> Self {
@@ -180,11 +190,21 @@ impl Connectivity {
             .collect();
         graph::sort_by_name(&mut named);
 
+        let net_classes = NetClasses::from_project_file(&design.project.file);
+        let mut assignments = Assignments::new();
+
+        for component in graph.components.iter().filter(|c| !c.classes.is_empty()) {
+            if let Some(name) = &component.name {
+                assignments.insert(name.clone(), component.classes.clone());
+            }
+        }
+
         let short_names = graph.short_names.iter();
         let mut connectivity = Connectivity {
             short_names: short_names
                 .map(|(key, name)| (NetItem { sheet: key.sheet, uuid: key.uuid }, name.clone()))
                 .collect(),
+            net_classes,
             ..Connectivity::default()
         };
 
@@ -223,6 +243,7 @@ impl Connectivity {
             }
 
             connectivity.nets.push(Net {
+                class: connectivity.net_classes.effective(&name, &assignments),
                 name,
                 kind: if component.kind == GraphKind::Bundle { NetKind::Bus } else { NetKind::Net },
                 code: position + 1,
@@ -248,6 +269,17 @@ impl Connectivity {
         self.short_names.get(&NetItem { sheet, uuid }).map(|name| &**name)
     }
 
+    /// The net class of the item `uuid` in sheet use `sheet`: that of the net or bus it is on, or else
+    /// the default one.
+    pub fn class_of(&self, sheet: usize, uuid: Uuid) -> &EffectiveClass {
+        self.net_of(sheet, uuid).map_or(self.net_classes.default_effective(), |net| &net.class)
+    }
+
+    /// The net classes of the project.
+    pub fn net_classes(&self) -> &NetClasses {
+        &self.net_classes
+    }
+
     /// The net or bus named `name`.
     pub fn net(&self, name: &str) -> Option<&Net> {
         self.nets.iter().find(|net| net.name == name)
@@ -261,6 +293,10 @@ impl ItemNets for Connectivity {
 
     fn short_net_name(&self, sheet: usize, item: Uuid) -> Option<&str> {
         self.short_name_of(sheet, item)
+    }
+
+    fn net_class(&self, sheet: usize, item: Uuid) -> Option<&str> {
+        self.net_of(sheet, item).map(|net| net.class.name.as_str())
     }
 }
 
@@ -459,6 +495,90 @@ mod tests {
         let pending = design.text(Nets::Pending);
         assert_eq!(pending.resolve_symbol_text(first, "a${NET_NAME(1)}${OP}b"), "ab");
         assert_eq!(design.resolve_symbol_text(first, "${NET_NAME(1)}"), "${NET_NAME(1)}");
+    }
+
+    /// Labels, rule areas, and buses put nets in classes, besides the patterns of the project.
+    #[test]
+    fn net_classes() {
+        let class = |name: &str| format!("(property \"Netclass\" \"{name}\" (at 0 0 0))");
+        let wire = |x1: u32, y1: u32, x2: u32, y2: u32| {
+            format!("(wire (pts (xy {x1} {y1}) (xy {x2} {y2})))")
+        };
+        let label = |text: &str, x: u32, y: u32, fields: &str| {
+            format!("(label \"{text}\" (at {x} {y} 0) {fields})")
+        };
+        let flag = |x: u32, y: u32, name: &str| {
+            format!("(netclass_flag \"\" (length 2) (shape round) (at {x} {y} 0) {})", class(name))
+        };
+        let items = [
+            wire(0, 10, 20, 10) + &label("P1", 0, 10, ""),
+            wire(0, 20, 20, 20) + &label("A", 0, 20, &class("Own")),
+            wire(0, 30, 20, 30)
+                + &label("B", 0, 30, "")
+                + &flag(10, 30, "${Which}")
+                    .replace("(length", "(property \"Which\" \"Flag\" (at 0 0 0)) (length"),
+            // The same net elsewhere.
+            wire(0, 40, 20, 40) + &label("B", 0, 40, &class("Own")),
+            // Nothing names this one.
+            wire(0, 50, 20, 50) + &flag(10, 50, "Flag"),
+            // A bus, and a wire with one of its nets.
+            "(bus (pts (xy 0 60) (xy 20 60)))".to_owned()
+                + &label("D[0..1]", 0, 60, "")
+                + &flag(10, 60, "Bus"),
+            wire(0, 70, 20, 70) + &label("D1", 0, 70, ""),
+            // A rule area with two labels on its edge, one of them at a corner, and one inside.
+            "(rule_area (polyline (pts (xy 100 0) (xy 150 0) (xy 150 50) (xy 100 50))))".to_owned()
+                + &flag(120, 0, "Area")
+                + &flag(150, 50, "Corner")
+                + &flag(120, 20, "Inside"),
+            wire(90, 10, 160, 10) + &label("THROUGH", 160, 10, ""),
+            wire(140, 40, 160, 40) + &label("INTO", 160, 40, ""),
+            wire(160, 0, 160, 5) + &label("PAST", 160, 0, ""),
+            label("POINT", 110, 45, ""),
+        ]
+        .concat();
+        let source = format!(
+            r#"(kicad_sch (version 20261123) (generator "eeschema") (paper "A4") (lib_symbols)
+                (uuid "5c0f6ac6-5e0c-4c8c-9a6b-2f8d3b3f6a7e") {items}
+                (sheet_instances (path "/" (page "1"))))"#
+        );
+        let settings = r#"{ "net_settings": {
+            "classes": [{ "name": "Own", "priority": 1 }, { "name": "Pattern", "priority": 0 }],
+            "netclass_patterns": [
+                { "pattern": "/P?", "netclass": "Pattern" }, { "pattern": "/A", "netclass": "Pattern" }
+            ]
+        } }"#;
+        let files: MemoryFiles =
+            [("demo.kicad_pro", settings), ("demo.kicad_sch", source.as_str())]
+                .into_iter()
+                .collect();
+        let project = Project::load(&files, "demo.kicad_pro", &LoadOptions::default()).unwrap();
+        let design = Design::new(&project, &DesignOptions::default());
+        let connectivity = Connectivity::new(&design);
+
+        let classes: Vec<(&str, &str)> = connectivity
+            .nets
+            .iter()
+            .map(|net| (net.name.as_str(), net.class.name.strip_suffix(",Default").unwrap_or("")))
+            .collect();
+        assert_eq!(
+            classes,
+            [
+                ("/A", "Pattern,Own"),
+                ("/B", "Own,Flag"),
+                ("/D1", "Bus"),
+                ("/D[0..1]", "Bus"),
+                ("/INTO", "Area,Corner"),
+                ("/P1", "Pattern"),
+                ("/PAST", ""),
+                ("/POINT", "Area,Corner"),
+                ("/THROUGH", "Area,Corner"),
+            ]
+        );
+
+        let first = connectivity.nets[0].items[0];
+        assert_eq!(connectivity.class_of(first.sheet, first.uuid).name, "Pattern,Own,Default");
+        assert_eq!(connectivity.class_of(0, Uuid::NIL).name, "Default");
     }
 
     /// Items recorded without UUIDs each get their own.

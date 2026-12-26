@@ -188,8 +188,9 @@ Electron can run the server as a separate process instead.
 1. **Core preparation.** *Done:* `ProjectLoader`, which loads a project without doing the reading;
    file access by bytes, with kinds of errors and removal; lenient board reading, which keeps items
    it cannot read; and a WebAssembly build in CI.
-2. **Scenes.** The transfer format, the font, symbols, and schematics, with SVG output compared with
-   `kicad-cli`'s. *Done except for* net classes, which set the colors, widths, and dashes of wires.
+2. **Scenes.** *Done:* the transfer format, the font, symbols, and schematics, with the colors,
+   widths, and dashes of net classes, and SVG output compared with `kicad-cli`'s. The frame around
+   the page is still missing.
 3. **Viewer.** A read-only server on local disk and the web viewer. The protocol has revision numbers
    and live changes from the start. Try Tauri on Linux here.
 4. **Footprints and boards** in the viewer.

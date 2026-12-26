@@ -1,4 +1,5 @@
-//! Finding and quietly running KiCad's `kicad-cli`, for tests.
+//! Finding and quietly running KiCad's `kicad-cli`, for tests, and finding KiCad's own projects to run
+//! it on.
 //!
 //! On macOS, `kicad-cli` is in KiCad's application bundle, so the system treats each run as an
 //! application with windows: it bounces in the Dock and can take the focus from what the user is
@@ -6,7 +7,7 @@
 //! our own that says it only works in the background. KiCad's own bundle is never changed.
 
 use std::{
-    env,
+    env, fs, io,
     path::{Path, PathBuf},
 };
 
@@ -33,6 +34,50 @@ pub fn kicad_cli(temp_dir: impl AsRef<Path>) -> Option<PathBuf> {
     let _ = temp_dir;
 
     Some(cli)
+}
+
+/// Finds a checkout of KiCad's source through the environment variable `KICAD_SOURCE_DIR`, or in a
+/// directory `kicad` next to this workspace. If it is not there, this says so, and the test should
+/// skip itself.
+///
+/// Its files must not be changed, so tests should work on [copies](copy_projects).
+pub fn kicad_source_dir() -> Option<PathBuf> {
+    let default = || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../kicad");
+    let dir = env::var_os("KICAD_SOURCE_DIR").map_or_else(default, PathBuf::from);
+    if !dir.join("qa/data").is_dir() {
+        eprintln!("skipped: no KiCad checkout at {} (set KICAD_SOURCE_DIR)", dir.display());
+        return None;
+    }
+    Some(dir)
+}
+
+/// Copies the schematics and project files below a directory, since KiCad writes files next to those
+/// it opens. Gives the schematics that are the roots of projects, the largest first.
+pub fn copy_projects(from: &Path, to: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut copies = Vec::new();
+    copy_files(from, to, &mut copies)?;
+    // The other sheets are part of the projects.
+    copies.retain(|(path, _)| path.with_extension("kicad_pro").exists());
+    copies.sort_by(|(a, a_size), (b, b_size)| b_size.cmp(a_size).then_with(|| a.cmp(b)));
+    Ok(copies.into_iter().map(|(path, _)| path).collect())
+}
+
+fn copy_files(from: &Path, to: &Path, schematics: &mut Vec<(PathBuf, u64)>) -> io::Result<()> {
+    for entry in fs::read_dir(from)? {
+        let path = entry?.path();
+        let copy = to.join(path.file_name().unwrap_or_default());
+        let extension = path.extension().unwrap_or_default();
+        if path.is_dir() {
+            copy_files(&path, &copy, schematics)?;
+        } else if extension == "kicad_sch" || extension == "kicad_pro" {
+            fs::create_dir_all(to)?;
+            let size = fs::copy(&path, &copy)?;
+            if extension == "kicad_sch" {
+                schematics.push((copy, size));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]

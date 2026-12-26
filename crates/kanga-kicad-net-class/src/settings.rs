@@ -1,0 +1,419 @@
+//! The net settings of projects.
+
+use {
+    crate::{
+        class::{ClassSettings, DEFAULT_CLASS, EffectiveClass, NetClass},
+        pattern::{Pattern, is_literal},
+    },
+    kanga_kicad_json::Json,
+    kanga_kicad_net_name::{MAX_MEMBERS, expand_bus},
+    kanga_kicad_project::ProjectFile,
+    std::{
+        collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+        sync::Arc,
+    },
+};
+
+/// The classes that the labels and rule areas of schematics put nets in, by the names of the nets.
+pub type Assignments = BTreeMap<String, BTreeSet<String>>;
+
+/// The priority of classes that are not in the project: only the default class comes after them.
+const UNLISTED_PRIORITY: i32 = i32::MAX - 1;
+
+/// The net classes of a project, and the patterns for the names of the nets in them.
+#[derive(Clone, Debug)]
+pub struct NetClasses {
+    default: NetClass,
+    default_effective: Arc<EffectiveClass>,
+
+    /// The others, by name.
+    others: BTreeMap<String, NetClass>,
+
+    /// The classes of the nets with a certain name.
+    named: HashMap<String, Vec<String>>,
+
+    /// The other patterns, with their classes.
+    patterns: Vec<(Pattern, String)>,
+}
+
+impl Default for NetClasses {
+    /// Only the default class, with KiCad's settings for it.
+    fn default() -> Self {
+        Self::from_project_file(&ProjectFile::default())
+    }
+}
+
+impl NetClasses {
+    /// The net classes in a project's file. Like KiCad, this brings the settings of older versions up
+    /// to date.
+    pub fn from_project_file(file: &ProjectFile) -> Self {
+        let settings = file.json.get("net_settings");
+        let get = |name: &str| settings.and_then(|settings| settings.get(name));
+        let array = |name: &str| get(name).and_then(Json::as_array);
+        // Without a version, KiCad does not change anything.
+        let version = get("meta").and_then(|meta| meta.get("version")).and_then(Json::as_i64);
+        let is_before = |other: i64| version.is_some_and(|version| version < other);
+        let text = |entry: &Json, name: &str| Some(entry.get(name)?.as_str()?.to_owned());
+
+        let built_in = ClassSettings::built_in();
+        let mut default =
+            NetClass { name: DEFAULT_CLASS.to_owned(), priority: i32::MAX, settings: built_in };
+        let mut others = BTreeMap::new();
+        let mut patterns = Vec::new();
+        let mut next_priority = 0;
+
+        for entry in array("classes").into_iter().flatten() {
+            let Some(name) = text(entry, "name") else { continue };
+            let mut settings = ClassSettings::read(entry);
+
+            // Classes used to list their nets.
+            if is_before(3) {
+                let nets = entry.get("nets").and_then(Json::as_array).into_iter().flatten();
+                patterns.extend(nets.filter_map(Json::as_str).map(|net| {
+                    let net = if is_before(1) { update_overbars(net) } else { net.to_owned() };
+                    (net, name.clone())
+                }));
+            }
+
+            let is_default = name == DEFAULT_CLASS;
+            let priority = if is_before(4) {
+                // Their order gave the priority.
+                next_priority += i32::from(!is_default);
+                if is_default { i32::MAX } else { next_priority - 1 }
+            } else {
+                entry.get("priority").and_then(Json::as_f64).map_or(-1, |priority| priority as i32)
+            };
+            if is_before(5) {
+                settings.tuning_profile = None;
+            }
+
+            if is_default {
+                // KiCad keeps the colors that older versions could give this class in the file, but
+                // does not use them.
+                (settings.pcb_color, settings.schematic_color) = (None, None);
+                settings.fill(&ClassSettings::built_in());
+                default = NetClass { name, priority, settings };
+            } else {
+                others.insert(name.clone(), NetClass { name, priority, settings });
+            }
+        }
+
+        if !is_before(3) || array("classes").is_none() {
+            let entries = array("netclass_patterns").into_iter().flatten();
+            patterns = entries
+                .filter_map(|entry| Some((text(entry, "pattern")?, text(entry, "netclass")?)))
+                .collect();
+        }
+
+        let classes = vec![default.name.clone()];
+        let default_effective = Arc::new(EffectiveClass::new(classes, default.settings.clone()));
+        let mut classes = Self {
+            default,
+            default_effective,
+            others,
+            named: HashMap::new(),
+            patterns: Vec::new(),
+        };
+        classes.add_patterns(patterns);
+        classes
+    }
+
+    /// Adds patterns with their classes. Those that are the names of buses stand for their members.
+    fn add_patterns(&mut self, patterns: Vec<(String, String)>) {
+        let mut seen = HashSet::new();
+        for (pattern, class) in patterns {
+            let mut members = expand_bus(&pattern);
+            if seen.len() + members.len() > MAX_MEMBERS {
+                members = vec![pattern];
+            }
+            for member in members {
+                if !seen.insert((member.clone(), class.clone())) {
+                    continue;
+                }
+                if is_literal(&member) {
+                    self.named.entry(member).or_default().push(class.clone());
+                } else {
+                    self.patterns.push((Pattern::new(&member), class.clone()));
+                }
+            }
+        }
+    }
+
+    /// The default class, which nets are in that are in no other. It has no colors, even if the file
+    /// has some for it.
+    pub fn default_class(&self) -> &NetClass {
+        &self.default
+    }
+
+    /// The default class as that of a net.
+    pub fn default_effective(&self) -> &Arc<EffectiveClass> {
+        &self.default_effective
+    }
+
+    /// The other classes of the project, by name.
+    pub fn others(&self) -> impl Iterator<Item = &NetClass> {
+        self.others.values()
+    }
+
+    /// The class to use for the net or bus with the name `net`, escaped as KiCad escapes the names of
+    /// nets. `assignments` are the classes that schematics put nets in.
+    ///
+    /// A bus that is in no class itself is in that of its members, if it is the same for all.
+    pub fn effective(&self, net: &str, assignments: &Assignments) -> Arc<EffectiveClass> {
+        if net.is_empty() {
+            return self.default_effective.clone();
+        }
+
+        let mut names: BTreeSet<&str> = BTreeSet::new();
+        names.extend(assignments.get(net).into_iter().flatten().map(String::as_str));
+        names.extend(self.named.get(net).into_iter().flatten().map(String::as_str));
+        let matching = self.patterns.iter().filter(|(pattern, _)| pattern.matches(net));
+        names.extend(matching.map(|(_, class)| class.as_str()));
+
+        if names.is_empty() {
+            return self.class_of_members(net, assignments);
+        }
+        self.combine(names)
+    }
+
+    fn class_of_members(&self, bus: &str, assignments: &Assignments) -> Arc<EffectiveClass> {
+        let default = || self.default_effective.clone();
+        let mut shared: Option<Arc<EffectiveClass>> = None;
+
+        for member in expand_bus(bus) {
+            if member == bus {
+                return default();
+            }
+            let class = self.effective(&member, assignments);
+            if class.is_default() || shared.as_ref().is_some_and(|s| s.name != class.name) {
+                return default();
+            }
+            shared.get_or_insert(class);
+        }
+        shared.unwrap_or_else(default)
+    }
+
+    /// Makes one class of those with the given names, of which there is at least one.
+    fn combine(&self, names: BTreeSet<&str>) -> Arc<EffectiveClass> {
+        let none = ClassSettings::default();
+        let mut classes: Vec<(i32, &str, &ClassSettings)> = names
+            .into_iter()
+            .map(|name| {
+                let listed = match name {
+                    DEFAULT_CLASS => Some(&self.default),
+                    name => self.others.get(name),
+                };
+                listed.map_or((UNLISTED_PRIORITY, name, &none), |class| {
+                    (class.priority, name, &class.settings)
+                })
+            })
+            .collect();
+        classes.sort_by_key(|&(priority, name, _)| (priority, name));
+
+        let mut settings = ClassSettings::default();
+        for (_, _, other) in &classes {
+            settings.fill(other);
+        }
+        let mut names: Vec<String> = classes.iter().map(|&(_, name, _)| name.to_owned()).collect();
+        if settings.fill_shared(&self.default.settings) {
+            names.push(self.default.name.clone());
+        }
+        Arc::new(EffectiveClass::new(names, settings))
+    }
+}
+
+/// Changes the overbars of older versions, `~CS~`, to those of today, `~{CS}`, as KiCad's
+/// `ConvertToNewOverbarNotation` does.
+fn update_overbars(text: &str) -> String {
+    if text == "~" {
+        return text.to_owned();
+    }
+
+    let mut out = String::with_capacity(text.len() + 2);
+    let mut in_overbar = false;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (c, chars.peek()) {
+            ('~', Some('~')) => {
+                chars.next();
+                if chars.peek() == Some(&'{') {
+                    return text.to_owned();
+                }
+                out.push('~');
+            }
+            // This is most likely changed already.
+            ('~', Some('{')) => return text.to_owned(),
+            ('~', _) => {
+                out.push_str(if in_overbar { "}" } else { "~{" });
+                in_overbar = !in_overbar;
+            }
+            (' ' | '}' | ')', _) if in_overbar => {
+                out.extend(['}', c]);
+                in_overbar = false;
+            }
+            _ => out.push(c),
+        }
+    }
+    if in_overbar {
+        out.push('}');
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use {
+        super::*,
+        kanga_kicad_common::{Color, LineStyle, PcbCoord, SchCoord},
+    };
+
+    fn classes(net_settings: &str) -> NetClasses {
+        let source = format!(r#"{{ "net_settings": {net_settings} }}"#);
+        NetClasses::from_project_file(&ProjectFile::parse(&source).unwrap())
+    }
+
+    fn assignments(nets: &[(&str, &[&str])]) -> Assignments {
+        let owned = |classes: &[&str]| classes.iter().map(|&class| class.to_owned()).collect();
+        nets.iter().map(|&(net, classes)| (net.to_owned(), owned(classes))).collect()
+    }
+
+    fn name(classes: &NetClasses, net: &str) -> String {
+        classes.effective(net, &Assignments::new()).name.clone()
+    }
+
+    #[test]
+    fn priorities() {
+        let classes = classes(
+            r#"{
+                "meta": { "version": 5 },
+                "classes": [
+                    { "name": "Default", "priority": 2147483647, "wire_width": 8, "line_style": 1,
+                      "schematic_color": "rgb(1, 2, 3)", "clearance": 0.15 },
+                    { "name": "B", "priority": 1, "wire_width": 20, "bus_width": 30, "line_style": 2,
+                      "schematic_color": "rgba(0, 0, 0, 0.000)" },
+                    { "name": "A", "priority": 1, "wire_width": 10 },
+                    { "name": "First", "priority": 0, "schematic_color": "rgb(255, 0, 0)" },
+                    { "name": "Full", "priority": 9, "clearance": 1, "track_width": 1,
+                      "via_diameter": 1, "via_drill": 1, "microvia_diameter": 1,
+                      "microvia_drill": 1, "diff_pair_width": 1, "diff_pair_gap": 1,
+                      "wire_width": 1, "bus_width": 1 }
+                ],
+                "netclass_patterns": [
+                    { "pattern": "X*", "netclass": "B" }, { "pattern": "XY", "netclass": "A" },
+                    { "pattern": "XYZ", "netclass": "First" }, { "pattern": "F", "netclass": "Full" }
+                ]
+            }"#,
+        );
+        let default = classes.default_effective();
+        assert_eq!(
+            (default.line_style(), default.settings.schematic_color),
+            (LineStyle::Dash, None)
+        );
+        assert_eq!(classes.default_class().settings.track_width, Some(PcbCoord::from_mm(0.2)));
+        assert_eq!(classes.others().count(), 4);
+
+        // The style and color of the default class are only for nets in no other.
+        let b = classes.effective("X", &Assignments::new());
+        assert_eq!((b.name.as_str(), b.wire_width()), ("B,Default", SchCoord::from_mils(20)));
+        assert_eq!((b.line_style(), b.settings.schematic_color), (LineStyle::Dot, None));
+        assert_eq!(b.settings.clearance, Some(PcbCoord::from_mm(0.15)));
+
+        // Classes with the same priority go by name.
+        let both = classes.effective("XY", &assignments(&[("XY", &["First", "New"])]));
+        assert_eq!(both.classes, ["First", "A", "B", "New", "Default"]);
+        assert_eq!(both.wire_width(), SchCoord::from_mils(10));
+        assert_eq!(both.bus_width(), SchCoord::from_mils(30));
+        assert_eq!(both.settings.schematic_color, Some(Color::rgba(255, 0, 0, 1.0)));
+
+        assert_eq!(name(&classes, "F"), "Full");
+        assert_eq!(
+            classes.effective("F", &assignments(&[("F", &["Default"])])).name,
+            "Full,Default"
+        );
+        let unlisted = classes.effective("N", &assignments(&[("N", &["New"])]));
+        assert_eq!(unlisted.name, "New,Default");
+        assert_eq!(
+            (unlisted.wire_width(), unlisted.line_style()),
+            (SchCoord::from_mils(8), LineStyle::Solid)
+        );
+        assert_eq!(name(&classes, ""), "Default");
+    }
+
+    #[test]
+    fn buses() {
+        let classes = classes(
+            r#"{
+                "classes": [{ "name": "Data" }, { "name": "Clock" }],
+                "netclass_patterns": [
+                    { "pattern": "/D[0..3]", "netclass": "Data" },
+                    { "pattern": "S?A", "netclass": "Data" },
+                    { "pattern": "{SCL /D[0..1]}", "netclass": "Clock" }
+                ]
+            }"#,
+        );
+        assert_eq!(name(&classes, "/D3"), "Data,Default");
+        // The members in the pattern are escaped, so this is not the class of `/D0`.
+        assert_eq!(name(&classes, "/D0"), "Data,Default");
+        assert_eq!(name(&classes, "/D[0..3]"), "Data,Default");
+        assert_eq!(name(&classes, "/D[2..4]"), "Default");
+        // Members of groups are looked up without the prefix.
+        assert_eq!(name(&classes, "/I2C{SDA SBA}"), "Data,Default");
+        assert_eq!(name(&classes, "/I2C{SDA SCL}"), "Default");
+        assert_eq!(name(&classes, "/I2C.SDA"), "Default");
+        let members = assignments(&[("E0", &["Data"]), ("E1", &["Data"])]);
+        assert_eq!(classes.effective("E[0..1]", &members).name, "Data,Default");
+    }
+
+    #[test]
+    fn older_versions() {
+        let entries = r#""classes": [
+                { "name": "B", "nets": ["~CS~", "/X"], "priority": 7 }, { "name": "Default" },
+                { "name": "A", "nets": ["~CS~"], "tuning_profile": "T" }
+            ],
+            "netclass_patterns": [{ "pattern": "P", "netclass": "A" }]"#;
+        let with_version = |version: &str| classes(&format!("{{ {version} {entries} }}"));
+
+        let oldest = with_version(r#""meta": { "version": 0 },"#);
+        assert_eq!(name(&oldest, "~{CS}"), "B,A,Default");
+        assert_eq!(
+            (name(&oldest, "~CS~"), name(&oldest, "P")),
+            ("Default".into(), "Default".into())
+        );
+
+        let next = with_version(r#""meta": { "version": 2 },"#);
+        assert_eq!(
+            (name(&next, "~CS~"), name(&next, "/X")),
+            ("B,A,Default".into(), "B,Default".into())
+        );
+
+        let third = with_version(r#""meta": { "version": 3 },"#);
+        assert_eq!(
+            (name(&third, "~CS~"), name(&third, "P")),
+            ("Default".into(), "A,Default".into())
+        );
+        let priorities = |classes: &NetClasses| -> Vec<(String, i32)> {
+            classes.others().map(|class| (class.name.clone(), class.priority)).collect()
+        };
+        assert_eq!(priorities(&third), [("A".to_owned(), 1), ("B".to_owned(), 0)]);
+        assert_eq!(third.effective("P", &Assignments::new()).settings.tuning_profile, None);
+
+        let unknown = with_version("");
+        assert_eq!(priorities(&unknown), [("A".to_owned(), -1), ("B".to_owned(), 7)]);
+        assert_eq!(name(&unknown, "~CS~"), "Default");
+    }
+
+    #[test]
+    fn overbars() {
+        for (old, new) in [
+            ("~", "~"),
+            ("~CS", "~{CS}"),
+            ("~CS~x", "~{CS}x"),
+            ("a~B c", "a~{B} c"),
+            ("a~~b", "a~b"),
+            ("~{CS}~x~", "~{CS}~x~"),
+            ("~~{x}", "~~{x}"),
+        ] {
+            assert_eq!(update_overbars(old), new, "{old}");
+        }
+    }
+}

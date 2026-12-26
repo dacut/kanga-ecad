@@ -8,7 +8,7 @@ use {
     kanga_kicad_scene_schematic::{
         SchematicLayer, SheetOptions, SheetPart, SheetReferences, sheet_scene,
     },
-    kanga_scene::{Bounds, Geometry, ItemId, Point, Scene, Shape},
+    kanga_scene::{Bounds, Color, Geometry, ItemId, Paint, Point, Scene, Shape},
     std::collections::{BTreeMap, BTreeSet},
 };
 
@@ -81,6 +81,17 @@ fn draw_variant(
     options: &SheetOptions,
     variant: Option<&str>,
 ) -> Scene {
+    draw_project("{}", root, child, sheet, options, variant)
+}
+
+fn draw_project(
+    project: &str,
+    root: &str,
+    child: &str,
+    sheet: usize,
+    options: &SheetOptions,
+    variant: Option<&str>,
+) -> Scene {
     let fill = |source: &str| {
         (1..=12).rev().fold(source.to_owned(), |text, number| {
             text.replace(&format!("U{number}"), &uuid(number).to_string())
@@ -88,7 +99,7 @@ fn draw_variant(
     };
     let (root, child) = (fill(root), fill(child));
     let files: MemoryFiles = [
-        ("test.kicad_pro", "{}"),
+        ("test.kicad_pro", project),
         ("test.kicad_sch", root.as_str()),
         ("child.kicad_sch", child.as_str()),
     ]
@@ -160,6 +171,44 @@ fn wires_and_junctions() {
 
     let options = SheetOptions { junction_ratio: 0.0, ..SheetOptions::default() };
     assert!(!has(&draw(0, &options), SchematicLayer::Junction));
+}
+
+#[test]
+fn net_classes() {
+    let project = r#"{ "net_settings": {
+        "classes": [
+            { "name": "Default", "wire_width": 10, "schematic_color": "rgb(1, 2, 3)" },
+            { "name": "Wide", "wire_width": 100, "line_style": 1,
+              "schematic_color": "rgb(255, 0, 0)" }
+        ],
+        "netclass_patterns": [{ "pattern": "BUS?", "netclass": "Wide" }]
+    } }"#;
+    let options = SheetOptions::default();
+    let root = ROOT.replace(
+        "(sheet_instances",
+        "(wire (pts (xy 0 90) (xy 9 90)) (uuid \"U11\")) (sheet_instances",
+    );
+    let scene = draw_project(project, &root, CHILD, 0, &options, None);
+    let shapes = |number| {
+        let item = scene.items.iter().find(|item| item.id == id(number)).unwrap();
+        item.shapes.as_slice()
+    };
+    let red = Paint::Color(Color { r: 255, g: 0, b: 0, a: 255 });
+
+    let wire = shapes(3)[0].stroke.as_ref().unwrap();
+    assert_eq!((wire.width, wire.paint, wire.dashes.is_empty()), (25_400, red, false));
+    // Without a net, a wire is in the default class, which has no color.
+    let other = shapes(11)[0].stroke.as_ref().unwrap();
+    assert_eq!((other.width, other.paint, other.dashes.is_empty()), (2540, Paint::Layer, true));
+
+    // The junction is wider than the wire.
+    assert_eq!(shapes(2)[0].fill, Some(red));
+    assert!(matches!(shapes(2)[0].geometry, Geometry::Circle { radius: 21_590, .. }));
+
+    // Only the text of a label has the color.
+    let paints: Vec<Paint> =
+        shapes(5).iter().filter_map(|shape| Some(shape.stroke.as_ref()?.paint)).collect();
+    assert_eq!(paints, [red, Paint::Layer]);
 }
 
 #[test]

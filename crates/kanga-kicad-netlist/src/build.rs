@@ -29,9 +29,6 @@ const LIBRARY_ATTRIBUTES: [&str; 4] =
 /// The field naming a symbol's component classes.
 const COMPONENT_CLASS_FIELD: &str = "Component Class";
 
-/// The net class of every net (net classes are not yet resolved).
-const DEFAULT_NET_CLASS: &str = "Default";
-
 /// A library part's key: its library nickname and name (KiCad's `LIB_ID` order).
 type PartKey = (String, String);
 
@@ -890,7 +887,8 @@ fn nets(design: &Design<'_>, connectivity: &Connectivity, flavor: Flavor) -> Vec
             .collect();
 
         if !nodes.is_empty() {
-            out.push(Net { code: position + 1, name, class: DEFAULT_NET_CLASS.to_owned(), nodes });
+            let class = unescape(&net.class.name);
+            out.push(Net { code: position + 1, name, class, nodes });
         }
     }
 

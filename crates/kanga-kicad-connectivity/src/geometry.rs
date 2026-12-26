@@ -2,9 +2,13 @@
 //! (KiCad's `ExtractScreenFacts` and `BuildScreenIslands`).
 
 use {
+    crate::area::{Area, squared_distance},
     kanga_kicad_common::{Point, Property, Uuid},
     kanga_kicad_design::Design,
-    kanga_kicad_schematic::{Item, LabelKind, LabelShape, LineKind, PlacedPin, PlacedSymbol},
+    kanga_kicad_schematic::{
+        Item, Label, LabelKind, LabelShape, LineKind, NET_CLASS_FIELD, PlacedPin, PlacedSymbol,
+        RuleArea,
+    },
     kanga_kicad_symbol::{Pin, PinType, Symbol},
     std::collections::{BTreeMap, BTreeSet, HashMap},
 };
@@ -83,6 +87,9 @@ pub(crate) struct ItemFact {
     ports: Vec<(Position, Contact)>,
     segment: Option<(Position, Position)>,
 
+    /// The width a wire or bus gives, or zero.
+    width: i64,
+
     /// The pins, for a group of a symbol's pins with the same number.
     pub pins: Vec<PinFact>,
     jumpered: Vec<Uuid>,
@@ -90,8 +97,12 @@ pub(crate) struct ItemFact {
     /// A label's or sheet pin's text, as written.
     pub text: String,
 
-    /// The names and values of a label's fields, as written, if its text may refer to them.
+    /// The names and values of a label's fields, as written, if its text or net classes may refer to
+    /// them.
     pub fields: Vec<(String, String)>,
+
+    /// The net classes that a label's fields name, as written.
+    pub net_classes: Vec<String>,
 
     /// Whether a sheet pin's shape is `output`.
     pub output_shape: bool,
@@ -105,6 +116,9 @@ pub(crate) struct SheetIslands {
 
     /// The islands, each with the indices of its items and its item (and pin) UUIDs, sorted.
     pub islands: Vec<Island>,
+
+    /// The rule areas.
+    pub rule_areas: Vec<RuleAreaItems>,
 }
 
 /// One island.
@@ -124,6 +138,44 @@ impl Island {
     pub fn anchor(&self) -> Uuid {
         self.ids.first().copied().unwrap_or(Uuid::NIL)
     }
+}
+
+/// What a rule area applies to.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RuleAreaItems {
+    /// The directive labels on its edge, whose net classes are for what is inside.
+    pub directives: Vec<Uuid>,
+
+    /// The items and pins that are inside, at least in part.
+    pub contained: Vec<Uuid>,
+}
+
+/// How far a directive label can be from the edge of the rule area it belongs to.
+const DIRECTIVE_REACH: i64 = 5;
+
+/// Finds what a rule area applies to (as KiCad's `ExtractScreenFacts` does).
+fn rule_area_items(area: &RuleArea, items: &[ItemFact]) -> RuleAreaItems {
+    let area = Area::new(area.outline.points.iter().map(|&point| position(point)).collect());
+    let mut found = RuleAreaItems::default();
+
+    for item in items {
+        if item.kind == Kind::Label(LabelKind::Directive) {
+            if item.ports.iter().any(|(at, _)| area.has_on_edge(*at, DIRECTIVE_REACH)) {
+                found.directives.push(item.id);
+            }
+        } else if let Some((start, end)) = item.segment {
+            if area.touches_segment(start, end, item.width / 2) {
+                found.contained.push(item.id);
+            }
+        } else {
+            if item.ports.iter().any(|(at, _)| area.contains(*at)) {
+                found.contained.push(item.id);
+            }
+            let pins = item.pins.iter().filter(|pin| area.contains(pin.position));
+            found.contained.extend(pins.map(|pin| pin.id));
+        }
+    }
+    found
 }
 
 /// Builds the islands of sheet use `sheet`.
@@ -164,6 +216,7 @@ pub(crate) fn sheet_islands(design: &Design<'_>, sheet: usize) -> SheetIslands {
                 items.push(ItemFact {
                     ports: vec![(start, contact), (end, contact)],
                     segment: Some((start, end)),
+                    width: line.stroke.width.to_i64(),
                     ..fact(line.uuid, kind)
                 });
             }
@@ -187,10 +240,14 @@ pub(crate) fn sheet_islands(design: &Design<'_>, sheet: usize) -> SheetIslands {
             Item::Label(label) => items.push(ItemFact {
                 ports: vec![(position(label.position), Contact::Anchor)],
                 text: label.text.clone(),
-                fields: match label.text.contains("${") {
-                    true => label.properties.iter().map(name_and_value).collect(),
-                    false => Vec::new(),
+                fields: {
+                    let net_classes = net_class_fields(label).map(|field| &field.value);
+                    match net_classes.chain([&label.text]).any(|text| text.contains("${")) {
+                        true => label.properties.iter().map(name_and_value).collect(),
+                        false => Vec::new(),
+                    }
                 },
+                net_classes: net_class_fields(label).map(|field| field.value.clone()).collect(),
                 ..fact(label.uuid, Kind::Label(label.kind))
             }),
             _ => {}
@@ -199,7 +256,12 @@ pub(crate) fn sheet_islands(design: &Design<'_>, sheet: usize) -> SheetIslands {
 
     items.sort_by_key(|item| item.id);
     let islands = build_islands(&items);
-    SheetIslands { items, islands }
+    let areas = schematic.items.iter().filter_map(|item| match item {
+        Item::RuleArea(area) => Some(rule_area_items(area, &items)),
+        _ => None,
+    });
+    let rule_areas = areas.collect();
+    SheetIslands { items, islands, rule_areas }
 }
 
 fn fact(id: Uuid, kind: Kind) -> ItemFact {
@@ -210,12 +272,18 @@ fn fact(id: Uuid, kind: Kind) -> ItemFact {
         sheet: None,
         ports: Vec::new(),
         segment: None,
+        width: 0,
         pins: Vec::new(),
         jumpered: Vec::new(),
         text: String::new(),
         fields: Vec::new(),
+        net_classes: Vec::new(),
         output_shape: false,
     }
+}
+
+fn net_class_fields(label: &Label) -> impl Iterator<Item = &Property> {
+    label.properties.iter().filter(|field| field.name == NET_CLASS_FIELD)
 }
 
 fn name_and_value(field: &Property) -> (String, String) {
@@ -331,25 +399,7 @@ pub(crate) fn library_pins(lib: &Symbol, body_style: i32) -> impl Iterator<Item 
 /// Whether `point` lies on the segment `a`–`b` (KiCad's `SEG::Contains`: within a squared
 /// distance of 3).
 fn on_segment(a: Position, b: Position, point: Position) -> bool {
-    let (ab_x, ab_y) = (i128::from(b.0 - a.0), i128::from(b.1 - a.1));
-    let (ap_x, ap_y) = (i128::from(point.0 - a.0), i128::from(point.1 - a.1));
-    let e = ap_x * ab_x + ap_y * ab_y;
-
-    let squared = if e <= 0 {
-        ap_x * ap_x + ap_y * ap_y
-    } else {
-        let f = ab_x * ab_x + ab_y * ab_y;
-
-        if e >= f {
-            let (bp_x, bp_y) = (i128::from(point.0 - b.0), i128::from(point.1 - b.1));
-            bp_x * bp_x + bp_y * bp_y
-        } else {
-            let cross = (ab_x * ap_y - ab_y * ap_x) as f64;
-            (cross * cross / f as f64).round() as i128
-        }
-    };
-
-    squared <= 3
+    squared_distance(a, b, point) <= 3
 }
 
 /// A connection point of an item at a position.

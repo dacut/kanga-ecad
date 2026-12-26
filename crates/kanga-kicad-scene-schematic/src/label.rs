@@ -1,17 +1,21 @@
 //! Labels, and the pins of sheets.
 
 use {
-    crate::{Drawing, SchematicLayer, position, text::with_name, vector},
+    crate::{Drawing, SchematicLayer, line::net_paint, position, text::with_name, vector},
     kanga_kicad_common::{Angle, HorizontalAlign, Property, SchCoord, TextEffects, Uuid},
     kanga_kicad_design::{ItemNets as _, is_label_operating_point},
     kanga_kicad_scene_shape::{Canvas, draw_text, paint, point, polyline, text_bounds, text_style},
     kanga_kicad_schematic::{
-        INTERSHEET_REFS_FIELD, Item, Label, LabelKind, LabelShape, SheetPin, SheetSide,
+        INTERSHEET_REFS_FIELD, Item, Label, LabelKind, LabelShape, NET_CLASS_FIELD, SheetPin,
+        SheetSide,
     },
     kanga_kicad_symbol::unescape,
     kanga_scene::{Bounds, Geometry, ItemId, Shape},
     kanga_stroke_font::text_box,
-    std::collections::{BTreeSet, HashMap},
+    std::{
+        borrow::Cow,
+        collections::{BTreeSet, HashMap},
+    },
 };
 
 /// The size of the shapes of directive labels.
@@ -115,18 +119,26 @@ impl<'a> Drawing<'a> {
             LabelKind::Global => self.global_text_offset(&flag),
             _ => [0; 2],
         };
+        // The color of a class comes before that of the fields of directive labels.
+        let is_directive = label.kind == LabelKind::Directive;
+        let class_color = self.class_of(label.uuid).settings.schematic_color;
+        let class_color = class_color.filter(|_| is_directive);
         for (index, field) in label.properties.iter().enumerate() {
             let is_reference =
                 label.kind == LabelKind::Global && field.name == INTERSHEET_REFS_FIELD;
             if !is_reference {
                 let text = self.label_field_text(label, field);
                 let layer = match field.name.as_str() {
-                    "Netclass" | "Component Class" if label.kind == LabelKind::Local => {
+                    NET_CLASS_FIELD | "Component Class" if label.kind == LabelKind::Local => {
                         SchematicLayer::Directive
                     }
                     _ => SchematicLayer::Field,
                 };
-                self.field(label.uuid, (index, field), layer, &text, offset, false);
+                let mut field = Cow::Borrowed(field);
+                if class_color.is_some() {
+                    field.to_mut().effects.font.color = class_color;
+                }
+                self.field(label.uuid, (index, &field), layer, &text, offset, false);
             }
         }
 
@@ -221,7 +233,10 @@ impl<'a> Drawing<'a> {
                 let name = self.connectivity.short_net_name(sheet, label.uuid);
                 Some(name.unwrap_or_default().to_owned())
             }
-            "NET_CLASS" => Some(net().map_or_else(String::new, |_| "Default".to_owned())),
+            "NET_CLASS" => {
+                let name = self.connectivity.net_class(sheet, label.uuid);
+                Some(name.unwrap_or_default().to_owned())
+            }
             _ => {
                 // Variables in this are resolved next, and those that are escaped are kept.
                 let field = label.properties.iter().find(|field| field.name == name)?;
@@ -342,7 +357,7 @@ impl<'a> Drawing<'a> {
         let position = [0, 1].map(|axis| flag.position[axis] + offset[axis]);
         let color = flag.effects.font.color;
         let layer = if self.is_on_bus(flag.id) { SchematicLayer::Bus } else { flag.layer };
-        let paint_text = self.net_paint(color);
+        let paint_text = net_paint(color, self.class_of(flag.id));
         draw_text(&mut canvas, layer, paint_text, &flag.text, vector(position), &style);
 
         let width = u32::try_from(style.stroke_width).unwrap_or(0);

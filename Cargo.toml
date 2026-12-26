@@ -26,6 +26,8 @@ kanga-kicad-board = { path = "crates/kanga-kicad-board", version = "0.1.0" }
 kanga-kicad-design = { path = "crates/kanga-kicad-design", version = "0.1.0" }
 kanga-kicad-bom = { path = "crates/kanga-kicad-bom", version = "0.1.0" }
 kanga-kicad-annotate = { path = "crates/kanga-kicad-annotate", version = "0.1.0" }
+kanga-kicad-net-name = { path = "crates/kanga-kicad-net-name", version = "0.1.0" }
+kanga-kicad-net-class = { path = "crates/kanga-kicad-net-class", version = "0.1.0" }
 kanga-kicad-connectivity = { path = "crates/kanga-kicad-connectivity", version = "0.1.0" }
 kanga-kicad-netlist = { path = "crates/kanga-kicad-netlist", version = "0.1.0" }
 kanga-image-header = { path = "crates/kanga-image-header", version = "0.1.0" }

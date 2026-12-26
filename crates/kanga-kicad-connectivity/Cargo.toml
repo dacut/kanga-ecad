@@ -14,6 +14,8 @@ version.workspace = true
 [dependencies]
 kanga-kicad-common.workspace = true
 kanga-kicad-design.workspace = true
+kanga-kicad-net-class.workspace = true
+kanga-kicad-net-name.workspace = true
 kanga-kicad-project.workspace = true
 kanga-kicad-schematic.workspace = true
 kanga-kicad-symbol.workspace = true
