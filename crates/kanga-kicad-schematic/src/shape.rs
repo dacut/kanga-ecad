@@ -8,7 +8,12 @@ use {
         },
         util::{decode_point, point_list},
     },
-    kanga_kicad_common::{Angle, CustomProperties, FillType, Point, Uuid},
+    base64::{
+        Engine as _, alphabet,
+        engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig},
+    },
+    kanga_image_header::{Header, Resolution},
+    kanga_kicad_common::{Angle, CustomProperties, FillType, Point, SchCoord, Uuid},
     kanga_kicad_sexpr::{
         Atom, Context, DecodeError, EncodeError, FromSexpr, List, ListDecoder, ToSexpr, Value,
         number::format_general, pair,
@@ -368,10 +373,10 @@ pub struct Image {
     /// The rotation.
     pub rotation: Angle,
 
-    /// The scale factor.
+    /// The scale factor, on top of the size the image file asks for (see [`size`](Self::size)).
     ///
-    /// KiCad corrects the scale of older files for the image's pixel density, which needs the
-    /// image's own resolution metadata; that is not applied here.
+    /// Older versions of KiCad ignored the resolution in image files, or rounded it. The scale of
+    /// images from such files is corrected when they are read, so that they keep their size.
     pub scale: f64,
 
     /// The opacity, from 0 to 1.
@@ -388,6 +393,65 @@ pub struct Image {
 
     /// User-defined key/value data.
     pub custom_properties: CustomProperties,
+}
+
+/// The resolution of images whose files do not give one, in pixels per inch.
+const DEFAULT_RESOLUTION: f64 = 300.0;
+
+/// Up to this version, all images had the default resolution.
+const LAST_FIXED_RESOLUTION_VERSION: u32 = 20230121;
+
+/// Before this version, resolutions were rounded down to whole pixels per centimeter.
+const EXACT_RESOLUTION_VERSION: u32 = 20260623;
+
+/// The resolution KiCad gives an image, in pixels per inch, and the one it gave it when it rounded
+/// pixels per centimeter down.
+fn resolutions(header: &Header) -> [f64; 2] {
+    // Exact to a hundredth.
+    let per_centimeter = |value: f64| {
+        [value, value.trunc()]
+            .map(|v| if v > 1.0 { (v * 2.54).round() } else { DEFAULT_RESOLUTION })
+    };
+    match header.resolution {
+        Some(Resolution::PerMeter(count)) => per_centimeter(f64::from(count) / 100.0),
+        Some(Resolution::PerCentimeter(count)) => per_centimeter(count.into()),
+        Some(Resolution::PerInch(count) | Resolution::Unknown(count)) if count > 1 => {
+            [count.into(); 2]
+        }
+        _ => [DEFAULT_RESOLUTION; 2],
+    }
+}
+
+impl Image {
+    /// The image file, or `None` if [`data`](Self::data) is not valid base64.
+    pub fn file(&self) -> Option<Vec<u8>> {
+        const CONFIG: GeneralPurposeConfig =
+            GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent);
+        GeneralPurpose::new(&alphabet::STANDARD, CONFIG).decode(&self.data).ok()
+    }
+
+    /// The width and height on the sheet before the image is rotated, in schematic units, given
+    /// the header of its [file](Self::file).
+    pub fn size(&self, header: &Header) -> [f64; 2] {
+        let units_per_inch = 25.4 * SchCoord::IU_PER_MM;
+        let pixel = units_per_inch / resolutions(header)[0] * self.scale;
+        [header.width, header.height].map(|pixels| f64::from(pixels) * pixel)
+    }
+
+    /// Corrects the scale read from an older version of the format.
+    fn correct_scale(&mut self, version: u32) {
+        // Zero is for an unknown version.
+        if version == 0 || version >= EXACT_RESOLUTION_VERSION {
+            return;
+        }
+        let Some(header) = self.file().and_then(|file| Header::read(&file)) else { return };
+        let [resolution, rounded] = resolutions(&header);
+        let assumed =
+            if version <= LAST_FIXED_RESOLUTION_VERSION { DEFAULT_RESOLUTION } else { rounded };
+        if assumed != resolution {
+            self.scale *= resolution / assumed;
+        }
+    }
 }
 
 /// KiCad writes image data in lines of this many base64 characters.
@@ -433,6 +497,7 @@ impl FromSexpr for Image {
             }
         }
 
+        image.correct_scale(ctx.version);
         Ok(image)
     }
 }

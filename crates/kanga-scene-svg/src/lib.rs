@@ -13,7 +13,8 @@
 //! ```
 
 use {
-    kanga_scene::{Bounds, Color, Geometry, Layer, Paint, Point, Scene, Shape, Stroke},
+    base64::{display::Base64Display, engine::general_purpose::STANDARD},
+    kanga_scene::{Bounds, Color, Geometry, Image, Layer, Paint, Point, Scene, Shape, Stroke},
     std::{
         f64::consts::PI,
         fmt::{self, Write},
@@ -26,7 +27,7 @@ use {
 /// single straight line of width zero, so leave a margin around it.
 ///
 /// Each layer is a group with the layer's name in its `data-layer` attribute. Shapes on layers that
-/// do not exist are left out.
+/// do not exist are left out, as are images that do not.
 pub fn to_svg(scene: &Scene, area: Bounds) -> String {
     let mut out = String::new();
     write_svg(&mut out, scene, area).expect("writing to a string does not fail");
@@ -60,7 +61,7 @@ fn write_svg(out: &mut String, scene: &Scene, area: Bounds) -> fmt::Result {
     for (layer, shapes) in scene.layers.iter().zip(shapes) {
         writeln!(out, r#"<g data-layer="{}">"#, escape(&layer.name))?;
         for shape in shapes {
-            write_shape(out, shape, layer)?;
+            write_shape(out, shape, layer, &scene.images)?;
         }
         writeln!(out, "</g>")?;
     }
@@ -68,7 +69,12 @@ fn write_svg(out: &mut String, scene: &Scene, area: Bounds) -> fmt::Result {
     writeln!(out, "</g>\n</svg>")
 }
 
-fn write_shape(out: &mut String, shape: &Shape, layer: &Layer) -> fmt::Result {
+fn write_shape(out: &mut String, shape: &Shape, layer: &Layer, images: &[Image]) -> fmt::Result {
+    if let Geometry::Image { image, corners, opacity } = &shape.geometry {
+        let image = images.get(*image as usize);
+        return image.map_or(Ok(()), |image| write_image(out, image, *corners, *opacity));
+    }
+
     match &shape.geometry {
         // SVG does not draw circles without a radius, but it does draw points.
         Geometry::Circle { center, radius: radius @ 1.. } => {
@@ -109,6 +115,26 @@ fn write_shape(out: &mut String, shape: &Shape, layer: &Layer) -> fmt::Result {
     writeln!(out, "/>")
 }
 
+/// Writes an image as one of size 1, moved to where it goes.
+fn write_image(
+    out: &mut String,
+    image: &Image,
+    [start, across, down]: [Point; 3],
+    opacity: u8,
+) -> fmt::Result {
+    let side = |end: Point| {
+        [(end.x, start.x), (end.y, start.y)].map(|(to, from)| i64::from(to) - i64::from(from))
+    };
+    let ([a, b], [c, d]) = (side(across), side(down));
+    out.push_str(r#"<image width="1" height="1" preserveAspectRatio="none""#);
+    write!(out, r#" transform="matrix({a} {b} {c} {d} {} {})""#, start.x, start.y)?;
+    if opacity < 255 {
+        write!(out, r#" opacity="{:.3}""#, f64::from(opacity) / 255.0)?;
+    }
+    let data = Base64Display::new(&image.data, &STANDARD);
+    writeln!(out, r#" href="data:{};base64,{data}"/>"#, escape(&image.media_type))
+}
+
 fn write_paint(out: &mut String, attribute: &str, paint: Paint, layer: &Layer) -> fmt::Result {
     let Color { r, g, b, a } = match paint {
         Paint::Layer => layer.color,
@@ -144,6 +170,8 @@ fn write_path(out: &mut String, geometry: &Geometry) -> fmt::Result {
         },
         // Any with a radius is drawn as an element of its own.
         Geometry::Circle { center, .. } => write_line(out, &[*center]),
+        // As are these.
+        Geometry::Image { .. } => Ok(()),
     }
 }
 
@@ -188,6 +216,7 @@ mod tests {
         let scene = Scene {
             units_per_mm: 10,
             layers: vec![Layer { name: "a<\"&\n\0".to_owned(), color: Color::rgb(1, 2, 255) }],
+            images: vec![Image { media_type: "image/png".to_owned(), data: b"file".to_vec() }],
             items: vec![Item {
                 id: ItemId::NONE,
                 parent: None,
@@ -258,6 +287,19 @@ mod tests {
         let thinnest = Stroke { width: 0, paint: Paint::Layer, dashes: vec![4, 2] };
         let line = Geometry::Polyline { points: points(&[[0, 0], [9, 0]]), closed: false };
         assert!(!draw(Some(thinnest), None, line).contains("dash"));
+    }
+
+    #[test]
+    fn images() {
+        let corners = [[5, 6], [5, -4], [25, 6]].map(|[x, y]| Point { x, y });
+        assert_eq!(
+            draw(None, None, Geometry::Image { image: 0, corners, opacity: 51 }),
+            concat!(
+                r#"<image width="1" height="1" preserveAspectRatio="none" "#,
+                r#"transform="matrix(0 -10 20 0 5 6)" opacity="0.200" "#,
+                r#"href="data:image/png;base64,ZmlsZQ=="/>"#
+            )
+        );
     }
 
     #[test]

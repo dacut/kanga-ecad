@@ -30,8 +30,8 @@
 //!
 //! - Order is kept as read; KiCad sorts items when it saves ([`Schematic::sort_like_kicad`]
 //!   applies its order).
-//! - Arcs, text angles, and image scales are kept as written; KiCad normalizes some of them
-//!   when loading older or hand-edited files.
+//! - Arcs and text angles are kept as written; KiCad normalizes some of them when loading older or
+//!   hand-edited files.
 //! - [`Schematic::parse_lenient`] keeps items it cannot read and writes them back unchanged.
 
 mod connect;
@@ -477,6 +477,25 @@ mod tests {
         format!(
             "(kicad_sch (version 20261123) (generator \"eeschema\") (uuid {UUID}) (paper \"A4\") (lib_symbols) {body})"
         )
+    }
+
+    /// The size of a picture of 10 by 5 pixels, at 3780 pixels per meter.
+    #[test]
+    fn images_from_older_versions_keep_their_size() {
+        let png = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR\0\0\0\x0a\0\0\0\x05\x08\x02\0\0\0\0\0\0\0\
+            \0\0\0\x09pHYs\0\0\x0e\xc4\0\0\x0e\xc4\x01\0\0\0\0";
+        let data = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, png);
+        let source = wrap(&format!("(image (at 0 0) (scale 2) (uuid {UUID}) (data \"{data}\"))"));
+
+        for (version, resolution) in [("20261123", 96.0), ("20260101", 94.0), ("20230121", 300.0)] {
+            let schematic = Schematic::parse(&source.replace("20261123", version)).unwrap();
+            let Item::Image(image) = &schematic.items[0] else { panic!("not an image") };
+            assert_eq!(image.file().unwrap(), png);
+            let header = kanga_image_header::Header::read(png).unwrap();
+            let [width, height] = image.size(&header);
+            assert!((width - 2.0 * 10.0 * 254_000.0 / resolution).abs() < 1e-6, "{version}");
+            assert!((width - 2.0 * height).abs() < 1e-6);
+        }
     }
 
     #[test]

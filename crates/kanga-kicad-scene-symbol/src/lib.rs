@@ -159,6 +159,7 @@ pub fn symbol_scene(
     Scene {
         units_per_mm: SchCoord::IU_PER_MM as u32,
         layers: SymbolLayer::ALL.map(SymbolLayer::layer).into(),
+        images: Vec::new(),
         items,
     }
 }
@@ -241,5 +242,6 @@ fn place_geometry(geometry: &mut Geometry, placement: &Placement) {
         Geometry::Lines(lines) => lines.iter_mut().flatten().for_each(place),
         Geometry::Circle { center, .. } => place(center),
         Geometry::Arc { start, mid, end } => [start, mid, end].into_iter().for_each(place),
+        Geometry::Image { corners, .. } => corners.iter_mut().for_each(place),
     }
 }

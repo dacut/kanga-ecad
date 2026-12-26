@@ -220,6 +220,14 @@ pub fn scene_drawing(scene: &Scene, look: impl Fn(u32) -> LayerLook) -> Drawing 
         };
         let lines = scene_lines(&shape.geometry);
 
+        if let Geometry::Image { opacity, .. } = shape.geometry {
+            let color = color_name("image", f64::from(opacity) / 255.0);
+            for (points, tolerance) in lines {
+                drawing.add(Look::Fill { color: color.clone() }, points, tolerance);
+            }
+            continue;
+        }
+
         if let Some(stroke) = &shape.stroke {
             for (points, tolerance) in lines.clone() {
                 let (look, tolerance) = if layer.is_hatching {
@@ -280,6 +288,11 @@ fn scene_lines(geometry: &Geometry) -> Vec<(Vec<Vector>, f64)> {
             }
             None => vec![([start, mid, end].map(vector).into(), LINE_TOLERANCE)],
         },
+        Geometry::Image { corners: [start, across, down], .. } => {
+            let [start, across, down] = [start, across, down].map(vector);
+            let last = [across[0] + down[0] - start[0], across[1] + down[1] - start[1]];
+            vec![(close(vec![start, across, last, down]), LINE_TOLERANCE)]
+        }
     }
 }
 
@@ -333,6 +346,15 @@ pub fn svg_drawing(svg: &str) -> Drawing {
                 let (width, height) = (number("width"), number("height"));
                 let corners = [[x, y], [x + width, y], [x + width, y + height], [x, y + height]];
                 vec![(close(corners.into()), LINE_TOLERANCE)]
+            }
+            "image" => {
+                let (x, y) = (number("x"), number("y"));
+                let (right, bottom) = (x + number("width"), y + number("height"));
+                let corners = [[x, y], [right, y], [right, bottom], [x, bottom]];
+                let opacity = attribute(attributes, "opacity").map_or(1.0, |o| o.parse().unwrap());
+                let look = Look::Fill { color: color_name("image", opacity) };
+                drawing.add(look, close(corners.into()), LINE_TOLERANCE);
+                continue;
             }
             "line" => {
                 let ends = [[number("x1"), number("y1")], [number("x2"), number("y2")]];

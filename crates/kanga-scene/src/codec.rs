@@ -1,24 +1,26 @@
 //! The transfer format.
 //!
 //! A scene is the bytes `KSCN` and the format's version, followed by [`Scene::units_per_mm`], the
-//! layers, and the items. In it:
+//! layers, the images, and the items. In it:
 //!
 //! - *Numbers* are variable-length: seven bits to a byte, lowest first, with the high bit set on
 //!   all bytes but the last. Lists and text start with their length.
 //! - *Colors* are four bytes: red, green, blue, and opacity.
 //! - A *layer* is its name, in UTF-8, and its color.
+//! - An *image* is its media type, in UTF-8, and the bytes of the file, after their count.
 //! - An *item* is its ID, a byte that is 1 if it has a parent and 0 if not, the parent's ID if so,
 //!   and its shapes.
 //! - A *shape* is a byte of flags (below), its layer, what the flags say is there of the line
 //!   width, line color, dashes, and fill color, and its points. For [`Geometry::Lines`], that is a
-//!   list of lists of points; for a circle, the center and the radius.
+//!   list of lists of points; for a circle, the center and the radius; and for an image, its index,
+//!   a byte for its opacity, and three corners.
 //! - A *point* is its distance from the point before it in the same item, across and down. The
 //!   first is measured from zero. Each distance is a 32-bit number that wraps around, stored with
 //!   its sign in the lowest bit (0, -1, 1, -2, ... as 0, 1, 2, 3, ...).
 //!
 //! | Bits | Meaning |
 //! |---|---|
-//! | 0–2 | Polyline (0), closed polyline (1), lines (2), circle (3), or arc (4) |
+//! | 0–2 | Polyline (0), closed polyline (1), lines (2), circle (3), arc (4), or image (5) |
 //! | 3 | Has a stroke |
 //! | 4 | The stroke has its own color |
 //! | 5 | The stroke has dashes |
@@ -28,7 +30,7 @@
 //! It is meant to be sent with ordinary compression, such as gzip, on top.
 
 use {
-    crate::{Color, Geometry, Item, ItemId, Layer, Paint, Point, Scene, Shape, Stroke},
+    crate::{Color, Geometry, Image, Item, ItemId, Layer, Paint, Point, Scene, Shape, Stroke},
     std::{
         error::Error,
         fmt::{self, Display, Formatter},
@@ -36,7 +38,7 @@ use {
 };
 
 /// The version of the transfer format. Only this version can be decoded.
-pub const VERSION: u8 = 1;
+pub const VERSION: u8 = 2;
 
 const MAGIC: [u8; 4] = *b"KSCN";
 
@@ -45,6 +47,7 @@ const CLOSED_POLYLINE: u8 = 1;
 const LINES: u8 = 2;
 const CIRCLE: u8 = 3;
 const ARC: u8 = 4;
+const IMAGE: u8 = 5;
 const GEOMETRY_MASK: u8 = 0b111;
 
 const STROKE: u8 = 1 << 3;
@@ -94,9 +97,14 @@ impl Scene {
 
         length(&mut out, self.layers.len());
         for layer in &self.layers {
-            length(&mut out, layer.name.len());
-            out.extend(layer.name.as_bytes());
+            byte_string(&mut out, layer.name.as_bytes());
             color(&mut out, layer.color);
+        }
+
+        length(&mut out, self.images.len());
+        for image in &self.images {
+            byte_string(&mut out, image.media_type.as_bytes());
+            byte_string(&mut out, &image.data);
         }
 
         length(&mut out, self.items.len());
@@ -122,16 +130,15 @@ impl Scene {
         }
 
         let units_per_mm = input.number()?;
-        let layers = input.list(|input| {
-            let name = input.number()? as usize;
-            let name = str::from_utf8(input.take(name)?);
-            let name = name.map_err(|_| DecodeError::Invalid("layer name is not UTF-8"))?;
-            Ok(Layer { name: name.to_owned(), color: input.color()? })
+        let layers =
+            input.list(|input| Ok(Layer { name: input.text()?, color: input.color()? }))?;
+        let images = input.list(|input| {
+            Ok(Image { media_type: input.text()?, data: input.byte_string()?.to_vec() })
         })?;
-        let items = input.list(|input| decode_item(input, layers.len()))?;
+        let items = input.list(|input| decode_item(input, layers.len(), images.len()))?;
 
         if input.bytes.is_empty() {
-            Ok(Self { units_per_mm, layers, items })
+            Ok(Self { units_per_mm, layers, images, items })
         } else {
             Err(DecodeError::Invalid("bytes after the end"))
         }
@@ -148,6 +155,11 @@ fn number(out: &mut Vec<u8>, mut value: u32) {
 
 fn length(out: &mut Vec<u8>, length: usize) {
     number(out, u32::try_from(length).expect("scenes have fewer than 2^32 of anything"));
+}
+
+fn byte_string(out: &mut Vec<u8>, bytes: &[u8]) {
+    length(out, bytes.len());
+    out.extend(bytes);
 }
 
 fn color(out: &mut Vec<u8>, color: Color) {
@@ -175,6 +187,7 @@ fn encode_shape(out: &mut Vec<u8>, shape: &Shape, last: &mut Point) {
         Geometry::Lines(_) => LINES,
         Geometry::Circle { .. } => CIRCLE,
         Geometry::Arc { .. } => ARC,
+        Geometry::Image { .. } => IMAGE,
     };
 
     if let Some(stroke) = &shape.stroke {
@@ -240,6 +253,11 @@ fn encode_shape(out: &mut Vec<u8>, shape: &Shape, last: &mut Point) {
             number(out, *radius);
         }
         Geometry::Arc { start, mid, end } => points(out, &[*start, *mid, *end]),
+        Geometry::Image { image, corners, opacity } => {
+            number(out, *image);
+            out.push(*opacity);
+            points(out, corners);
+        }
     }
 }
 
@@ -277,6 +295,16 @@ impl<'a> Input<'a> {
         Err(DecodeError::Invalid("number too long"))
     }
 
+    fn byte_string(&mut self) -> Result<&'a [u8], DecodeError> {
+        let length = self.number()? as usize;
+        self.take(length)
+    }
+
+    fn text(&mut self) -> Result<String, DecodeError> {
+        let text = str::from_utf8(self.byte_string()?);
+        text.map(str::to_owned).map_err(|_| DecodeError::Invalid("text is not UTF-8"))
+    }
+
     fn color(&mut self) -> Result<Color, DecodeError> {
         self.array().map(|[r, g, b, a]| Color { r, g, b, a })
     }
@@ -299,7 +327,11 @@ impl<'a> Input<'a> {
     }
 }
 
-fn decode_item(input: &mut Input<'_>, layer_count: usize) -> Result<Item, DecodeError> {
+fn decode_item(
+    input: &mut Input<'_>,
+    layer_count: usize,
+    image_count: usize,
+) -> Result<Item, DecodeError> {
     let id = ItemId(input.array()?);
     let parent = match input.byte()? {
         0 => None,
@@ -310,11 +342,15 @@ fn decode_item(input: &mut Input<'_>, layer_count: usize) -> Result<Item, Decode
     let mut last = Point::default();
     let shapes = input.list(|input| {
         let shape = decode_shape(input, &mut last)?;
-        if (shape.layer as usize) < layer_count {
-            Ok(shape)
-        } else {
-            Err(DecodeError::Invalid("shape is on a layer that does not exist"))
+        if shape.layer as usize >= layer_count {
+            return Err(DecodeError::Invalid("shape is on a layer that does not exist"));
         }
+        if let Geometry::Image { image, .. } = shape.geometry
+            && image as usize >= image_count
+        {
+            return Err(DecodeError::Invalid("shape shows an image that does not exist"));
+        }
+        Ok(shape)
     })?;
 
     Ok(Item { id, parent, shapes })
@@ -356,6 +392,11 @@ fn decode_shape(input: &mut Input<'_>, last: &mut Point) -> Result<Shape, Decode
             mid: input.point(last)?,
             end: input.point(last)?,
         },
+        IMAGE => Geometry::Image {
+            image: input.number()?,
+            opacity: input.byte()?,
+            corners: [input.point(last)?, input.point(last)?, input.point(last)?],
+        },
         _ => return Err(DecodeError::Invalid("unknown kind of shape")),
     };
 
@@ -381,6 +422,7 @@ mod tests {
                 Layer { name: "Größe".to_owned(), color: Color::rgb(1, 2, 3) },
                 Layer::default(),
             ],
+            images: vec![Image { media_type: "image/png".to_owned(), data: vec![0, 255, 1] }],
             items: vec![
                 Item {
                     id: ItemId([7; 16]),
@@ -432,6 +474,16 @@ mod tests {
                                 end: Point { x: -1, y: 0 },
                             },
                         ),
+                        shape(
+                            None,
+                            None,
+                            Geometry::Image {
+                                image: 0,
+                                corners: [[i32::MIN; 2], [i32::MAX; 2], [3, 4]]
+                                    .map(|[x, y]| Point { x, y }),
+                                opacity: 77,
+                            },
+                        ),
                     ],
                 },
             ],
@@ -450,6 +502,7 @@ mod tests {
         let scene = Scene {
             units_per_mm: 300,
             layers: vec![Layer { name: "A".to_owned(), color: Color::rgb(1, 2, 3) }],
+            images: vec![Image { media_type: "B".to_owned(), data: vec![4, 5] }],
             items: vec![Item {
                 id: ItemId([9; 16]),
                 parent: None,
@@ -465,9 +518,10 @@ mod tests {
             }],
         };
 
-        let mut expected = b"KSCN\x01".to_vec();
+        let mut expected = b"KSCN\x02".to_vec();
         expected.extend([0xac, 0x02]);
         expected.extend([1, 1, b'A', 1, 2, 3, 255]);
+        expected.extend([1, 1, b'B', 2, 4, 5]);
         expected.push(1);
         expected.extend([9; 16]);
         expected.extend([0, 1]);
@@ -480,7 +534,7 @@ mod tests {
     fn rejects_bad_input() {
         let bytes = scene().encode();
         assert_eq!(Scene::decode(b"KSC"), Err(DecodeError::NotAScene));
-        assert_eq!(Scene::decode(b"KSCN\x02"), Err(DecodeError::UnsupportedVersion(2)));
+        assert_eq!(Scene::decode(b"KSCN\x01"), Err(DecodeError::UnsupportedVersion(1)));
 
         for end in MAGIC.len()..bytes.len() {
             assert_eq!(Scene::decode(&bytes[..end]), Err(DecodeError::Truncated));
@@ -490,11 +544,11 @@ mod tests {
         assert_eq!(Scene::decode(&extra), Err(DecodeError::Invalid("bytes after the end")));
 
         // A list said to have four billion elements.
-        let huge = b"KSCN\x01\x01\xff\xff\xff\xff\x0f";
+        let huge = b"KSCN\x02\x01\xff\xff\xff\xff\x0f";
         assert_eq!(Scene::decode(huge), Err(DecodeError::Truncated));
-        let long = b"KSCN\x01\xff\xff\xff\xff\xff\x01";
+        let long = b"KSCN\x02\xff\xff\xff\xff\xff\x01";
         assert_eq!(Scene::decode(long), Err(DecodeError::Invalid("number too long")));
-        let large = b"KSCN\x01\xff\xff\xff\xff\x7f";
+        let large = b"KSCN\x02\xff\xff\xff\xff\x7f";
         assert_eq!(Scene::decode(large), Err(DecodeError::Invalid("number too large")));
     }
 
