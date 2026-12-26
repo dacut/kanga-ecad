@@ -1,0 +1,215 @@
+//! KiCad projects in a directory on a local disk, as a [`Storage`]. It has to be used from a Tokio
+//! runtime.
+//!
+//! The directory and those in it are ordinary: KiCad can open the projects, and changes that KiCad or
+//! others make show up as new [versions](Version) of the files.
+//!
+//! Nothing outside the directory can be read. Symbolic links in it work if they lead to somewhere
+//! else in it, but projects are not looked for in linked directories. This is no protection from
+//! someone who can change the directory while the server runs: they could replace a file with a link
+//! between when it is checked and when it is read.
+
+use {
+    kanga_kicad_project::{FileError, FileErrorKind},
+    kanga_storage::{BoxFuture, Storage, StoredFile, Version, check_path, is_project, too_large},
+    std::{
+        fs::{self, File, Metadata},
+        io::{self, ErrorKind, Read as _},
+        path::{Path, PathBuf},
+        sync::Arc,
+        time::UNIX_EPOCH,
+    },
+    tokio::task::spawn_blocking,
+};
+
+/// How deep to look for projects.
+const MAX_DEPTH: usize = 32;
+
+/// How many files and directories to look at for projects, so that a directory that is much too large,
+/// such as a whole disk, is an error and does not take forever.
+const MAX_ENTRIES: usize = 500_000;
+
+/// How often to read a file again that changes while it is read.
+const MAX_TRIES: usize = 3;
+
+/// Projects in a directory.
+#[derive(Clone, Debug)]
+pub struct DiskStorage {
+    /// The directory, without symbolic links.
+    root: Arc<Path>,
+}
+
+impl DiskStorage {
+    /// The projects in the directory `root`, which has to exist.
+    pub fn new(root: impl AsRef<Path>) -> io::Result<Self> {
+        let root = fs::canonicalize(root)?;
+        if !fs::metadata(&root)?.is_dir() {
+            return Err(ErrorKind::NotADirectory.into());
+        }
+        Ok(Self { root: root.into() })
+    }
+
+    /// The directory, without symbolic links.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Runs `work` where it can wait for the disk.
+    fn run<'a, T: Send + 'static>(
+        &self,
+        path: &'a str,
+        work: impl FnOnce(&Path, &str) -> Result<T, FileError> + Send + 'static,
+    ) -> BoxFuture<'a, Result<T, FileError>> {
+        let root = self.root.clone();
+        Box::pin(async move {
+            let owned = path.to_owned();
+            spawn_blocking(move || work(&root, &owned)).await.unwrap_or_else(|error| {
+                Err(FileError::new(path, FileErrorKind::Other, error.to_string()))
+            })
+        })
+    }
+}
+
+impl Storage for DiskStorage {
+    fn projects(&self) -> BoxFuture<'_, Result<Vec<String>, FileError>> {
+        self.run("", |root, _| find_projects(root, MAX_ENTRIES))
+    }
+
+    fn read<'a>(
+        &'a self,
+        path: &'a str,
+        max_bytes: usize,
+    ) -> BoxFuture<'a, Result<Option<StoredFile>, FileError>> {
+        self.run(path, move |root, path| read(root, path, max_bytes))
+    }
+
+    fn version<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<Option<Version>, FileError>> {
+        self.run(path, |root, path| Ok(find(root, path)?.map(|(_, metadata)| version(&metadata))))
+    }
+}
+
+/// Finds the file at `path`. Gives its real path, or `None` if there is none.
+fn find(root: &Path, path: &str) -> Result<Option<(PathBuf, Metadata)>, FileError> {
+    check_path(path)?;
+    let found = fs::canonicalize(root.join(path))
+        .and_then(|real| fs::metadata(&real).map(|metadata| (real, metadata)));
+    let (real, metadata) = match found {
+        Ok(found) => found,
+        Err(error) if is_missing(&error) => return Ok(None),
+        Err(error) => return Err(FileError::from_io(path, &error)),
+    };
+
+    if !real.starts_with(root) {
+        let message = "a link to outside of this storage";
+        return Err(FileError::new(path, FileErrorKind::PermissionDenied, message));
+    }
+    // Others, such as pipes, could make reading wait forever.
+    if !metadata.is_file() {
+        return Err(FileError::new(path, FileErrorKind::InvalidPath, "not a file"));
+    }
+    Ok(Some((real, metadata)))
+}
+
+fn is_missing(error: &io::Error) -> bool {
+    matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
+}
+
+fn read(root: &Path, path: &str, max_bytes: usize) -> Result<Option<StoredFile>, FileError> {
+    for _ in 0..MAX_TRIES {
+        let Some((real, metadata)) = find(root, path)? else { return Ok(None) };
+        let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+        if metadata.len() > limit {
+            return Err(too_large(path, max_bytes));
+        }
+
+        let read = || {
+            let mut contents = Vec::with_capacity(metadata.len() as usize);
+            let file = File::open(&real)?;
+            // The file can have grown since.
+            (&file).take(limit.saturating_add(1)).read_to_end(&mut contents)?;
+            io::Result::Ok((contents, version(&file.metadata()?)))
+        };
+        let (contents, after) = match read() {
+            Ok(result) => result,
+            Err(error) if is_missing(&error) => continue,
+            Err(error) => return Err(FileError::from_io(path, &error)),
+        };
+
+        if contents.len() > max_bytes {
+            return Err(too_large(path, max_bytes));
+        }
+        // Otherwise, some of the contents may be from before a change and some from after it.
+        if after == version(&metadata) {
+            return Ok(Some(StoredFile { contents, version: after }));
+        }
+    }
+    let message = "the file kept changing while it was read";
+    Err(FileError::new(path, FileErrorKind::Unavailable, message))
+}
+
+/// The version of a file: when it changed, its size, and, where there are such, its number, which is
+/// another one if the file was replaced.
+fn version(metadata: &Metadata) -> Version {
+    let modified = metadata.modified().ok().and_then(|time| time.duration_since(UNIX_EPOCH).ok());
+    let modified = modified.map_or(0, |time| time.as_nanos());
+    #[cfg(unix)]
+    let number = {
+        use std::os::unix::fs::MetadataExt as _;
+        format!("{}-{}.{}", metadata.ino(), metadata.ctime(), metadata.ctime_nsec())
+    };
+    #[cfg(not(unix))]
+    let number = "";
+    Version::new(format!("{modified}-{}-{number}", metadata.len()))
+}
+
+/// Finds the project files in `root` and the directories in it, but not in hidden ones.
+fn find_projects(root: &Path, max_entries: usize) -> Result<Vec<String>, FileError> {
+    let mut projects = Vec::new();
+    let mut entries = 0;
+    let mut directories = vec![(root.to_owned(), String::new(), 0)];
+
+    while let Some((directory, prefix, depth)) = directories.pop() {
+        let listing = match fs::read_dir(&directory) {
+            Ok(listing) => listing,
+            Err(error) if depth == 0 => return Err(FileError::from_io("", &error)),
+            // Others may not be ours to read, or be gone by now.
+            Err(_) => continue,
+        };
+
+        for entry in listing.flatten() {
+            entries += 1;
+            if entries > max_entries {
+                let message = format!("more than {max_entries} files to look for projects in");
+                return Err(FileError::new("", FileErrorKind::TooLarge, message));
+            }
+
+            // Paths are text, so others cannot be named.
+            let name = entry.file_name();
+            let Some(name) = name.to_str().filter(|name| !name.starts_with('.')) else { continue };
+            let path = format!("{prefix}{name}");
+            let Ok(kind) = entry.file_type() else { continue };
+            if kind.is_dir() {
+                if depth < MAX_DEPTH {
+                    directories.push((entry.path(), format!("{path}/"), depth + 1));
+                }
+            } else if is_project(&path) && matches!(find(root, &path), Ok(Some(_))) {
+                projects.push(path);
+            }
+        }
+    }
+
+    projects.sort_unstable();
+    Ok(projects)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn too_many_files() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        assert_eq!(find_projects(root, 100), Ok(Vec::new()));
+        assert_eq!(find_projects(root, 2).unwrap_err().kind, FileErrorKind::TooLarge);
+    }
+}

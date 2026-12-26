@@ -53,7 +53,7 @@ The cost is a server with state. Open projects live in memory, so they need evic
 recovery after a crash, and, with more than one server process, routing to the process that has
 them. A server that opens files from strangers also needs limits on size, memory, and time.
 
-All core crates still build for WebAssembly, and CI checks it. That keeps open the option of
+All core crates, which are all but the server's own, still build for WebAssembly, and CI checks it. That keeps open the option of
 running commands in the browser too, if waiting for the server ever feels slow.
 
 ## Crates
@@ -69,7 +69,7 @@ UUIDs from their caller, so that the same input always gives the same result.
 | `kanga-image-header` | The size and resolution of images, without decoding them |
 | `kanga-scene-svg` | SVG from scenes, for export and for tests without a browser |
 | `kanga-kicad-edit` | Commands, how they apply, and undo |
-| `kanga-storage` | The async storage interface, with local disk and S3 in crates of their own |
+| `kanga-storage` | The async storage interface, with local disk (`kanga-storage-disk`) and S3 in crates of their own |
 | `kanga-server` | HTTP and live updates, sessions, sign-in hook, and permissions |
 | `web/` | The TypeScript UI, including an embeddable viewer |
 

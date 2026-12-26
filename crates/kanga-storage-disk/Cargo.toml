@@ -1,0 +1,20 @@
+[package]
+name = "kanga-storage-disk"
+description = "Electronic designs in a directory on a local disk, for servers"
+keywords = ["eda", "kicad", "storage", "async"]
+categories = ["asynchronous", "filesystem"]
+authors.workspace = true
+edition.workspace = true
+homepage.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[dependencies]
+kanga-kicad-project.workspace = true
+kanga-storage.workspace = true
+tokio = { workspace = true, features = ["rt"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

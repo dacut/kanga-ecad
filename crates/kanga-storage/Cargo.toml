@@ -1,0 +1,15 @@
+[package]
+name = "kanga-storage"
+description = "Where a server keeps electronic designs, as an async interface"
+keywords = ["eda", "kicad", "storage", "async"]
+categories = ["asynchronous", "filesystem"]
+authors.workspace = true
+edition.workspace = true
+homepage.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[dependencies]
+kanga-kicad-project.workspace = true

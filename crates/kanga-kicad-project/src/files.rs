@@ -138,6 +138,9 @@ pub enum FileErrorKind {
     /// The file is not the UTF-8 text it should be.
     NotText,
 
+    /// The file is larger than its reader allows.
+    TooLarge,
+
     /// The storage could not be reached or did not answer; trying again may work.
     Unavailable,
 
@@ -151,7 +154,8 @@ impl FileError {
         Self { path: path.into(), kind, message: message.into() }
     }
 
-    fn from_io(path: &str, error: &io::Error) -> Self {
+    /// The error for one from the file system.
+    pub fn from_io(path: impl Into<String>, error: &io::Error) -> Self {
         let kind = match error.kind() {
             io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem => {
                 FileErrorKind::PermissionDenied

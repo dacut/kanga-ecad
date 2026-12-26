@@ -70,8 +70,8 @@ jobs:
       # (with a message) since there is no KiCad checkout here.
       - run: cargo test --workspace --all-features
 
-  # Everything has to build for the browser, even though the server does the work for now (see
-  # docs/architecture.md). This catches dependencies and code that do not; it does not catch uses
+  # Everything but the server's own crates has to build for the browser, even though the server does the
+  # work for now (see docs/architecture.md). This catches dependencies and code that do not; it does not catch uses
   # of threads or the clock, which build but fail when they run.
   wasm:
     name: WebAssembly
@@ -90,6 +90,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       # Zstandard, in kanga-kicad-package, is C, which Clang compiles for WebAssembly.
-      - run: cargo build --workspace --all-features --target wasm32-unknown-unknown
+      - run: cargo build --workspace --exclude kanga-storage-disk --all-features --target wasm32-unknown-unknown
         env:
           CC_wasm32_unknown_unknown: clang
