@@ -67,24 +67,33 @@ impl Drawing<'_> {
                 budget,
             );
 
-            let mut body = Vec::new();
-            let mut pin_parts = Vec::new();
             let mut pins = std::mem::take(&mut items.pins).into_iter();
             drop(items);
+
+            // The shapes move from one list to another, where they are charged already.
+            let count = parts.iter().map(|(_, shapes)| shapes.len()).sum::<usize>();
+            let bytes =
+                [count * size_of::<Shape>(), pins.len() * size_of::<(ItemId, Vec<Shape>)>()];
+            let Ok(_loan) = budget.lend(bytes[0].saturating_add(bytes[1])) else { return };
+            let is_pin = |part: &SymbolItem| match *part {
+                SymbolItem::Drawing(unit, item) => {
+                    definition.units[unit as usize].items[item as usize].as_pin().is_some()
+                }
+                SymbolItem::Field(_) => false,
+            };
+            let others = parts.iter().filter(|(part, _)| !is_pin(part));
+            let mut body = Vec::with_capacity(others.map(|(_, shapes)| shapes.len()).sum());
+            let mut pin_parts = Vec::with_capacity(pins.len());
+
             for (part, mut shapes) in parts {
                 for shape in &mut shapes {
                     shape.layer =
                         SchematicLayer::from(SymbolLayer::ALL[shape.layer as usize]).into();
                 }
-                match part {
-                    SymbolItem::Drawing(unit, item)
-                        if definition.units[unit as usize].items[item as usize]
-                            .as_pin()
-                            .is_some() =>
-                    {
-                        pin_parts.extend(pins.next().map(|id| (id, shapes)));
-                    }
-                    _ => body.extend(shapes),
+                if is_pin(&part) {
+                    pin_parts.extend(pins.next().map(|id| (id, shapes)));
+                } else {
+                    body.extend(shapes);
                 }
             }
 
@@ -112,13 +121,15 @@ impl Drawing<'_> {
             }
             let text = self.text().shown_field(index, &field.name).unwrap_or_default();
             let text = self.with_name(field, text.into());
-            let mut shapes = self.symbol_field(placed, &placement, field, &text);
+            let mut canvas = self.canvas();
+            self.symbol_field(&mut canvas, placed, &placement, field, &text);
             if is_label && field.name == "Value" {
                 let area = placed_field_bounds(placed, &placement, field, &text, budget);
                 let upright = is_vertical(field.angle) == placement.swaps_axes();
-                shapes.extend(label_icon(self.canvas(), area, upright));
+                label_icon(&mut canvas, area, upright);
             }
             let id = SheetPart::Field(field_index as u32).id(placed.uuid);
+            let shapes = canvas.shapes;
             self.push_part(id, Some(placed.uuid), not_fitted, shapes);
         }
     }
@@ -148,11 +159,12 @@ impl Drawing<'_> {
 
     fn symbol_field(
         &self,
+        canvas: &mut Canvas,
         placed: &PlacedSymbol,
         placement: &Placement,
         field: &Property,
         text: &str,
-    ) -> Vec<Shape> {
+    ) {
         let layer = match field.name.as_str() {
             "Reference" => SchematicLayer::Reference,
             "Value" => SchematicLayer::Value,
@@ -172,10 +184,8 @@ impl Drawing<'_> {
         style.justify.horizontal = HorizontalAlign::Center;
         style.justify.vertical = VerticalAlign::Center;
 
-        let mut canvas = self.canvas();
         let paint = paint(field.effects.font.color);
-        draw_text(&mut canvas, layer, paint, text, vector(center), &style);
-        canvas.shapes
+        draw_text(canvas, layer, paint, text, vector(center), &style);
     }
 }
 
@@ -320,7 +330,7 @@ fn is_like_label(symbol: &Symbol) -> bool {
 }
 
 /// The icon in front of a name that is only for its own sheet: a pin as on maps.
-fn label_icon(mut canvas: Canvas<'_>, area: Bounds, upright: bool) -> Vec<Shape> {
+fn label_icon(canvas: &mut Canvas, area: Bounds, upright: bool) {
     let [left, right, bottom] = [area.left, area.right, area.bottom].map(|v| v as f64);
     let [width, height] = [area.width(), area.height()].map(|v| v as f64);
     let (origin, size) = if upright {
@@ -354,5 +364,4 @@ fn label_icon(mut canvas: Canvas<'_>, area: Bounds, upright: bool) -> Vec<Shape>
     let circle = Geometry::Circle { center, radius };
     let stroke = Stroke { width, paint: Paint::Layer, dashes: Vec::new() };
     canvas.shape(layer, Some(stroke), Some(Paint::Layer), circle);
-    canvas.shapes
 }

@@ -461,9 +461,13 @@ fn hatch(
     // Lines that only touch a corner have no length.
     let lines = slopes.iter().flat_map(|&slope| hatch_lines(polygon, slope, spacing));
     let lines = lines.map(|line| line.map(point)).filter(|[start, end]| start != end);
-    let lines = lines.take_while(|line| canvas.has_room(line.len())).map(|line| line.to_vec());
-    let lines = lines.collect();
-    canvas.lines(layer, width as u32, paint(style.fill.color), lines);
+    let mut drawn = Vec::new();
+    for line in lines {
+        if !canvas.add_line(&mut drawn, line.into_iter()) {
+            break;
+        }
+    }
+    canvas.lines(layer, width as u32, paint(style.fill.color), drawn);
 }
 
 /// The parts inside a polygon of evenly spaced lines, which also line up between shapes.

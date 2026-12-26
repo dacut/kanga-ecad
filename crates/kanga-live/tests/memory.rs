@@ -236,6 +236,36 @@ fn large_projects() -> Vec<Files> {
             none(),
         ),
         (
+            "many small shapes",
+            empty(),
+            schematic(
+                "",
+                &repeat(50_000, |index| {
+                    let id = uuid(100 + index);
+                    format!(
+                        r#"(circle (center {index} 0) (radius 1) (stroke (width 0) (type default))
+                            (fill (type none)) (uuid "{id}"))"#
+                    )
+                }),
+            ),
+            none(),
+        ),
+        (
+            "a symbol with a lot that is not drawn",
+            empty(),
+            schematic(
+                &definition("U", "", &r#"(text private "A" (at 0 0 0))"#.repeat(150_000)),
+                &symbol(1, "V"),
+            ),
+            none(),
+        ),
+        (
+            "text with many short lines",
+            empty(),
+            schematic("", &label("text", 1, &"-".repeat(150_000))),
+            none(),
+        ),
+        (
             "large buses",
             empty(),
             schematic(

@@ -26,9 +26,8 @@ pub fn draw_text(
     let position = point(position);
     let mut lines = Vec::new();
     kanga_stroke_font::draw_text(text, (position.x, position.y), style, |stroke| {
-        if canvas.has_room(stroke.len()) {
-            lines.push(stroke.iter().copied().map(point).collect());
-        }
+        // Without room for all of them, the budget tells.
+        canvas.add_line(&mut lines, stroke.iter().copied().map(point));
     });
 
     let width = u32::try_from(style.stroke_width).unwrap_or(0);

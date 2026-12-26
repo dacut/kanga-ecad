@@ -219,6 +219,7 @@ impl Connectivity {
             short_names: short_names
                 .map(|(key, name)| (NetItem { sheet: key.sheet, uuid: key.uuid }, name.clone()))
                 .collect(),
+            nets: Vec::with_capacity(named.len()),
             ..Connectivity::default()
         };
         let mut classes = net_classes.resolver(&assignments, budget);

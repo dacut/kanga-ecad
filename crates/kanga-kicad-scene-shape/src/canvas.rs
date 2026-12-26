@@ -84,13 +84,18 @@ impl<'a> Canvas<'a> {
         self.budget.spend_each(count, bytes).is_ok()
     }
 
-    /// Makes room for a line with some number of points, and tells whether there is any. Shapes can
-    /// have very many lines, so this is for [`lines`](Self::lines) that are still being made.
-    pub(crate) fn has_room(&self, points: usize) -> bool {
-        self.budget.spend(line_bytes(points)).is_ok()
+    /// Adds one to the lines of a shape, or tells that there is no room for it. Shapes can have very
+    /// many lines, so this is for [`lines`](Self::lines) that are still being made.
+    pub(crate) fn add_line(
+        &self,
+        lines: &mut Vec<Vec<Point>>,
+        points: impl ExactSizeIterator<Item = Point>,
+    ) -> bool {
+        self.budget.spend_each(points.len(), size_of::<Point>()).is_ok()
+            && self.budget.push(lines, points.collect()).is_ok()
     }
 
-    /// Draws lines that [there was room for](Self::has_room), if there are any.
+    /// Draws lines that [there was room for](Self::add_line), if there are any.
     pub(crate) fn lines(&mut self, layer: u32, width: u32, paint: Paint, lines: Vec<Vec<Point>>) {
         if !lines.is_empty() {
             let stroke = Some(Stroke { width, paint, dashes: Vec::new() });
@@ -100,8 +105,9 @@ impl<'a> Canvas<'a> {
 
     fn push(&mut self, shape: Shape) {
         let dashes = shape.stroke.iter().map(|stroke| size_of_val(stroke.dashes.as_slice()));
-        if self.budget.spend_all(dashes.chain([size_of::<Shape>()])).is_ok() {
-            self.shapes.push(shape);
+        if self.budget.spend_all(dashes).is_ok() {
+            // If there is no room for the shape either, the budget tells.
+            let _ = self.budget.push(&mut self.shapes, shape);
         }
     }
 }

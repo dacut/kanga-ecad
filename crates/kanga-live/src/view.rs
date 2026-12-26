@@ -72,7 +72,9 @@ impl View {
         let scenes = SheetScenes::new(&design, &connectivity, &sheet_options);
         let ids = sheet_ids(&design)?;
 
-        let sheets = design.sheets.iter().enumerate().map(|(index, sheet)| {
+        budget.spend_each(design.sheets.len(), size_of::<(SheetInfo, Arc<[u8]>)>())?;
+        let mut sheets = Vec::with_capacity(design.sheets.len());
+        for (index, sheet) in design.sheets.iter().enumerate() {
             // Top-level sheets have no fields.
             let path = sheet.path;
             let mut name = match sheet.sheet {
@@ -84,7 +86,7 @@ impl View {
             }
             // Each use of a file has a copy of this. The IDs are charged already.
             let text = [name.len(), path.page.len(), path.file.len()];
-            budget.spend_all(text.into_iter().chain([size_of::<SheetInfo>()]))?;
+            budget.spend_all(text)?;
             let info = SheetInfo {
                 id: ids[index].clone(),
                 name: name.into_owned(),
@@ -100,9 +102,8 @@ impl View {
             let length = scene.encoded_len();
             let _loan = budget.lend(length)?;
             budget.spend(length)?;
-            Ok((info, scene.encode().into()))
-        });
-        let sheets = sheets.collect::<Result<_, _>>()?;
+            sheets.push((info, scene.encode().into()));
+        }
         budget.spend(project.name.len())?;
         Ok(Self { name: project.name.clone(), problems: problems(project, budget)?, sheets })
     }

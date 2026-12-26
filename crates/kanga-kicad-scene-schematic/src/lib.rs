@@ -226,9 +226,11 @@ impl Drawing<'_> {
         faded: bool,
         shapes: Vec<SceneShape>,
     ) {
-        if !shapes.is_empty() && self.design.budget().spend(size_of::<SceneItem>()).is_ok() {
+        if !shapes.is_empty() {
             let parent = parent.map(|parent| ItemId(parent.0));
-            self.items.push(SceneItem { id, parent, faded, shapes });
+            let item = SceneItem { id, parent, faded, shapes };
+            // If there is no room for this, the budget tells.
+            let _ = self.design.budget().push(&mut self.items, item);
         }
     }
 

@@ -198,11 +198,10 @@ pub fn placed_symbol<'a>(
 
         for (index, item) in (0..).zip(&part.items) {
             // Hidden items have no shapes, but can be many.
-            if budget.spend(size_of::<(SymbolItem, Vec<Shape>)>()).is_err() {
+            let shapes = draw_item(&placed(part, item), symbol, placement, options, budget);
+            if budget.push(&mut parts, (SymbolItem::Drawing(unit_index, index), shapes)).is_err() {
                 return parts;
             }
-            let shapes = draw_item(&placed(part, item), symbol, placement, options, budget);
-            parts.push((SymbolItem::Drawing(unit_index, index), shapes));
         }
     }
     parts

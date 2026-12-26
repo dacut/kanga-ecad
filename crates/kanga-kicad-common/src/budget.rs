@@ -88,6 +88,25 @@ impl Budget {
         self.add(bytes.into_iter().fold(0, |sum: u64, bytes| sum.saturating_add(bytes as u64)))
     }
 
+    /// Adds something to a list, if there is memory for it. Unlike [`Vec::push`], this makes room for
+    /// one thing at first, and then for twice as many each time. All of the room is used up, whether
+    /// or not something is in it, and lists for which there is more are copied. What is in `item`
+    /// itself is not counted.
+    pub fn push<T>(&self, list: &mut Vec<T>, item: T) -> Result<(), OverBudget> {
+        self.check()?;
+
+        if list.len() == list.capacity() {
+            // The old room is there until everything is in the new.
+            let _old = self.lend(size_of_val(list.as_slice()))?;
+            let more = list.len().max(1);
+            self.spend_each(more, size_of::<T>())?;
+            list.reserve_exact(more);
+        }
+
+        list.push(item);
+        Ok(())
+    }
+
     /// Reserves what something takes for as long as the loan is kept. The same memory does for all
     /// that comes after another, so only the most that is lent at a time is used up, by all threads
     /// together. If this fails, nothing that needs the bytes should be made.
@@ -192,6 +211,26 @@ mod tests {
         ] {
             assert!(spend(&Budget::new(20)).is_err());
         }
+    }
+
+    #[test]
+    fn pushing() {
+        let budget = Budget::new(100);
+        let mut list: Vec<u64> = Vec::new();
+        let mut spent = Vec::new();
+        for item in 0..5 {
+            budget.push(&mut list, item).unwrap();
+            assert_eq!(list.capacity(), (item as usize + 1).next_power_of_two());
+            spent.push(budget.spent());
+        }
+        // The room for all of them, and the most that was copied.
+        assert_eq!(spent, [8, 16 + 8, 32 + 16, 32 + 16, 64 + 32]);
+
+        for item in 5..8 {
+            budget.push(&mut list, item).unwrap();
+        }
+        assert!(budget.push(&mut list, 8).is_err() && budget.is_exceeded());
+        assert_eq!((list, budget.spent() > 100), ((0..8).collect(), true));
     }
 
     #[test]

@@ -146,9 +146,10 @@ pub(crate) fn resolve_symbols<'a>(
         let Some(schematic) = sheet.schematic else { continue };
 
         for symbol in schematic.symbols() {
-            match resolve_symbol(project, schematic, index, sheet, symbol, variant, budget) {
-                Ok(symbol) => symbols.push(symbol),
-                Err(OverBudget { .. }) => break 'sheets,
+            let symbol = resolve_symbol(project, schematic, index, sheet, symbol, variant, budget);
+            let added = symbol.and_then(|symbol| budget.push(&mut symbols, symbol));
+            if let Err(OverBudget { .. }) = added {
+                break 'sheets;
             }
         }
     }
@@ -187,7 +188,7 @@ fn resolve_symbol<'a>(
     // Definitions give some of the text, and can be used by many symbols. Most of it is also in the
     // component that the symbol is part of.
     budget.spend_all([
-        size_of::<DesignSymbol<'_>>() + size_of::<Component>(),
+        size_of::<Component>(),
         size_of_val(sheet.path.path.0.as_slice()) + size_of_val(&symbol.uuid),
     ])?;
     budget.spend_each(4, reference.len() + usize::from(is_prefix))?;
@@ -207,8 +208,7 @@ fn resolve_symbol<'a>(
     });
     let fields = fields.collect::<Result<_, _>>()?;
 
-    let mut path = sheet.path.path.clone();
-    path.0.push(symbol.uuid);
+    let path = InstancePath(sheet.path.path.0.iter().copied().chain([symbol.uuid]).collect());
 
     Ok(DesignSymbol {
         sheet: index,
