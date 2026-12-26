@@ -167,7 +167,7 @@ fn find_sheet_instance<'a>(
     sheet: &'a Sheet,
     path: &SheetPath,
 ) -> Option<&'a SheetInstance> {
-    let parent = InstancePath(path.path.0[..path.path.0.len().saturating_sub(1)].to_vec());
+    let parent = &path.path.0[..path.path.0.len().saturating_sub(1)];
     let matching = |name: Option<&str>| {
         sheet
             .instances

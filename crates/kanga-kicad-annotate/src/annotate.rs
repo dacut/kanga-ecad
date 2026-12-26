@@ -273,7 +273,8 @@ impl Annotation {
 
                 // The instance the design read: this project's, else any for the path (as
                 // after the project was renamed).
-                let matches = |i: &SymbolInstance| strip_virtual_root(&i.path) == change.sheet_path;
+                let matches =
+                    |i: &SymbolInstance| strip_virtual_root(&i.path) == change.sheet_path.0;
                 let own = symbol
                     .instances
                     .iter()

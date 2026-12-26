@@ -256,7 +256,7 @@ pub(crate) fn find_symbol_instance<'a>(
             .iter()
             .filter(move |project| name.is_none_or(|name| project.name == name))
             .flat_map(|project| &project.paths)
-            .find(|instance| strip_virtual_root(&instance.path) == *path)
+            .find(|instance| strip_virtual_root(&instance.path) == path.0)
     };
 
     matching(Some(&project.name)).or_else(|| matching(None))

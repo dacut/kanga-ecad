@@ -4,8 +4,8 @@ use {
     crate::{Project, SheetPath, hierarchy::strip_virtual_root},
     kanga_kicad_common::Uuid,
     kanga_kicad_schematic::{
-        InstancePath, Item, LegacySymbolInstance, PageInstance, ProjectInstances, SheetInstance,
-        SymbolInstance,
+        InstancePath, Item, LegacySymbolInstance, PageInstance, PlacedSymbol, ProjectInstances,
+        SheetInstance, SymbolInstance,
     },
     std::collections::{BTreeMap, BTreeSet},
 };
@@ -65,7 +65,7 @@ impl Project {
             .collect();
 
         let mut legacy_symbols: BTreeMap<InstancePath, LegacySymbolInstance> = BTreeMap::new();
-        let mut legacy_pages: Vec<PageInstance> = Vec::new();
+        let mut legacy_pages: BTreeMap<InstancePath, String> = BTreeMap::new();
 
         for (file, root_uuid) in &roots {
             let Some(root) = self.schematics.get(file) else { continue };
@@ -104,7 +104,7 @@ impl Project {
                         path
                     };
 
-                    legacy_pages.push(PageInstance { path, page: instance.page.clone() });
+                    legacy_pages.entry(path).or_insert_with(|| instance.page.clone());
                 }
             }
         }
@@ -130,98 +130,50 @@ impl Project {
         let hierarchy = self.hierarchy.clone();
 
         if !legacy_symbols.is_empty() {
-            let legacy = &legacy_symbols;
+            for (file, paths) in paths_by_file(&hierarchy) {
+                let Some(schematic) = self.schematics.get_mut(file) else { continue };
+                let symbols = schematic.items.iter_mut().filter_map(|item| match item {
+                    Item::Symbol(symbol) => Some(symbol),
+                    _ => None,
+                });
 
-            for sheet_path in &hierarchy {
-                let Some(schematic) = self.schematics.get_mut(&sheet_path.file) else { continue };
-
-                for item in &mut schematic.items {
-                    let Item::Symbol(symbol) = item else { continue };
-                    let mut key = sheet_path.path.clone();
-                    key.0.push(symbol.uuid);
-                    let Some(entry) = legacy.get(&key) else { continue };
-
-                    let instance = SymbolInstance {
-                        path: sheet_path.path.clone(),
-                        reference: entry.reference.clone(),
-                        unit: entry.unit,
-                        variants: BTreeMap::new(),
-                    };
-                    add_symbol_instance(&mut symbol.instances, instance, &self.name);
-
-                    let fields = [
-                        ("Reference", Some(&entry.reference)),
-                        ("Value", entry.value.as_ref()),
-                        ("Footprint", entry.footprint.as_ref()),
-                    ];
-
-                    for (name, value) in fields {
-                        if let Some(value) = value.filter(|v| !v.is_empty())
-                            && let Some(field) = symbol.property_mut(name)
-                        {
-                            field.value = value.clone();
-                        }
-                    }
+                for symbol in symbols {
+                    add_legacy_instances(symbol, &paths, &legacy_symbols, &self.name);
                 }
             }
         }
 
         for sheet_path in &hierarchy {
-            if let Some(entry) = legacy_pages.iter().find(|entry| entry.path == sheet_path.path) {
-                self.set_page(sheet_path, entry.page.clone());
+            if let Some(page) = legacy_pages.get(&sheet_path.path) {
+                self.set_page(sheet_path, page.clone());
             }
         }
     }
 
     /// `SCH_SHEET_LIST::CheckForMissingSymbolInstances`.
     fn add_missing_symbol_instances(&mut self) {
-        for sheet_path in &self.hierarchy {
-            let Some(schematic) = self.schematics.get_mut(&sheet_path.file) else { continue };
+        for (file, paths) in paths_by_file(&self.hierarchy) {
+            let Some(schematic) = self.schematics.get_mut(file) else { continue };
 
             for item in &mut schematic.items {
                 let Item::Symbol(symbol) = item else { continue };
-                let all = || {
-                    symbol
-                        .instances
-                        .iter()
-                        .flat_map(|project| project.paths.iter().map(move |i| (project, i)))
-                };
-
-                if all().any(|(_, instance)| strip_virtual_root(&instance.path) == sheet_path.path)
-                {
-                    continue;
-                }
-
-                let source =
-                    all().find(|(project, _)| project.name == self.name).or_else(|| all().next());
-
-                let mut instance = match source {
-                    Some((_, instance)) => instance.clone(),
-                    None => SymbolInstance {
-                        reference: symbol.reference().unwrap_or_default().to_owned(),
-                        unit: symbol.unit,
-                        ..SymbolInstance::default()
-                    },
-                };
-
-                instance.path = sheet_path.path.clone();
-                add_symbol_instance(&mut symbol.instances, instance, &self.name);
+                add_missing_instances(symbol, &paths, &self.name);
             }
         }
     }
 
     /// `SCH_SCREEN::PruneOrphanedSymbolInstances` and `PruneOrphanedSheetInstances`.
     fn prune_project_instances(&mut self) {
-        let mut uses: BTreeMap<&str, BTreeSet<&InstancePath>> = BTreeMap::new();
+        let mut uses: BTreeMap<&str, BTreeSet<&[Uuid]>> = BTreeMap::new();
 
         for sheet_path in &self.hierarchy {
-            uses.entry(&sheet_path.file).or_default().insert(&sheet_path.path);
+            uses.entry(&sheet_path.file).or_default().insert(&sheet_path.path.0);
         }
 
         for (file, schematic) in &mut self.schematics {
             let valid = uses.get(file.as_str());
             let keep = |name: &str, path: &InstancePath| {
-                name != self.name || valid.is_some_and(|v| v.contains(&strip_virtual_root(path)))
+                name != self.name || valid.is_some_and(|v| v.contains(strip_virtual_root(path)))
             };
 
             for item in &mut schematic.items {
@@ -313,7 +265,7 @@ impl Project {
 
         let mut instances = sheet.instances.iter_mut().flat_map(|p| &mut p.paths);
 
-        match instances.find(|i| strip_virtual_root(&i.path) == parent) {
+        match instances.find(|i| strip_virtual_root(&i.path) == parent.0) {
             Some(instance) => instance.page = page,
             None => sheet.instances.push(ProjectInstances {
                 name: self.name.clone(),
@@ -323,18 +275,120 @@ impl Project {
     }
 }
 
-/// Adds `instance` under project `name`, replacing any instance with the same path
-/// (`SCH_SYMBOL::AddHierarchicalReference`).
-fn add_symbol_instance(
-    projects: &mut Vec<ProjectInstances<SymbolInstance>>,
-    instance: SymbolInstance,
+/// The paths of the uses of each file, in the order of the hierarchy.
+fn paths_by_file(hierarchy: &[SheetPath]) -> BTreeMap<&str, Vec<&InstancePath>> {
+    let mut paths: BTreeMap<&str, Vec<&InstancePath>> = BTreeMap::new();
+
+    for sheet_path in hierarchy {
+        paths.entry(&sheet_path.file).or_default().push(&sheet_path.path);
+    }
+
+    paths
+}
+
+/// Gives `symbol` the instances in `legacy` for the uses of its sheet at `paths`.
+fn add_legacy_instances(
+    symbol: &mut PlacedSymbol,
+    paths: &[&InstancePath],
+    legacy: &BTreeMap<InstancePath, LegacySymbolInstance>,
     name: &str,
 ) {
-    prune(projects, |_, existing| existing.path != instance.path);
+    let mut added = None;
 
-    match projects.last_mut() {
-        Some(last) if last.name == name => last.paths.push(instance),
-        _ => projects.push(ProjectInstances { name: name.to_owned(), paths: vec![instance] }),
+    for &path in paths {
+        let mut key = path.clone();
+        key.0.push(symbol.uuid);
+        let Some(entry) = legacy.get(&key) else { continue };
+
+        let instance = SymbolInstance {
+            path: path.clone(),
+            reference: entry.reference.clone(),
+            unit: entry.unit,
+            variants: BTreeMap::new(),
+        };
+        added.get_or_insert_with(|| AddedInstances::new(&symbol.instances)).add(
+            &mut symbol.instances,
+            instance,
+            name,
+        );
+
+        let fields = [
+            ("Reference", Some(&entry.reference)),
+            ("Value", entry.value.as_ref()),
+            ("Footprint", entry.footprint.as_ref()),
+        ];
+
+        for (name, value) in fields {
+            if let Some(value) = value.filter(|v| !v.is_empty())
+                && let Some(field) = symbol.property_mut(name)
+            {
+                field.value = value.clone();
+            }
+        }
+    }
+}
+
+/// Gives `symbol` an instance for each use of its sheet at `paths` that it has none for.
+fn add_missing_instances(symbol: &mut PlacedSymbol, paths: &[&InstancePath], name: &str) {
+    let instances = symbol.instances.iter().flat_map(|project| &project.paths);
+    let mut present: BTreeSet<Vec<Uuid>> =
+        instances.map(|instance| strip_virtual_root(&instance.path).to_vec()).collect();
+    let mut added = AddedInstances::new(&symbol.instances);
+
+    for &path in paths {
+        if present.contains(&path.0) {
+            continue;
+        }
+
+        let first = |own: bool| {
+            let mut projects = symbol.instances.iter().filter(|p| !own || p.name == name);
+            projects.find_map(|project| project.paths.first())
+        };
+
+        let mut instance = match first(true).or_else(|| first(false)) {
+            Some(instance) => instance.clone(),
+            None => SymbolInstance {
+                reference: symbol.reference().unwrap_or_default().to_owned(),
+                unit: symbol.unit,
+                ..SymbolInstance::default()
+            },
+        };
+
+        instance.path = path.clone();
+        present.insert(strip_virtual_root(path).to_vec());
+        added.add(&mut symbol.instances, instance, name);
+    }
+}
+
+/// Adds instances to a symbol (`SCH_SYMBOL::AddHierarchicalReference`). It keeps track of their
+/// paths, since a symbol can have very many.
+struct AddedInstances(BTreeSet<InstancePath>);
+
+impl AddedInstances {
+    /// For a symbol with these instances.
+    fn new(projects: &[ProjectInstances<SymbolInstance>]) -> Self {
+        let instances = projects.iter().flat_map(|project| &project.paths);
+        Self(instances.map(|instance| instance.path.clone()).collect())
+    }
+
+    /// Adds `instance` under project `name`, replacing any instance with the same path, and drops
+    /// projects without instances.
+    fn add(
+        &mut self,
+        projects: &mut Vec<ProjectInstances<SymbolInstance>>,
+        instance: SymbolInstance,
+        name: &str,
+    ) {
+        if !self.0.insert(instance.path.clone()) {
+            prune(projects, |_, existing| existing.path != instance.path);
+        }
+
+        projects.retain(|project| !project.paths.is_empty());
+
+        match projects.last_mut() {
+            Some(last) if last.name == name => last.paths.push(instance),
+            _ => projects.push(ProjectInstances { name: name.to_owned(), paths: vec![instance] }),
+        }
     }
 }
 

@@ -56,12 +56,47 @@ pub struct LoadOptions {
     /// Read schematics with [`Schematic::parse_lenient`], keeping items that cannot be read
     /// instead of reporting the whole sheet as invalid.
     pub lenient: bool,
+
+    /// How large the design can be, or `None` for no limit. Use this for projects from strangers.
+    pub limits: Option<DesignLimits>,
+}
+
+/// How large a design can be. A few small files can make a huge design: if each has two sheets that
+/// use the next, there are twice as many sheets on every level.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DesignLimits {
+    /// The most bytes that the schematics can have in all, counting each as often as it is used,
+    /// and each use as at least [`MIN_USE_BYTES`](Self::MIN_USE_BYTES) plus the lengths of the
+    /// file's path and of that of the schematic with the sheet. Text variables that make a path
+    /// longer than 32 KiB, which no system allows, are too much as well.
+    pub bytes: u64,
+
+    /// The most sheets, counting each as often as it is used. Finding what belongs to one takes
+    /// longer the more there are.
+    pub sheets: usize,
+
+    /// How deep sheets can be in others. A top-level sheet has a depth of 1.
+    ///
+    /// This also keeps loading from running out of stack, which would end the program. Up to 300 is
+    /// safe on threads with 2 MiB of stack, which is what Rust gives them.
+    pub depth: usize,
+}
+
+impl DesignLimits {
+    /// What a use of a schematic counts as at least, even if its file is missing.
+    pub const MIN_USE_BYTES: u64 = 1_000;
 }
 
 impl LoadOptions {
     /// Returns these options with lenient reading set.
     pub const fn lenient(mut self, lenient: bool) -> Self {
         self.lenient = lenient;
+        self
+    }
+
+    /// Returns these options with limits on the size of the design.
+    pub const fn limits(mut self, limits: DesignLimits) -> Self {
+        self.limits = Some(limits);
         self
     }
 }
@@ -136,6 +171,9 @@ pub enum LoadError {
 
     /// A [`ProjectLoader`] was finished without these files it wanted.
     Incomplete(Vec<String>),
+
+    /// The design is larger than its [limits](LoadOptions::limits) allow.
+    TooLarge(DesignLimits),
 }
 
 impl fmt::Display for LoadError {
@@ -144,6 +182,11 @@ impl fmt::Display for LoadError {
             Self::Unreadable(e) => write!(f, "cannot read the project file: {e}"),
             Self::InvalidProjectFile(e) => write!(f, "invalid project file: {e}"),
             Self::Incomplete(files) => write!(f, "files not supplied: {}", files.join(", ")),
+            Self::TooLarge(DesignLimits { bytes, sheets, depth }) => write!(
+                f,
+                "the design has more than {bytes} bytes or {sheets} sheets, counting each use, or \
+                 more than {depth} levels of sheets"
+            ),
         }
     }
 }
@@ -221,10 +264,9 @@ impl Project {
     ) -> Result<Self, LoadError> {
         let mut loader = ProjectLoader::new(project_path, options);
 
-        while !loader.wanted().is_empty() {
-            for path in loader.wanted().to_vec() {
-                loader.supply(&path, files.read(&path));
-            }
+        // One at a time, since each can be the last that is wanted.
+        while let Some(path) = loader.wanted().first().cloned() {
+            loader.supply(&path, files.read(&path));
         }
 
         loader.finish()
@@ -320,10 +362,11 @@ impl Project {
 
         for sheet in sorted_sheets(schematic) {
             let Some(child_file) = sheet.file_name() else { continue };
-            let child_file = files::resolve(
-                files::parent(&file),
-                &files::expand_variables(child_file, variables),
-            );
+            let Some(child_file) = files::expand_variables(child_file, variables, usize::MAX)
+            else {
+                continue;
+            };
+            let child_file = files::resolve(files::parent(&file), &child_file);
 
             if ancestors.contains(&child_file) {
                 continue;
@@ -336,7 +379,7 @@ impl Project {
                 .instances
                 .iter()
                 .flat_map(|project| &project.paths)
-                .find(|instance| hierarchy::strip_virtual_root(&instance.path) == parent)
+                .find(|instance| hierarchy::strip_virtual_root(&instance.path) == parent.0)
                 .map(|instance| instance.page.clone())
                 .unwrap_or_default();
 
@@ -359,13 +402,13 @@ impl Project {
     /// root, is ignored.
     pub fn is_path_in_project(&self, path: &InstancePath) -> bool {
         let path = hierarchy::strip_virtual_root(path);
-        path.0.first().is_some_and(|first| self.top_level_uuids().contains(first))
+        path.first().is_some_and(|first| self.top_level_uuids().contains(first))
     }
 
     /// Whether `path` is a use of a sheet in the hierarchy. A leading nil UUID is ignored.
     pub fn is_path_in_hierarchy(&self, path: &InstancePath) -> bool {
         let path = hierarchy::strip_virtual_root(path);
-        self.hierarchy.iter().any(|sheet| sheet.path == path)
+        self.hierarchy.iter().any(|sheet| sheet.path.0 == path)
     }
 
     /// The project file and every schematic, formatted as KiCad writes them, by path.

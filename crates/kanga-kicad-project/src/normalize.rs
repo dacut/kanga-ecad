@@ -15,17 +15,17 @@ struct Context {
     project_name: String,
     top_level: BTreeSet<Uuid>,
 
-    /// Every use of a sheet.
-    hierarchy: BTreeSet<InstancePath>,
+    /// The path of every use of a sheet.
+    hierarchy: BTreeSet<Vec<Uuid>>,
 
     /// The paths of the sheets that contain a use of a sheet, which is what a sheet's own
     /// instance path is.
-    parents: BTreeSet<InstancePath>,
+    parents: BTreeSet<Vec<Uuid>>,
 }
 
 impl Context {
     fn in_project(&self, path: &InstancePath) -> bool {
-        strip_virtual_root(path).0.first().is_some_and(|first| self.top_level.contains(first))
+        strip_virtual_root(path).first().is_some_and(|first| self.top_level.contains(first))
     }
 
     /// The project name KiCad writes for instances under top-level sheet `key`.
@@ -82,12 +82,10 @@ impl Project {
     /// Reference suffixes from a sheet's `Sheet reference suffix` field are not applied; such
     /// references are kept as written.
     pub fn normalize(&mut self) {
-        let hierarchy: BTreeSet<InstancePath> =
-            self.hierarchy.iter().map(|path| path.path.clone()).collect();
-        let parents = hierarchy
-            .iter()
-            .filter_map(|path| Some(InstancePath(path.0.split_last()?.1.to_vec())))
-            .collect();
+        let hierarchy: BTreeSet<Vec<Uuid>> =
+            self.hierarchy.iter().map(|path| path.path.0.clone()).collect();
+        let parents =
+            hierarchy.iter().filter_map(|path| Some(path.split_last()?.1.to_vec())).collect();
 
         let ctx = Context {
             project_name: self.name.clone(),
@@ -241,7 +239,7 @@ pub(crate) fn reference_prefix(reference: &str) -> String {
 fn group_by_project<T>(
     instances: Vec<ProjectInstances<T>>,
     path_of: impl Fn(&T) -> &InstancePath,
-    valid: &BTreeSet<InstancePath>,
+    valid: &BTreeSet<Vec<Uuid>>,
     ctx: &Context,
 ) -> Vec<ProjectInstances<T>> {
     let mut projects: BTreeMap<Uuid, Vec<(String, T)>> = BTreeMap::new();
@@ -249,9 +247,9 @@ fn group_by_project<T>(
     for project in instances {
         for instance in project.paths {
             let path = strip_virtual_root(path_of(&instance));
-            let Some(&key) = path.0.first() else { continue };
+            let Some(&key) = path.first() else { continue };
 
-            if ctx.top_level.contains(&key) && !valid.contains(&path) {
+            if ctx.top_level.contains(&key) && !valid.contains(path) {
                 continue;
             }
 
@@ -279,7 +277,7 @@ fn normalize_symbol(symbol: &mut PlacedSymbol, ordinal: Option<&InstancePath>, c
         let mut all = symbol.instances.iter().flat_map(|project| &project.paths);
 
         match ordinal {
-            Some(path) => all.find(|instance| strip_virtual_root(&instance.path) == *path),
+            Some(path) => all.find(|instance| strip_virtual_root(&instance.path) == path.0),
             None => all.next(),
         }
     };
@@ -309,10 +307,10 @@ fn normalize_sheet(sheet: &mut Sheet, ctx: &Context) {
             // Grouped by the first sheet after any virtual root, as KiCad's paths in memory
             // leave that out; the paths themselves are kept as written.
             let stripped = strip_virtual_root(&instance.path);
-            let Some(&key) = stripped.0.first().or(instance.path.0.first()) else { continue };
+            let Some(&key) = stripped.first().or(instance.path.0.first()) else { continue };
             let in_project = ctx.in_project(&instance.path);
 
-            if in_project && !ctx.parents.contains(&stripped) {
+            if in_project && !ctx.parents.contains(stripped) {
                 continue;
             }
 
