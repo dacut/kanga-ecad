@@ -1,0 +1,24 @@
+[package]
+name = "kanga-live"
+description = "Electronic designs that viewers can follow as they change"
+keywords = ["eda", "kicad", "collaboration", "viewer"]
+categories = ["graphics"]
+authors.workspace = true
+edition.workspace = true
+homepage.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[dependencies]
+kanga-kicad-common.workspace = true
+kanga-kicad-connectivity.workspace = true
+kanga-kicad-design.workspace = true
+kanga-kicad-project.workspace = true
+kanga-kicad-scene-schematic.workspace = true
+kanga-kicad-schematic.workspace = true
+kanga-scene.workspace = true
+
+[dev-dependencies]
+kanga-kicad-cli.workspace = true

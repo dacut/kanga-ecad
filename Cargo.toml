@@ -36,6 +36,7 @@ kanga-scene = { path = "crates/kanga-scene", version = "0.1.0" }
 kanga-kicad-scene-schematic = { path = "crates/kanga-kicad-scene-schematic", version = "0.1.0" }
 kanga-kicad-scene-shape = { path = "crates/kanga-kicad-scene-shape", version = "0.1.0" }
 kanga-kicad-scene-symbol = { path = "crates/kanga-kicad-scene-symbol", version = "0.1.0" }
+kanga-live = { path = "crates/kanga-live", version = "0.1.0" }
 kanga-storage = { path = "crates/kanga-storage", version = "0.1.0" }
 kanga-storage-disk = { path = "crates/kanga-storage-disk", version = "0.1.0" }
 kanga-scene-svg = { path = "crates/kanga-scene-svg", version = "0.1.0" }
