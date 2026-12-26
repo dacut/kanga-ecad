@@ -20,3 +20,7 @@
 
 # MacOS directory attributes
 .DS_Store
+
+# Packages and builds of the web viewer
+/web/dist
+/web/node_modules
