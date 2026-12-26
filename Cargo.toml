@@ -36,6 +36,8 @@ kanga-scene = { path = "crates/kanga-scene", version = "0.1.0" }
 kanga-kicad-scene-schematic = { path = "crates/kanga-kicad-scene-schematic", version = "0.1.0" }
 kanga-kicad-scene-shape = { path = "crates/kanga-kicad-scene-shape", version = "0.1.0" }
 kanga-kicad-scene-symbol = { path = "crates/kanga-kicad-scene-symbol", version = "0.1.0" }
+kanga-storage = { path = "crates/kanga-storage", version = "0.1.0" }
+kanga-storage-disk = { path = "crates/kanga-storage-disk", version = "0.1.0" }
 kanga-scene-svg = { path = "crates/kanga-scene-svg", version = "0.1.0" }
 
 # These are only for tests and not published. Without a version, Cargo leaves them out of the
@@ -49,6 +51,7 @@ regex = { version = "1.13.2", default-features = false, features = ["std", "unic
 serde = { version = "1.0.228", default-features = false, features = ["std", "derive"] }
 serde_json = { version = "1.0.145", default-features = false, features = ["std"] }
 time = { version = "0.3.47", default-features = false, features = ["std"] }
+tokio = { version = "1.55.0", default-features = false }
 zip = { version = "9.9.0", default-features = false, features = [
     "bzip2",
     "deflate",

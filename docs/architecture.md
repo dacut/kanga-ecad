@@ -69,7 +69,7 @@ UUIDs from their caller, so that the same input always gives the same result.
 | `kanga-image-header` | The size and resolution of images, without decoding them |
 | `kanga-scene-svg` | SVG from scenes, for export and for tests without a browser |
 | `kanga-kicad-edit` | Commands, how they apply, and undo |
-| `kanga-storage` | The async storage interface, with local disk and S3 in crates of their own |
+| `kanga-storage` | The async storage interface, with local disk (`kanga-storage-disk`) and S3 in crates of their own |
 | `kanga-server` | HTTP and live updates, sessions, sign-in hook, and permissions |
 | `web/` | The TypeScript UI, including an embeddable viewer |
 
