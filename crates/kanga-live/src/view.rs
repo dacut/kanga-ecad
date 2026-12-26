@@ -1,12 +1,17 @@
 use {
-    kanga_kicad_common::{Budget, OverBudget},
+    kanga_kicad_common::{Budget, InvalidItem, OverBudget},
     kanga_kicad_connectivity::Connectivity,
     kanga_kicad_design::{Design, DesignOptions, Nets},
-    kanga_kicad_project::Project,
+    kanga_kicad_project::{Problem, Project},
     kanga_kicad_scene_schematic::{SheetOptions, SheetScenes},
     kanga_kicad_schematic::SHEET_NAME_FIELD,
-    kanga_kicad_sexpr::Location,
-    std::{borrow::Cow, collections::HashSet, sync::Arc},
+    kanga_kicad_symbol::InvalidSymbol,
+    std::{
+        borrow::Cow,
+        collections::HashSet,
+        fmt::{self, Write as _},
+        sync::Arc,
+    },
 };
 
 /// The most problems that are described. A broken file can have one for each of its items.
@@ -93,7 +98,7 @@ impl View {
 
             // This is encoded first, and then copied to be shared.
             let length = scene.encoded_len();
-            budget.lend(length)?;
+            let _loan = budget.lend(length)?;
             budget.spend(length)?;
             Ok((info, scene.encode().into()))
         });
@@ -138,31 +143,66 @@ fn sheet_ids(design: &Design<'_>) -> Result<Vec<String>, OverBudget> {
     Ok(ids)
 }
 
+/// Something that went wrong while the project was loaded, shown as the text for it.
+enum LoadProblem<'a> {
+    Project(&'a Problem),
+
+    /// What could not be read in a file that was otherwise read.
+    Symbol(&'a str, &'a InvalidSymbol),
+    Item(&'a str, &'a InvalidItem),
+}
+
+impl fmt::Display for LoadProblem<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (file, location) = match self {
+            Self::Project(problem) => return problem.fmt(f),
+            Self::Symbol(file, symbol) => (file, symbol.location),
+            Self::Item(file, item) => (file, item.location),
+        };
+        f.write_str(file)?;
+        if let Some(location) = location {
+            write!(f, ":{location}")?;
+        }
+        match self {
+            Self::Symbol(_, symbol) => {
+                let name = symbol.name.as_deref().unwrap_or("without a name");
+                write!(f, ": the library symbol {name} could not be read: {}", symbol.error)
+            }
+            Self::Item(_, item) => write!(f, ": an item could not be read: {}", item.error),
+            Self::Project(_) => Ok(()),
+        }
+    }
+}
+
+/// Counts the bytes of the text that is written to it.
+struct Length(usize);
+
+impl fmt::Write for Length {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        self.0 = self.0.saturating_add(text.len());
+        Ok(())
+    }
+}
+
 /// What went wrong while the project was loaded, including what could not be read in files that
 /// were otherwise read.
 fn problems(project: &Project, budget: &Budget) -> Result<Vec<String>, OverBudget> {
     let in_files = project.schematics.iter().flat_map(|(file, schematic)| {
-        let at = move |location: Option<Location>| match location {
-            Some(location) => format!("{file}:{location}"),
-            None => file.clone(),
-        };
-        let symbols = schematic.invalid_lib_symbols.iter().map(move |symbol| {
-            let name = symbol.name.as_deref().unwrap_or("without a name");
-            let at = at(symbol.location);
-            format!("{at}: the library symbol {name} could not be read: {}", symbol.error)
-        });
-        let items = schematic.invalid_items().map(move |item| {
-            format!("{}: an item could not be read: {}", at(item.location), item.error)
-        });
-        symbols.chain(items)
+        let symbols = schematic.invalid_lib_symbols.iter();
+        let symbols = symbols.map(move |symbol| LoadProblem::Symbol(file, symbol));
+        symbols.chain(schematic.invalid_items().map(move |item| LoadProblem::Item(file, item)))
     });
 
-    let mut all = project.problems.iter().map(ToString::to_string).chain(in_files);
+    let mut all = project.problems.iter().map(LoadProblem::Project).chain(in_files);
     let mut problems = Vec::new();
     for problem in all.by_ref().take(MAX_PROBLEMS) {
         // Each can have the text of what could not be read in it.
-        budget.spend(size_of::<String>() + problem.len())?;
-        problems.push(problem);
+        let mut length = Length(0);
+        let _ = write!(length, "{problem}");
+        budget.spend_all([size_of::<String>(), length.0])?;
+        let mut text = String::with_capacity(length.0);
+        let _ = write!(text, "{problem}");
+        problems.push(text);
     }
     let more = all.count();
     if more > 0 {

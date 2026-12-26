@@ -1,6 +1,8 @@
 //! KiCad's `{token}` string escapes (`EscapeString` and `UnescapeString` in
 //! `common/string_utils.cpp`).
 
+use {kanga_kicad_common::Budget, std::borrow::Cow};
+
 /// Beyond this nesting depth, braces are kept literally rather than unescaped recursively, so
 /// hostile input cannot exhaust the stack. KiCad has no limit, but no real string comes close.
 const MAX_DEPTH: usize = 32;
@@ -20,6 +22,19 @@ pub fn unescape(source: &str) -> String {
     out
 }
 
+/// [Unescapes](unescape) text that can be long, which only copies it if there can be escapes. There
+/// is no text if `budget` is not enough for that.
+pub fn unescape_within<'t>(source: &'t str, budget: &Budget) -> Cow<'t, str> {
+    if !source.contains('{') {
+        return source.into();
+    }
+
+    match budget.lend_for_text(source) {
+        Ok(_loan) => unescape(source).into(),
+        Err(_) => "".into(),
+    }
+}
+
 /// Adds the text that `source` stands for. Only that is made, however deeply braces are nested.
 fn unescape_into(out: &mut String, source: &str, depth: usize) {
     // The shortest escape is three characters.
@@ -36,9 +51,9 @@ fn unescape_into(out: &mut String, source: &str, depth: usize) {
         let inner = &source[open + 1..];
         let end = closing_brace(inner);
         let token = &inner[..end.unwrap_or(inner.len())];
-        let is_kept = matches!(source[..open].bytes().last(), Some(b'$' | b'~' | b'^' | b'_'));
+        let is_escape = end.is_some() && !keeps_brace(&source[..open]);
 
-        match escaped(token).filter(|_| end.is_some() && !is_kept) {
+        match escaped(token).filter(|_| is_escape) {
             Some(c) => out.push(c),
             None => {
                 out.push('{');
@@ -54,6 +69,60 @@ fn unescape_into(out: &mut String, source: &str, depth: usize) {
     }
 
     out.push_str(&source[start..]);
+}
+
+/// Where the `{` is in an escaped text that has `prefix` before it once it is unescaped (in bytes),
+/// or `None` if there is none.
+///
+/// ```
+/// use kanga_kicad_symbol::find_unescaped_brace;
+///
+/// assert_eq!(find_unescaped_brace("A{slash}B{C D}", "A/B"), Some(9));
+/// ```
+pub fn find_unescaped_brace(escaped_text: &str, prefix: &str) -> Option<usize> {
+    let mut nesting: usize = 0;
+
+    // How long what is before a brace is once it is unescaped. This only gets longer from one `{`
+    // to the next, so there is only one to compare.
+    let mut length = 0;
+
+    // The last `{`, if it is not closed yet, and the length there. Nothing with other braces in it
+    // is an escape.
+    let mut last: Option<(usize, usize)> = None;
+
+    for (at, byte) in escaped_text.bytes().enumerate() {
+        match byte {
+            b'{' if length == prefix.len() => {
+                return (unescape(&escaped_text[..at]) == prefix).then_some(at);
+            }
+            b'{' => {
+                last = Some((at, length));
+                nesting += 1;
+            }
+            b'}' => {
+                nesting = nesting.saturating_sub(1);
+
+                if let Some((open, before)) = last.take()
+                    && nesting < MAX_DEPTH
+                    && !keeps_brace(&escaped_text[..open])
+                    && let Some(c) = escaped(&escaped_text[open + 1..at])
+                {
+                    length = before + c.len_utf8();
+                    continue;
+                }
+            }
+            _ => {}
+        }
+
+        length += 1;
+    }
+
+    None
+}
+
+/// Whether a `{` after some text is never that of an escape.
+fn keeps_brace(before: &str) -> bool {
+    matches!(before.bytes().last(), Some(b'$' | b'~' | b'^' | b'_'))
 }
 
 /// Where the brace is closed that was opened just before `text`, counting nested ones.
@@ -156,6 +225,44 @@ mod tests {
     fn deep_nesting_is_bounded() {
         let hostile = "{".repeat(100_000);
         assert_eq!(unescape(&hostile).len(), hostile.len());
+    }
+
+    #[test]
+    fn braces_after_a_prefix() {
+        let deep = "{".repeat(MAX_DEPTH + 1) + "slash" + &"}".repeat(MAX_DEPTH + 1) + "{";
+        for text in [
+            "I2C{SDA SCL}",
+            "A{slash}B{slash}C{D E{F}}",
+            "~{A{slash}}_{x}{lt}{B}",
+            "{{slash}{gt}}{C}",
+            "}{a}}{{b}",
+            "${slash}{unknown}{dollar}{x}",
+            "é{quote}ü{é}{slash",
+            &deep,
+        ] {
+            let mut prefixes = Vec::new();
+            for (at, _) in text.match_indices('{') {
+                let prefix = unescape(&text[..at]);
+                assert_eq!(find_unescaped_brace(text, &prefix), Some(at), "{text}: {prefix}");
+                prefixes.push(prefix);
+            }
+            for other in ["", "x", "I2C{SDA", "A/B/C/", "{/}"] {
+                if !prefixes.iter().any(|prefix| prefix == other) {
+                    assert_eq!(find_unescaped_brace(text, other), None, "{text}: {other}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unescaping_within_a_budget() {
+        let budget = Budget::new(1_000);
+        assert!(matches!(unescape_within("a", &budget), Cow::Borrowed("a")));
+        assert_eq!(unescape_within("{slash}", &budget), "/");
+        assert_eq!(unescape_within(&"a".repeat(1_000), &budget).len(), 1_000);
+        assert!(!budget.is_exceeded());
+        assert_eq!(unescape_within(&"{lt}".repeat(1_000), &budget), "");
+        assert!(budget.is_exceeded());
     }
 
     #[test]

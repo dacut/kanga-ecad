@@ -659,7 +659,7 @@ fn unit_pins(lib: &Symbol) -> Vec<UnitPins> {
                 .map(|(_, _, number)| number.to_owned())
                 .collect();
 
-            UnitPins { name: lib.unit_name(unit), pins }
+            UnitPins { name: lib.unit_name(unit).into_owned(), pins }
         })
         .collect()
 }

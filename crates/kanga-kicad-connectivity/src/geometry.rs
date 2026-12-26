@@ -356,7 +356,9 @@ fn pin_items(design: &Design<'_>, index: usize, placed: &PlacedSymbol, items: &m
     let start = items.len();
     let budget = design.budget();
 
-    for placed_pin in use_.placed_pins(lib, budget) {
+    let Ok((pins, _loan)) = use_.placed_pins(lib, budget) else { return };
+
+    for placed_pin in pins {
         let PlacedPin { part, pin, uuid: id, alternate } = placed_pin;
         // Only pins of the unit this use shows.
         if part.unit != 0 && unit != 0 && i64::from(part.unit) != i64::from(unit) {

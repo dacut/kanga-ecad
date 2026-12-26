@@ -21,9 +21,7 @@ pub fn draw_text(
     position: Vector,
     style: &TextStyle,
 ) {
-    if canvas.budget().lend(scratch_bytes(text)).is_err() {
-        return;
-    }
+    let Ok(_loan) = canvas.budget().lend(scratch_bytes(text)) else { return };
 
     let position = point(position);
     let mut lines = Vec::new();
@@ -63,9 +61,7 @@ impl TextArea<'_> {
     pub fn wrap(&self, text: &str, style: &TextStyle, budget: &Budget) -> String {
         // The result can have a line break after each letter.
         let bytes = scratch_bytes(text).saturating_add(text.len().saturating_mul(4));
-        if budget.lend(bytes).is_err() {
-            return String::new();
-        }
+        let Ok(_loan) = budget.lend(bytes) else { return String::new() };
 
         let [[left, top], [right, bottom]] = self.corners;
         let [margin_left, margin_top, margin_right, margin_bottom] = self.margins();
@@ -120,9 +116,9 @@ pub fn is_vertical(angle: Angle) -> bool {
 /// The area text covers, as positions relative to where the text is, for text at an angle that is
 /// a multiple of 90 degrees. It is empty if `budget` is not enough to find it.
 pub fn text_bounds(text: &str, style: &TextStyle, vertical: bool, budget: &Budget) -> Bounds {
-    if budget.lend(scratch_bytes(text)).is_err() {
+    let Ok(_loan) = budget.lend(scratch_bytes(text)) else {
         return Bounds { left: 0, top: 0, right: 0, bottom: 0 };
-    }
+    };
 
     let area = text_box(text, (0, 0), style);
     let [left, top, right, bottom] = [area.left, area.top, area.right, area.bottom].map(i64::from);

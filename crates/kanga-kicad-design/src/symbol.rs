@@ -2,7 +2,7 @@
 
 use {
     crate::{Attributes, Component, DesignSheet, Field, UnitNaming},
-    kanga_kicad_common::{Budget, OverBudget, Point, Property},
+    kanga_kicad_common::{Budget, Loan, OverBudget, Point, Property},
     kanga_kicad_project::{Project, strip_virtual_root},
     kanga_kicad_schematic::{
         InstancePath, PlacedPin, PlacedSymbol, Schematic, SymbolInstance, Variant,
@@ -115,21 +115,20 @@ impl DesignSymbol<'_> {
         self.instance.is_some_and(|i| !i.reference.is_empty() && !i.reference.ends_with('?'))
     }
 
-    /// The pins of the placed symbol with a definition, as [`PlacedSymbol::placed_pins`] gives them.
-    /// There are none if `budget` is not enough for them: a large symbol can be used very often.
-    pub fn placed_pins<'p>(
+    /// The pins of the placed symbol with a definition, as [`PlacedSymbol::placed_pins`] gives
+    /// them, and the loan of what they take from `budget`, to keep as long as they are.
+    pub fn placed_pins<'p, 'b>(
         &'p self,
         definition: &'p Symbol,
-        budget: &Budget,
-    ) -> Vec<PlacedPin<'p>> {
-        let count = definition.units.iter().map(|unit| unit.items.len());
-        let count = count.fold(self.symbol.pins.len(), usize::saturating_add);
+        budget: &'b Budget,
+    ) -> Result<(Vec<PlacedPin<'p>>, Loan<'b>), OverBudget> {
+        let items = definition.units.iter().flat_map(|unit| &unit.items);
+        let pins = items.filter(|item| item.as_pin().is_some()).count();
 
         // While they are found, there are also lists of the UUIDs and functions for each number.
-        if budget.spend_each(count, 4 * size_of::<PlacedPin<'_>>()).is_err() {
-            return Vec::new();
-        }
-        self.symbol.placed_pins(definition)
+        let count = pins.saturating_add(self.symbol.pins.len());
+        let loan = budget.lend(count.saturating_mul(4 * size_of::<PlacedPin<'_>>()))?;
+        Ok((self.symbol.placed_pins(definition), loan))
     }
 }
 
@@ -180,8 +179,9 @@ fn resolve_symbol<'a>(
     let lib_symbol = schematic.lib_symbol(lib_name.unwrap_or(&symbol.lib_id));
     let variant_data: Option<&Variant> = variant.and_then(|name| instance?.variants.get(name));
 
-    let variant_lib_symbol = variant_lib_symbol(schematic, symbol, lib_symbol, variant_data);
-    let (reference, end) = base_reference(symbol, instance, lib_symbol);
+    let variant_lib_symbol =
+        variant_lib_symbol(schematic, symbol, lib_symbol, variant_data, budget)?;
+    let (reference, is_prefix) = base_reference(symbol, instance, lib_symbol);
     let own_attributes = symbol_attributes(symbol, variant_data);
 
     // Definitions give some of the text, and can be used by many symbols. Most of it is also in the
@@ -190,8 +190,12 @@ fn resolve_symbol<'a>(
         size_of::<DesignSymbol<'_>>() + size_of::<Component>(),
         size_of_val(sheet.path.path.0.as_slice()) + size_of_val(&symbol.uuid),
     ])?;
-    budget.spend_each(4, reference.len() + end.len())?;
-    let base_reference = reference.into_owned() + end;
+    budget.spend_each(4, reference.len() + usize::from(is_prefix))?;
+    let base_reference = if is_prefix {
+        reference.chars().map(|c| if c == '~' { ' ' } else { c }).chain(['?']).collect()
+    } else {
+        reference.to_owned()
+    };
     let fields = symbol.properties.iter().map(|property| {
         let value = field_text(property, &base_reference, variant_data, variant_lib_symbol);
         budget.spend_each(2, size_of::<Field>() + property.name.len() + value.len())?;
@@ -224,18 +228,24 @@ fn resolve_symbol<'a>(
 }
 
 /// The definition `variant` replaces `symbol`'s with, if it names one in `schematic`'s
-/// `lib_symbols` that is compatible with `lib_symbol` (KiCad's `GetVariantLibSymbol`).
+/// `lib_symbols` that is compatible with `lib_symbol` (KiCad's `GetVariantLibSymbol`). This fails
+/// if `budget` is not enough to compare them.
 pub(crate) fn variant_lib_symbol<'a>(
     schematic: &'a Schematic,
     symbol: &PlacedSymbol,
     lib_symbol: Option<&Symbol>,
     variant: Option<&Variant>,
-) -> Option<&'a Symbol> {
-    variant
+    budget: &Budget,
+) -> Result<Option<&'a Symbol>, OverBudget> {
+    let candidate = variant
         .and_then(|data| data.symbol_override.as_deref())
         .filter(|id| *id != symbol.lib_id)
-        .and_then(|id| schematic.lib_symbol(id))
-        .filter(|candidate| lib_symbol.is_none_or(|base| is_compatible(base, candidate)))
+        .and_then(|id| schematic.lib_symbol(id));
+
+    match (candidate, lib_symbol) {
+        (Some(candidate), Some(base)) if !is_compatible(base, candidate, budget)? => Ok(None),
+        _ => Ok(candidate),
+    }
 }
 
 /// A symbol's attributes in a variant (KiCad's `SCH_SYMBOL::GetDNP` and the like): the
@@ -302,32 +312,31 @@ pub(crate) fn find_symbol_instance<'a>(
 }
 
 /// KiCad's `refFor` without composing: the instance's reference, else the `Reference` field's,
-/// else the prefix and `?`, which is given apart.
+/// else the prefix, as [`prefix`] gives it, to which `?` is added. Whether that is so is given too.
 fn base_reference<'a>(
     symbol: &'a PlacedSymbol,
     instance: Option<&'a SymbolInstance>,
     lib_symbol: Option<&'a Symbol>,
-) -> (Cow<'a, str>, &'static str) {
+) -> (&'a str, bool) {
     let field = symbol.reference().unwrap_or_default();
 
     match instance.map(|instance| instance.reference.as_str()).filter(|r| !r.is_empty()) {
-        Some(reference) => (reference.into(), ""),
-        None if !field.is_empty() => (field.into(), ""),
+        Some(reference) => (reference, false),
+        None if !field.is_empty() => (field, false),
         None => {
             let prefix = lib_symbol.and_then(Symbol::reference).map(prefix).unwrap_or_default();
-            (if prefix.is_empty() { "U".into() } else { prefix }, "?")
+            (if prefix.is_empty() { "U" } else { prefix }, true)
         }
     }
 }
 
 /// A reference's prefix, as KiCad's `UpdatePrefix` takes it: without trailing digits, `?`, or
-/// `*`, with `~` read as a space, and trimmed.
-fn prefix(reference: &str) -> Cow<'_, str> {
+/// `*`, with `~` read as a space, and trimmed. Any `~` that is left in it still has to be replaced.
+fn prefix(reference: &str) -> &str {
     let is_space = |c: char| c == '~' || c.is_whitespace();
-    let prefix = reference
+    reference
         .trim_end_matches(|c: char| c.is_ascii_digit() || c == '?' || c == '*')
-        .trim_matches(is_space);
-    if prefix.contains('~') { prefix.replace('~', " ").into() } else { prefix.into() }
+        .trim_matches(is_space)
 }
 
 /// For each symbol with several units whose package is spread over sheet uses with different
@@ -397,35 +406,28 @@ fn compose_references(
     // component.
     let suffix = package_suffix.filter(|_| multi_unit && compose).unwrap_or(own_suffix);
     let base = symbol.base_reference.as_str();
-    budget.spend_each(2, base.len() + suffix.len())?;
-    let reference = format!("{base}{suffix}");
-
-    let unit_reference = if multi_unit {
-        let unit = if on_path {
-            unit_name(symbol.lib_symbol, symbol.unit, naming, true)
-        } else {
-            String::new()
-        };
-        budget.spend_all([base.len(), 2 * unit.len(), own_suffix.len()])?;
-        format!("{base}{unit}{own_suffix}")
+    let [separator, unit] = if multi_unit && on_path {
+        unit_name(symbol.lib_symbol, symbol.unit, naming, true)
     } else {
-        budget.spend(reference.len())?;
-        reference.clone()
+        Default::default()
     };
+    let with_unit = [base, &separator, &unit, if multi_unit { own_suffix } else { suffix }];
 
-    (symbol.reference, symbol.unit_reference) = (reference, unit_reference);
+    budget.spend_each(2, base.len() + suffix.len())?;
+    budget.spend_all(with_unit.map(str::len))?;
+    (symbol.reference, symbol.unit_reference) = ([base, suffix].concat(), with_unit.concat());
     Ok(())
 }
 
-/// The name of the symbol's unit in its reference (KiCad's `SCH_SYMBOL::SubReference`): the
-/// unit's display name if the definition gives one (the last, if its body styles give several),
-/// else from the project's settings.
-pub(crate) fn unit_name(
-    lib_symbol: Option<&Symbol>,
+/// The name of the symbol's unit in its reference (KiCad's `SCH_SYMBOL::SubReference`), after the
+/// separator before it, if that is asked for. This is the unit's display name if the definition
+/// gives one (the last, if its body styles give several), else from the project's settings.
+pub(crate) fn unit_name<'a>(
+    lib_symbol: Option<&'a Symbol>,
     unit: i32,
     naming: &UnitNaming,
     with_separator: bool,
-) -> String {
+) -> [Cow<'a, str>; 2] {
     // KiCad keeps one name per unit, so a later body style's name replaces an earlier one's.
     let display_name = lib_symbol.and_then(|lib| {
         lib.units
@@ -437,58 +439,54 @@ pub(crate) fn unit_name(
 
     match display_name {
         Some(name) => {
-            let mut text: String =
-                naming.separator.filter(|_| with_separator).into_iter().collect();
-            text.push_str(name);
-            text
+            let separator = naming.separator.filter(|_| with_separator);
+            [separator.map(String::from).unwrap_or_default().into(), name.into()]
         }
-        None => naming.unit_name(unit, with_separator),
+        // This is short, and includes the separator.
+        None => ["".into(), naming.unit_name(unit, with_separator).into()],
     }
 }
 
 /// Whether `candidate` can stand in for `base` in a variant (KiCad's
 /// `ValidateVariantSymbolCompatibility` finds no problems): at least as many units, the body
 /// styles `base` uses, and the same pins (number, unit, body style, position, and type).
-fn is_compatible(base: &Symbol, candidate: &Symbol) -> bool {
+fn is_compatible(base: &Symbol, candidate: &Symbol, budget: &Budget) -> Result<bool, OverBudget> {
     if candidate.unit_count() < base.unit_count() {
-        return false;
+        return Ok(false);
     }
 
     let base_styles = base.body_styles.count();
 
     if base_styles > 1 && candidate.body_styles.count() < base_styles {
-        return false;
+        return Ok(false);
     }
 
-    fn pins(symbol: &Symbol) -> Vec<(&str, u32, u32, Point, PinType)> {
-        symbol
-            .units
-            .iter()
-            .flat_map(|unit| {
-                unit.items.iter().filter_map(|item| item.as_pin()).map(move |pin| {
-                    (
-                        pin.number.as_str(),
-                        unit.unit,
-                        unit.body_style,
-                        pin.position,
-                        pin.electrical_type,
-                    )
-                })
+    type PinKey<'a> = (&'a str, u32, u32, Point, PinType);
+
+    fn pins(symbol: &Symbol) -> impl Iterator<Item = PinKey<'_>> {
+        symbol.units.iter().flat_map(|unit| {
+            unit.items.iter().filter_map(|item| item.as_pin()).map(move |pin| {
+                (pin.number.as_str(), unit.unit, unit.body_style, pin.position, pin.electrical_type)
             })
-            .collect()
+        })
     }
 
     // Every pin must have an identical counterpart, and nothing may be left over.
-    let mut unmatched = pins(candidate);
+    let count = pins(candidate).count();
 
-    for pin in pins(base) {
-        match unmatched.iter().position(|other| *other == pin) {
-            Some(at) => {
-                unmatched.swap_remove(at);
-            }
-            None => return false,
-        }
+    if count != pins(base).count() {
+        return Ok(false);
     }
 
-    unmatched.is_empty()
+    let _loan = budget.lend(count.saturating_mul(4 * size_of::<(PinKey<'_>, usize)>()))?;
+    let mut unmatched: HashMap<PinKey<'_>, usize> = HashMap::with_capacity(count);
+
+    for pin in pins(candidate) {
+        *unmatched.entry(pin).or_default() += 1;
+    }
+
+    Ok(pins(base).all(|pin| {
+        let left = unmatched.get_mut(&pin).filter(|left| **left > 0);
+        left.map(|left| *left -= 1).is_some()
+    }))
 }

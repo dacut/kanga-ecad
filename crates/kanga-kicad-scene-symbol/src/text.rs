@@ -25,9 +25,10 @@ pub(crate) fn draw_free_text(
     options: &DrawOptions,
 ) {
     // KiCad keeps hidden text as a field, which plots do not show.
-    if text.private || text.hidden || canvas.budget().lend_for_text(&text.text).is_err() {
+    if text.private || text.hidden {
         return;
     }
+    let Ok(_loan) = canvas.budget().lend_for_text(&text.text) else { return };
 
     // KiCad draws text in symbols either way only.
     let was_horizontal = text.angle == HORIZONTAL;
@@ -95,9 +96,10 @@ pub(crate) fn draw_text_box(
     placement: &Placement,
     options: &DrawOptions,
 ) {
-    if text_box.private || canvas.budget().lend_for_text(&text_box.text).is_err() {
+    if text_box.private {
         return;
     }
+    let Ok(_loan) = canvas.budget().lend_for_text(&text_box.text) else { return };
 
     let position = [text_box.position.x.to_i64(), -text_box.position.y.to_i64()];
     let size = [text_box.size.x.to_i64(), text_box.size.y.to_i64()];
@@ -134,12 +136,11 @@ pub(crate) fn draw_field(
     unit: u32,
     options: &DrawOptions,
 ) {
-    let written = [&field.name, &field.value];
-    if field.hidden && !options.hidden_fields
-        || written.into_iter().any(|text| canvas.budget().lend_for_text(text).is_err())
-    {
+    if field.hidden && !options.hidden_fields {
         return;
     }
+    let Ok(_name) = canvas.budget().lend_for_text(&field.name) else { return };
+    let Ok(_value) = canvas.budget().lend_for_text(&field.value) else { return };
 
     let mut text = unescape(&field.value);
     let layer = match field.name.as_str() {
@@ -147,7 +148,11 @@ pub(crate) fn draw_field(
             // As symbols are before they are annotated.
             text.push('?');
             if symbol.unit_count() > 1 {
-                text.push_str(&symbol.unit_name(unit));
+                let name = symbol.unit_name(unit);
+                if canvas.budget().spend(name.len()).is_err() {
+                    return;
+                }
+                text.push_str(&name);
             }
             SymbolLayer::Reference
         }

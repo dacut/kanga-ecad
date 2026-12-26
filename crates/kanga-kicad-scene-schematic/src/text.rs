@@ -2,7 +2,9 @@
 
 use {
     crate::{Drawing, SchematicLayer, SheetPart, at, layer::GRAPHIC_LAYERS, position, vector},
-    kanga_kicad_common::{Angle, Property, SchCoord, Stroke as KicadStroke, Uuid},
+    kanga_kicad_common::{
+        Angle, Font, Property, SchCoord, Stroke as KicadStroke, TextEffects, Uuid,
+    },
     kanga_kicad_scene_shape::{
         Body, Canvas, TextArea, Vector, corners, draw_shape, draw_text, paint, polyline, text_style,
     },
@@ -176,4 +178,11 @@ impl Drawing<'_> {
 /// The style in which KiCad measures text, which does not depend on the default width of lines.
 pub(crate) fn measured_style(field: &Property) -> TextStyle {
     text_style(&field.effects, Angle::ZERO, SchCoord(0))
+}
+
+/// The effects of a text without what is not drawn, which can be long. Whether the font is an
+/// outline font still shows, since that decides how wide lines are.
+pub(crate) fn effects_to_draw(effects: &TextEffects) -> TextEffects {
+    let face = (!effects.font.is_stroke_font()).then(|| "outline".to_owned());
+    TextEffects { font: Font { face, ..effects.font }, hyperlink: None, ..*effects }
 }

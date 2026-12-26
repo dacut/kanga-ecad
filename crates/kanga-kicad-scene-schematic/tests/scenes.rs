@@ -356,6 +356,53 @@ fn labels_that_refer_to_themselves() {
     }
 }
 
+/// Bold text has another pen in outline fonts, also where the text is not drawn as the file has it.
+#[test]
+fn pens_of_outline_fonts() {
+    let effects = |face: &str| {
+        format!(
+            "(effects (font {face} (size 1.27 1.27) (thickness 0.2) (bold yes)) (justify left))"
+        )
+    };
+    let pens = |item: u32, layer: SchematicLayer, root: &str| {
+        let sheet_references = Some(SheetReferences::default());
+        let options = SheetOptions { sheet_references, ..SheetOptions::default() };
+        let scene = draw_files(root, CHILD, 0, &options);
+        let own = |found: &&kanga_scene::Item| {
+            found.id == id(item) || found.parent.is_some_and(|parent| parent == id(item))
+        };
+        let shapes = scene.items.iter().filter(own).flat_map(|item| &item.shapes);
+        let shapes = shapes.filter(|shape| shape.layer == layer as u32);
+        let pens = shapes.filter_map(|shape| Some(shape.stroke.as_ref()?.width));
+        pens.collect::<BTreeSet<u32>>()
+    };
+
+    // In a symbol, with and without variables.
+    let in_symbol = |text: &str, face: &str| {
+        let text = format!("(symbol \"R_1_1\" (text \"{text}\" (at 0 0 0) {})", effects(face));
+        let root = ROOT.replace("(symbol \"R_1_1\"", &text);
+        // The rectangle is on the same layer.
+        let mut pens = pens(6, SchematicLayer::SymbolOutline, &root);
+        pens.remove(&2540);
+        pens
+    };
+    // Where a label also is, which is placed when it is drawn.
+    let of_label = |face: &str| {
+        let field = format!(
+            "(property \"Intersheetrefs\" \"${{INTERSHEET_REFS}}\" (at 0 0 0) {}) (uuid \"U5\")",
+            effects(face),
+        );
+        let root = ROOT.replace("(uuid \"U5\")", &field);
+        pens(5, SchematicLayer::SheetReference, &root)
+    };
+
+    for (face, pen) in [("", 3175), ("(face \"KiCad Font\")", 3175), ("(face \"Arial\")", 2000)] {
+        assert_eq!(in_symbol("1k", face), [pen].into(), "{face}");
+        assert_eq!(in_symbol("${VALUE}", face), [pen].into(), "{face}");
+        assert_eq!(of_label(face), [pen].into(), "{face}");
+    }
+}
+
 /// Unit 0 stands for all.
 #[test]
 fn unit_zero() {

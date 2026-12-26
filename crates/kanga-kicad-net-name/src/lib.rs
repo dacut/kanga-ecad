@@ -174,9 +174,7 @@ fn is_escaped(chars: &[char], at: usize) -> bool {
 /// Reads the name of a vector bus, `PREFIX[FIRST..LAST]`, as KiCad's `NET_SETTINGS::ParseBusVector`
 /// does, or gives `None` if `bus` is not one.
 pub fn parse_vector(bus: &str, budget: &Budget) -> Option<Result<VectorBus, TooManyMembers>> {
-    if budget.lend_for_text(bus).is_err() {
-        return Some(Err(TooManyMembers));
-    }
+    let Ok(_loan) = budget.lend_for_text(bus) else { return Some(Err(TooManyMembers)) };
 
     let chars: Vec<char> = bus.chars().collect();
     let len = chars.len();
@@ -342,7 +340,7 @@ pub fn parse_vector(bus: &str, budget: &Budget) -> Option<Result<VectorBus, TooM
 /// Reads the name of a group bus, `PREFIX{A B C}`, as KiCad's `NET_SETTINGS::ParseBusGroup` does,
 /// or gives `None` if `group` is not one, or if `budget` is not enough for it.
 pub fn parse_group(group: &str, budget: &Budget) -> Option<GroupBus> {
-    budget.lend_for_text(group).ok()?;
+    let _loan = budget.lend_for_text(group).ok()?;
     budget.spend(group.len()).ok()?;
     let chars: Vec<char> = group.chars().collect();
     let len = chars.len();

@@ -723,7 +723,7 @@ fn text_variables() {
 
     // What text of its own something has counts once towards the limit.
     let long = "x".repeat(MAX_EXPANSION / 2 + 1);
-    let own = |name: &str| (name == "OWN").then(|| long.clone());
+    let own = |name: &str| (name == "OWN").then(|| long.as_str().into());
     let shown = design.text(Nets::Unknown).resolve_sheet_text_with(0, "${OWN}", own);
     assert!(shown == long);
 }
@@ -822,10 +822,10 @@ fn memory() {
     let text = tight.text(Nets::Unknown);
     assert_eq!(text.resolve_sheet_text(0, "${LONG}").len(), 1_000);
     assert!(!tight.budget().is_exceeded());
-    assert_eq!(text.resolve_sheet_text(0, "${LONG}"), "${LONG}");
+    assert_eq!(text.resolve_sheet_text(0, "${LONG}"), "");
     assert!(tight.budget().is_exceeded());
     // Even short text is not resolved then, as all would look right otherwise.
-    assert_eq!(text.resolve_sheet_text(0, "${PROJECTNAME}"), "${PROJECTNAME}");
+    assert_eq!(text.resolve_sheet_text(0, "${PROJECTNAME}"), "");
 
     // Text for files does not count, and so is all there.
     let spent = tight.budget().spent();
@@ -835,7 +835,7 @@ fn memory() {
     assert_eq!(tight.budget().spent(), spent);
 }
 
-/// Values that are too long to use were still made.
+/// Values that are too long to use still count.
 #[test]
 fn memory_of_long_values() {
     let long = "x".repeat(100_000);
@@ -852,6 +852,33 @@ fn memory_of_long_values() {
     assert_eq!(design.text(Nets::Unknown).resolve_sheet_text(0, "${LONG}"), "${LONG}");
     let spent = design.budget().spent() - before;
     assert!((100_000..100_100).contains(&spent), "{spent}");
+}
+
+/// A symbol's drawings do not count as pins, and what its pins take is only lent.
+#[test]
+fn memory_of_pins() {
+    let items = "(rectangle (start 0 0) (end 1 1))".repeat(1_000);
+    let pin = |number: u32| {
+        format!(r#"(pin passive line (at 0 0 0) (length 1) (name "A") (number "{number}"))"#)
+    };
+    let definitions = format!(
+        r#"(lib_symbols (symbol "Device:R" (symbol "R_1_1" {items} {} {})))"#,
+        pin(1),
+        pin(2),
+    );
+    let root = schematic(1, &(symbol(10, "Device:R", &[], "", &[]) + root_pages()));
+    let root = root.replace(LIB_SYMBOLS, &definitions);
+    let project = project(&[("demo.kicad_sch", root)]);
+    let design = Design::new(&project, &DesignOptions::default());
+    let (use_, budget) = (&design.symbols[0], design.budget());
+    let definition = use_.lib_symbol.unwrap();
+    let before = budget.spent();
+    for _ in 0..10 {
+        let (pins, _loan) = use_.placed_pins(definition, budget).unwrap();
+        assert_eq!(pins.len(), 2);
+    }
+    let bytes = budget.spent() - before;
+    assert!((1..=1_000).contains(&bytes), "{bytes}");
 }
 
 /// Sheets refer to those they are in by position, so either all are there or none.

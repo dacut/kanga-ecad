@@ -98,9 +98,8 @@ pub(crate) fn draw_pin(
     // Stacked numbers are divided into a list, and then joined.
     let numbers = pin.number.matches(',').count() + 1;
     let list = numbers.saturating_mul(6 * size_of::<String>());
-    if canvas.budget().lend(list.saturating_add(4 * pin.number.len())).is_err() {
-        return;
-    }
+    let bytes = list.saturating_add(4 * pin.number.len());
+    let Ok(_loan) = canvas.budget().lend(bytes) else { return };
     PinText { pin, symbol, place, options }.draw(canvas);
 }
 
@@ -242,9 +241,7 @@ impl Number {
 
 /// The width and height of text of a size, which are zero if `budget` is not enough to find them.
 fn measure(text: &str, size: i32, budget: &Budget) -> [i64; 2] {
-    if budget.lend(scratch_bytes(text)).is_err() {
-        return [0; 2];
-    }
+    let Ok(_loan) = budget.lend(scratch_bytes(text)) else { return [0; 2] };
 
     let stroke_width = (f64::from(size) / 8.0).round() as i32;
     line_size(text, &TextStyle::new(size, size, stroke_width)).into()

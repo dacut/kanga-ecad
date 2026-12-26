@@ -65,29 +65,26 @@ impl Project {
             }
         } else {
             for (name, members) in self.schematic_bus_aliases() {
-                copy_alias(&mut aliases, name, members.iter().map(String::as_str), budget)?;
+                if !aliases.contains_key(name) {
+                    copy_alias(&mut aliases, name, members.iter().map(String::as_str), budget)?;
+                }
             }
         }
 
         Ok(aliases)
     }
 
-    /// The bus aliases defined in the schematics; the first definition of a name, in page order
-    /// (then by file name, for schematics not in the hierarchy), wins.
-    fn schematic_bus_aliases(&self) -> BTreeMap<&str, &[String]> {
+    /// The bus aliases defined in the schematics, in page order (then by file name, for schematics
+    /// not in the hierarchy). The first definition of a name wins.
+    fn schematic_bus_aliases(&self) -> impl Iterator<Item = (&str, &[String])> {
         let mut seen = BTreeSet::new();
         let order = self.hierarchy.iter().map(|path| &path.file).chain(self.schematics.keys());
-        let mut aliases: BTreeMap<&str, &[String]> = BTreeMap::new();
 
-        for file in order.filter(|file| seen.insert(file.as_str())) {
-            let Some(schematic) = self.schematics.get(file) else { continue };
-
-            for alias in &schematic.bus_aliases {
-                aliases.entry(&alias.name).or_insert(&alias.members);
-            }
-        }
-
-        aliases
+        order
+            .filter(move |file| seen.insert(file.as_str()))
+            .filter_map(|file| self.schematics.get(file))
+            .flat_map(|schematic| &schematic.bus_aliases)
+            .map(|alias| (alias.name.as_str(), alias.members.as_slice()))
     }
 
     /// Applies the parts of KiCad's save that depend on the whole project, so that
@@ -220,9 +217,13 @@ impl Project {
     /// became project-wide. The first definition of a name, in page order, wins.
     fn move_bus_aliases(&mut self) {
         if self.file.bus_aliases().is_none() {
-            let aliases = self.schematic_bus_aliases().into_iter();
-            let aliases: BTreeMap<_, _> =
-                aliases.map(|(name, members)| (name.to_owned(), members.to_vec())).collect();
+            let mut aliases: BTreeMap<String, Vec<String>> = BTreeMap::new();
+
+            for (name, members) in self.schematic_bus_aliases() {
+                if !aliases.contains_key(name) {
+                    aliases.insert(name.to_owned(), members.to_vec());
+                }
+            }
 
             if !aliases.is_empty() {
                 self.file.set_bus_aliases(&aliases);

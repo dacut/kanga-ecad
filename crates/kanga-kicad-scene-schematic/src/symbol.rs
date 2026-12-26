@@ -2,11 +2,14 @@
 
 use {
     crate::{
-        Drawing, SchematicLayer, SheetPart, position, sheet::cross, text::measured_style, vector,
+        Drawing, SchematicLayer, SheetPart, position,
+        sheet::cross,
+        text::{effects_to_draw, measured_style},
+        vector,
     },
     kanga_kicad_common::{
-        Angle, Budget, CustomProperties, Font, HorizontalAlign, Property, SchCoord, TextEffects,
-        Uuid, VerticalAlign,
+        Angle, Budget, CustomProperties, HorizontalAlign, Loan, Property, SchCoord, Uuid,
+        VerticalAlign,
     },
     kanga_kicad_design::DesignText,
     kanga_kicad_scene_shape::{
@@ -17,7 +20,7 @@ use {
     },
     kanga_kicad_schematic::{PlacedPin, PlacedSymbol},
     kanga_kicad_symbol::{
-        DrawItem, Pin, PinType, Placement, Power, Symbol, Text, TextBox, Unit, unescape,
+        DrawItem, Pin, PinType, Placement, Power, Symbol, Text, TextBox, Unit, unescape_within,
     },
     kanga_scene::{Bounds, Geometry, ItemId, Paint, Shape, Stroke},
     std::{
@@ -66,7 +69,8 @@ impl Drawing<'_> {
 
             let mut body = Vec::new();
             let mut pin_parts = Vec::new();
-            let mut pins = items.pins.into_iter();
+            let mut pins = std::mem::take(&mut items.pins).into_iter();
+            drop(items);
             for (part, mut shapes) in parts {
                 for shape in &mut shapes {
                     shape.layer =
@@ -107,7 +111,7 @@ impl Drawing<'_> {
                 continue;
             }
             let text = self.text().shown_field(index, &field.name).unwrap_or_default();
-            let text = self.with_name(field, text);
+            let text = self.with_name(field, text.into());
             let mut shapes = self.symbol_field(placed, &placement, field, &text);
             if is_label && field.name == "Value" {
                 let area = placed_field_bounds(placed, &placement, field, &text, budget);
@@ -124,18 +128,20 @@ impl Drawing<'_> {
         // Pins are recorded for the usual definition. A variant's may have them in another order.
         let use_ = &self.design.symbols[index];
         let definition = use_.lib_symbol.or(use_.variant_lib_symbol);
-        let usual_pins = definition
-            .into_iter()
-            .flat_map(|definition| use_.placed_pins(definition, self.design.budget()))
-            .filter(|pin| pin.part.is_part_of(unit, body_style))
-            .collect();
-        let uuid = use_.symbol.uuid;
+        let budget = self.design.budget();
+        let found = definition.and_then(|definition| use_.placed_pins(definition, budget).ok());
+        let (mut usual_pins, pins_loan) = found.unzip();
+        if let Some(pins) = &mut usual_pins {
+            pins.retain(|pin| pin.part.is_part_of(unit, body_style));
+        }
         PlacedItems {
             text: self.text(),
-            budget: self.design.budget(),
+            budget,
             index,
-            uuid,
-            usual_pins,
+            uuid: use_.symbol.uuid,
+            usual_pins: usual_pins.unwrap_or_default().into(),
+            _pins_loan: pins_loan,
+            item_loan: None,
             pins: Vec::new(),
         }
     }
@@ -186,6 +192,10 @@ struct PlacedItems<'a> {
 
     /// The pins of the usual definition that were not found yet.
     usual_pins: VecDeque<PlacedPin<'a>>,
+    _pins_loan: Option<Loan<'a>>,
+
+    /// What the last item takes, if it was copied.
+    item_loan: Option<Loan<'a>>,
 
     /// The IDs of the pins so far.
     pins: Vec<ItemId>,
@@ -193,9 +203,11 @@ struct PlacedItems<'a> {
 
 impl PlacedItems<'_> {
     /// The next item of the definition. Only those that are different are copied, since definitions
-    /// can be large and used very often, and without what is not drawn.
+    /// can be large and used very often, and without what is not drawn. This is to be called again
+    /// only when the item is gone.
     fn next<'d>(&mut self, part: &Unit, item: &'d DrawItem) -> Cow<'d, DrawItem> {
         let mut placed = Cow::Borrowed(item);
+        self.item_loan = None;
 
         match item {
             DrawItem::Text(text) => {
@@ -243,8 +255,9 @@ impl PlacedItems<'_> {
                     _ => (usual.pin.name.as_str(), pin.electrical_type, usual.pin.shape),
                 };
                 if (name, electrical_type, shape) != (&pin.name, pin.electrical_type, pin.shape)
-                    && self.budget.lend(name.len() + pin.number.len()).is_ok()
+                    && let Ok(loan) = self.budget.lend(name.len() + pin.number.len())
                 {
+                    self.item_loan = Some(loan);
                     placed = Cow::Owned(DrawItem::Pin(Pin {
                         name: name.to_owned(),
                         electrical_type,
@@ -263,16 +276,15 @@ impl PlacedItems<'_> {
 
     /// Text with its variables resolved, or `None` if there are none. KiCad unescapes the result once
     /// more when it draws it, but not text without variables.
-    fn resolve(&self, text: &str) -> Option<String> {
-        let has_variables = text.contains("${") || text.contains("@{");
-        let has_room = has_variables && self.budget.lend_for_text(text).is_ok();
-        has_room.then(|| self.text.resolve_symbol_text(self.index, &unescape(text)))
+    fn resolve(&mut self, text: &str) -> Option<String> {
+        if !text.contains("${") && !text.contains("@{") {
+            return None;
+        }
+        let text = unescape_within(text, self.budget);
+        let shown = self.text.resolve_symbol_text(self.index, &text);
+        self.item_loan = Some(self.budget.lend(shown.len()).ok()?);
+        Some(shown)
     }
-}
-
-/// The effects of a text without what is not drawn, which can be long.
-fn effects_to_draw(effects: &TextEffects) -> TextEffects {
-    TextEffects { font: Font { face: None, ..effects.font }, hyperlink: None, ..*effects }
 }
 
 /// The area that a field of a symbol covers on the sheet.

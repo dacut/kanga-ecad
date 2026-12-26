@@ -1,8 +1,8 @@
 //! Labels, and the pins of sheets.
 
 use {
-    crate::{Drawing, SchematicLayer, line::net_paint, position, vector},
-    kanga_kicad_common::{Angle, Font, HorizontalAlign, Property, SchCoord, TextEffects, Uuid},
+    crate::{Drawing, SchematicLayer, line::net_paint, position, text::effects_to_draw, vector},
+    kanga_kicad_common::{Angle, HorizontalAlign, Property, SchCoord, TextEffects, Uuid},
     kanga_kicad_design::{ItemNets as _, is_label_operating_point},
     kanga_kicad_scene_shape::{draw_text, paint, point, polyline, text_bounds, text_style},
     kanga_kicad_schematic::{
@@ -209,18 +209,14 @@ impl<'a> Drawing<'a> {
         text: &str,
         pages: &dyn Fn() -> String,
     ) -> String {
-        if !text.contains("${") && !text.contains("@{") {
-            return text.to_owned();
-        }
-
         // Names of nets stay escaped here.
         let net = || self.connectivity.net_name(sheet, label.uuid);
         self.text().resolve_sheet_text_with(sheet, text, |name| match name {
-            "INTERSHEET_REFS" if label.kind == LabelKind::Global => Some(pages()),
+            "INTERSHEET_REFS" if label.kind == LabelKind::Global => Some(pages().into()),
             "CONNECTION_TYPE"
                 if matches!(label.kind, LabelKind::Global | LabelKind::Hierarchical) =>
             {
-                Some(connection_type(label.shape).to_owned())
+                Some(connection_type(label.shape).into())
             }
             // There are no results of a simulation to show.
             name if is_label_operating_point(name) => {
@@ -230,16 +226,16 @@ impl<'a> Drawing<'a> {
                     Some(_) => "--",
                     None => "?",
                 };
-                Some(result.to_owned())
+                Some(result.into())
             }
-            "NET_NAME" => Some(net().unwrap_or_default().to_owned()),
+            "NET_NAME" => Some(net().unwrap_or_default().into()),
             "SHORT_NET_NAME" => {
                 let name = self.connectivity.short_net_name(sheet, label.uuid);
-                Some(name.unwrap_or_default().to_owned())
+                Some(name.unwrap_or_default().into())
             }
             "NET_CLASS" => {
                 let name = self.connectivity.net_class(sheet, label.uuid);
-                Some(name.unwrap_or_default().to_owned())
+                Some(name.unwrap_or_default().into())
             }
             _ => {
                 // Variables in this are resolved next, and those that are escaped are kept.
@@ -261,9 +257,7 @@ impl<'a> Drawing<'a> {
         // The list is copied once.
         let bytes = pages.clone().map(|page| size_of::<&str>() + 2 * (page.len() + 1));
         let bytes = bytes.fold(options.prefix.len() + options.suffix.len(), usize::saturating_add);
-        if self.design.budget().lend(bytes).is_err() {
-            return String::new();
-        }
+        let Ok(_loan) = self.design.budget().lend(bytes) else { return String::new() };
 
         let pages: Vec<&str> = pages.collect();
         let list = match pages.as_slice() {
@@ -481,11 +475,7 @@ fn to_place(field: &Property) -> Property {
         position: field.position,
         angle: field.angle,
         hidden: field.hidden,
-        effects: TextEffects {
-            font: Font { face: None, ..field.effects.font },
-            hyperlink: None,
-            ..field.effects
-        },
+        effects: effects_to_draw(&field.effects),
         ..Property::new("", "")
     }
 }

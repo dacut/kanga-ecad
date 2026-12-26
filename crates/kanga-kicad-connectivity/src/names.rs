@@ -1,6 +1,6 @@
 //! The names pins give their nets.
 
-use kanga_kicad_net_name::escape_net_name;
+use kanga_kicad_net_name::{escape_net_name, escaped_len};
 
 /// What naming a net after a pin needs to know about the pin (KiCad's `PIN_NAME_FACT`).
 pub(crate) struct PinNameFact<'a> {
@@ -37,6 +37,17 @@ pub(crate) struct PinNameReference<'a> {
 
     /// A 32-bit hash of the symbol's UUID, which names nets of unannotated symbols.
     pub uuid_hash: u32,
+}
+
+/// The most bytes that [`pin_net_name`] makes a name of.
+pub(crate) fn pin_net_name_max_len(
+    pin: &PinNameFact<'_>,
+    reference: &PinNameReference<'_>,
+) -> usize {
+    let references = reference.reference.len().max(reference.reference_with_unit.len());
+    let number = escaped_len(pin.number).max(escaped_len(pin.pad_number));
+    let written = "unconnected-(-01234567-Pad)".len() + reference.symbol_uuid.len();
+    [references, number, escaped_len(pin.name)].into_iter().fold(written, usize::saturating_add)
 }
 
 /// The name a pin gives a net that nothing else names (KiCad's `RenderPinNetName`):

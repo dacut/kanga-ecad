@@ -7,7 +7,7 @@ use {
         GroupBus, MAX_MEMBER_BYTES, MAX_MEMBERS, escape_net_name, escaped_len, parse_group,
         parse_vector,
     },
-    kanga_kicad_symbol::unescape,
+    kanga_kicad_symbol::{find_unescaped_brace, unescape},
     std::collections::{BTreeMap, BTreeSet},
 };
 
@@ -64,6 +64,8 @@ impl BusSchema {
     /// malformed, or an alias that refers to itself. Its members are charged to `budget`, without
     /// which there is no bus either.
     pub fn parse(text: &str, aliases: &BusAliases, budget: &Budget) -> Option<Self> {
+        let entry = 2 * size_of::<(&str, &Vec<String>)>();
+        let _loan = budget.lend(aliases.len().saturating_mul(entry)).ok()?;
         let mut parser = Parser {
             aliases: aliases.iter().map(|(k, v)| (k.trim(), v)).collect(),
             active: BTreeSet::new(),
@@ -144,10 +146,7 @@ struct Parser<'a> {
 
 impl Parser<'_> {
     fn expand(&mut self, text: &str, prefix: &str, path: &[String], root: bool) -> bool {
-        if self.budget.lend_for_text(text).is_err() {
-            return false;
-        }
-
+        let Ok(_loan) = self.budget.lend_for_text(text) else { return false };
         let plain = unescape(text);
 
         if let Some(vector) = parse_vector(&plain, self.budget) {
@@ -155,6 +154,10 @@ impl Parser<'_> {
             let Ok(vector) = vector else { return false };
 
             if root {
+                if self.budget.spend(escaped_len(&vector.prefix)).is_err() {
+                    return false;
+                }
+
                 self.schema.shape = Shape::Vector;
                 self.schema.prefix = escape_net_name(&vector.prefix);
             }
@@ -165,6 +168,15 @@ impl Parser<'_> {
 
         if let Some(group) = parse_group(&plain, self.budget) {
             let GroupBus { prefix: group_prefix, members, prefix_end } = group;
+
+            // These stay while the members are expanded, which can be groups themselves.
+            let prefixes = [prefix.len(), group_prefix.len() + 1, escaped_len(&group_prefix)];
+            let groups = path.iter().map(|group| size_of::<String>() + group.len());
+
+            if self.budget.spend_all(prefixes.into_iter().chain(groups)).is_err() {
+                return false;
+            }
+
             let mut path = path.to_vec();
 
             if root {
@@ -185,11 +197,6 @@ impl Parser<'_> {
                 format!("{prefix}{group_prefix}.")
             };
 
-            // This stays while the members are expanded, which can be groups themselves.
-            if self.budget.spend_all([prefix.len(), size_of_val(path.as_slice())]).is_err() {
-                return false;
-            }
-
             for member in members {
                 if !self.expand_member(&member, &prefix, &path) {
                     return false;
@@ -207,10 +214,7 @@ impl Parser<'_> {
     }
 
     fn expand_member(&mut self, text: &str, prefix: &str, path: &[String]) -> bool {
-        if self.budget.lend_for_text(text).is_err() {
-            return false;
-        }
-
+        let Ok(_loan) = self.budget.lend_for_text(text) else { return false };
         let key = unescape(text).replace("\\ ", " ").trim().to_owned();
 
         let Some(members) = self.aliases.get(key.as_str()).copied() else {
@@ -276,18 +280,7 @@ impl Parser<'_> {
 /// `BUS_SCHEMA::prefixEnd`).
 fn find_prefix_end(escaped: &str, plain: &str, plain_end: usize) -> Option<usize> {
     let end = plain.char_indices().nth(plain_end).map_or(plain.len(), |(at, _)| at);
-    let prefix = &plain[..end];
-    let is_end = |at: usize| {
-        escaped.get(at..).is_some_and(|rest| rest.starts_with('{'))
-            && unescape(&escaped[..at]) == prefix
-    };
-
-    let guess = escape_net_name(prefix).len();
-    let end = if is_end(guess) {
-        guess
-    } else {
-        escaped.match_indices('{').map(|(at, _)| at).find(|&at| is_end(at))?
-    };
+    let end = find_unescaped_brace(escaped, &plain[..end])?;
     Some(escaped[..end].chars().count())
 }
 

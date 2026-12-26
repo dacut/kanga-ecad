@@ -6,14 +6,14 @@ use {
     crate::{
         bus::{BusAliases, BusSchema, Shape, align},
         geometry::{Kind, SheetIslands, sheet_islands},
-        names::{PinNameFact, PinNameReference, pin_net_name, uuid_hash},
+        names::{PinNameFact, PinNameReference, pin_net_name, pin_net_name_max_len, uuid_hash},
     },
-    kanga_kicad_common::{Budget, OverBudget, Uuid, sort_leniently, str_num_cmp},
+    kanga_kicad_common::{Budget, Loan, OverBudget, Uuid, sort_leniently, str_num_cmp},
     kanga_kicad_design::{Design, Nets, is_label_operating_point},
     kanga_kicad_net_class::{ClassNames, ClassNamesMerger},
     kanga_kicad_net_name::{escape_net_name, escaped_len},
     kanga_kicad_schematic::LabelKind,
-    kanga_kicad_symbol::{PinType, Power, unescape},
+    kanga_kicad_symbol::{PinType, Power, unescape_within},
     std::{
         borrow::Cow,
         cmp::Ordering,
@@ -595,12 +595,9 @@ fn sheet_path_text(design: &Design<'_>, sheet: usize) -> String {
         let name = design.sheets[index].path.name.as_str();
         let budget = design.budget();
 
-        if budget.lend_for_text(name).is_err() {
-            break;
-        }
-
         let name = if position > 0 {
-            design.text(Nets::Pending).resolve_sheet_text(index, &unescape(name)).into()
+            let name = unescape_within(name, budget);
+            design.text(Nets::Pending).resolve_sheet_text(index, &name).into()
         } else if design.project.top_level.len() > 1 {
             Cow::Borrowed(name)
         } else {
@@ -734,19 +731,24 @@ fn sheet_sources(
                     let power_in = pin.pin_type == PinType::PowerIn;
                     let global = power_in && (global_parent || (!local_parent && pin.hidden));
                     let local = power_in && local_parent;
+                    let drives = global
+                        || local
+                        || (!use_.own_attributes.exclude_from_board
+                            && !use_.reference.starts_with('#')
+                            && !reference.starts_with('#'));
 
-                    let (priority, name, nc_name, drives) = if global || local {
-                        let name = if global_parent || local_parent {
-                            {
-                                let value = design.text(Nets::Pending).shown_field(index, "Value");
-                                net_name(&value.unwrap_or_default(), budget)?
-                            }
+                    let claim = if !drives {
+                        None
+                    } else if global || local {
+                        let (name, _loan) = if global_parent || local_parent {
+                            let value = design.text(Nets::Pending).shown_field(index, "Value");
+                            net_name(&value.unwrap_or_default(), budget)?
                         } else {
                             net_name(&pin.name, budget)?
                         };
                         let priority =
                             if global { Priority::GlobalPowerPin } else { Priority::LocalPowerPin };
-                        (priority, name.clone(), name, true)
+                        Some(claim(priority, pin.id, name.clone(), name)?)
                     } else {
                         let shown = pin.alternate.as_ref().unwrap_or(&pin.name);
                         let duplicate = by_name.get(shown.as_str()).is_some_and(|numbers| {
@@ -760,26 +762,19 @@ fn sheet_sources(
                             no_connect: pin.pin_type == PinType::NoConnect,
                             duplicate_name: duplicate,
                         };
-                        let drives = !use_.own_attributes.exclude_from_board
-                            && !use_.reference.starts_with('#')
-                            && !reference.starts_with('#');
-                        (
-                            Priority::Pin,
-                            pin_net_name(&fact, &names, false),
-                            pin_net_name(&fact, &names, true),
-                            drives,
-                        )
-                    };
 
-                    let claim = if drives {
-                        Some(Claim {
-                            global_power_parent: global_parent,
-                            local_power_parent: local_parent,
-                            ..claim(priority, pin.id, name, nc_name)?
-                        })
-                    } else {
-                        None
+                        // There are two of these, and copies of what is escaped in them.
+                        let length = pin_net_name_max_len(&fact, &names);
+                        let _loan = budget.lend(length.saturating_mul(4))?;
+                        let name = pin_net_name(&fact, &names, false);
+                        let nc_name = pin_net_name(&fact, &names, true);
+                        Some(claim(Priority::Pin, pin.id, name, nc_name)?)
                     };
+                    let claim = claim.map(|claim| Claim {
+                        global_power_parent: global_parent,
+                        local_power_parent: local_parent,
+                        ..claim
+                    });
 
                     sources.insert(
                         pin.id,
@@ -802,7 +797,7 @@ fn sheet_sources(
 
                 let claim = priority.map(|priority| {
                     let text = label_text(design, sheet, &item.text, &item.fields);
-                    let name = net_name(&text, budget)?;
+                    let (name, _loan) = net_name(&text, budget)?;
                     let mut claim = claim(priority, item.id, name.clone(), name)?;
 
                     if priority == Priority::HierLabel {
@@ -813,19 +808,19 @@ fn sheet_sources(
                 });
                 let claim = claim.transpose()?;
 
-                let classes = item
-                    .net_classes
-                    .iter()
-                    .map(|class| label_text(design, sheet, class, &item.fields))
-                    .filter(|class| !class.is_empty())
-                    .collect();
+                let classes = item.net_classes.iter().map(|class| {
+                    let class = label_text(design, sheet, class, &item.fields);
+                    budget.spend_all([2 * size_of::<Arc<str>>(), class.len()])?;
+                    Ok(Some(Arc::<str>::from(class)).filter(|class| !class.is_empty()))
+                });
+                let classes = classes.filter_map(Result::transpose).collect::<Result<_, _>>()?;
                 let kind = Some(item.kind);
                 sources.insert(item.id, Source { kind, claim, classes, ..Source::default() });
             }
             Kind::SheetPin => {
                 let child = item.sheet.and_then(|uuid| children[sheet].get(&uuid).copied());
                 let text = label_text(design, child.unwrap_or(sheet), &item.text, &[]);
-                let name = net_name(&text, budget)?;
+                let (name, _loan) = net_name(&text, budget)?;
                 let claim = Claim {
                     output_shape: item.output_shape,
                     port_sheet: child,
@@ -870,38 +865,33 @@ fn sheet_sources(
     Ok(sources)
 }
 
-/// Text as part of the name of a net.
-fn net_name(text: &str, budget: &Budget) -> Result<String, OverBudget> {
-    // Some names are copied once.
-    budget.lend(escaped_len(text).saturating_mul(2))?;
-    Ok(escape_net_name(text))
+/// Text as part of the name of a net, and a loan for it and a copy, to keep until they are charged.
+fn net_name<'b>(text: &str, budget: &'b Budget) -> Result<(String, Loan<'b>), OverBudget> {
+    let loan = budget.lend(escaped_len(text).saturating_mul(2))?;
+    Ok((escape_net_name(text), loan))
 }
 
 /// The text of a label, or of one of its fields, with variables resolved, including those for its
 /// fields.
-fn label_text(
+fn label_text<'t>(
     design: &Design<'_>,
     sheet: usize,
-    text: &str,
+    text: &'t str,
     fields: &[(String, String)],
-) -> String {
-    if design.budget().lend_for_text(text).is_err() {
-        return String::new();
-    }
-
-    let text = unescape(text);
+) -> Cow<'t, str> {
+    let text = unescape_within(text, design.budget());
 
     if text.contains("${") || text.contains("@{") {
-        design.text(Nets::Pending).resolve_sheet_text_with(sheet, &text, |name| match name {
+        let variables = |name: &str| match name {
             // These depend on the net, which the label's name is needed to find.
-            "NET_NAME" | "SHORT_NET_NAME" | "NET_CLASS" => Some(String::new()),
-            name if is_label_operating_point(name) => Some(String::new()),
+            "NET_NAME" | "SHORT_NET_NAME" | "NET_CLASS" => Some("".into()),
+            name if is_label_operating_point(name) => Some("".into()),
             name => {
                 let (_, value) = fields.iter().find(|(field, _)| field == name)?;
-                design.budget().lend_for_text(value).ok()?;
-                Some(unescape(value))
+                Some(unescape_within(value, design.budget()))
             }
-        })
+        };
+        design.text(Nets::Pending).resolve_sheet_text_with(sheet, &text, variables).into()
     } else {
         text
     }
@@ -1517,19 +1507,14 @@ fn apply_name_suffix(name: &str, schema: &BusSchema, suffix: u32) -> String {
         return name.to_owned();
     }
 
-    let mut chars: Vec<char> = name.chars().collect();
-    let at = if schema.shape == Shape::Group && !schema.prefix.is_empty() {
-        schema.prefix_end.min(chars.len())
-    } else {
-        chars.len()
-    };
+    let mut at = name.len();
 
-    let tail = chars.split_off(at);
-    format!(
-        "{}_{suffix}{}",
-        chars.into_iter().collect::<String>(),
-        tail.into_iter().collect::<String>()
-    )
+    if schema.shape == Shape::Group && !schema.prefix.is_empty() {
+        at = name.char_indices().nth(schema.prefix_end).map_or(at, |(at, _)| at);
+    }
+
+    let (before, after) = name.split_at(at);
+    format!("{before}_{suffix}{after}")
 }
 
 /// KiCad's `AssignNames`, for a fresh publication.

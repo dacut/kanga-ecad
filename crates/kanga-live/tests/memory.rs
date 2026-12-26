@@ -510,6 +510,108 @@ fn large_projects() -> Vec<Files> {
     ]
 }
 
+/// Projects that would take too much for a single thing that is made for a while.
+fn projects_with_long_text() -> Vec<Files> {
+    let long = "x".repeat(20_000_000);
+    let empty = || "{}".to_owned();
+    let none = String::new;
+    let with_text = |extra: &str, items: &str, text: &str| {
+        let items = format!(r#"{items} (text "{text}" (at 0 0 0))"#);
+        schematic(&definition("U", extra, &items), &symbol(1, "V"))
+    };
+    let unreadable = |name: &str| {
+        let symbols = format!(r#"(symbol "{name}" (pin_names (offset "x")))"#);
+        schematic(&symbols, "")
+    };
+
+    vec![
+        (
+            "a long prefix of references",
+            empty(),
+            schematic(&definition(&format!("a~{long}"), "", ""), &symbol(1, "V")),
+            none(),
+        ),
+        (
+            "a long name of a unit",
+            empty(),
+            schematic(
+                &definition("U", "", &format!(r#"(unit_name "{long}")) (symbol "U_2_1""#)),
+                &symbol(1, "V").replace(r#""Reference" """#, r#""Reference" "U1""#),
+            ),
+            none(),
+        ),
+        (
+            "long keywords",
+            empty(),
+            with_text(
+                &format!(r#"(property "ki_keywords" "{{lt}}{long}" (at 0 0 0))"#),
+                "",
+                "${SYMBOL_KEYWORDS}",
+            ),
+            none(),
+        ),
+        (
+            "a long description",
+            empty(),
+            with_text(
+                &format!(r#"(property "Description" "{{lt}}{long}" (at 0 0 0))"#),
+                "",
+                "${SYMBOL_DESCRIPTION}",
+            ),
+            none(),
+        ),
+        (
+            "long names of functions",
+            empty(),
+            with_text(
+                "",
+                &pin(1, "passive").replace(
+                    r#"(number "1")"#,
+                    &format!(
+                        r#"(number "1") {}"#,
+                        repeat(400, |i| {
+                            format!(r#"(alternate "{i}{}" passive line)"#, &long[..50_000])
+                        }),
+                    ),
+                ),
+                "${PIN_ALT_LIST(1)}",
+            ),
+            none(),
+        ),
+        (
+            "a net class with a long name",
+            empty(),
+            schematic("", &{
+                let id = uuid(100);
+                format!(
+                    r#"(netclass_flag "" (length 1) (shape round) (at 0 0 0) (uuid "{id}")
+                        (property "Netclass" "{long}" (at 0 0 0) (hide yes)))"#
+                )
+            }),
+            none(),
+        ),
+        (
+            "groups in groups with long prefixes",
+            format!(
+                r#"{{"schematic": {{"bus_aliases": {{{}}}}}}}"#,
+                (0..60)
+                    .map(|i| format!(r#""A{i}": ["{}{{A{}}}"]"#, &long[..10_000], i + 1))
+                    .collect::<Vec<_>>()
+                    .join(","),
+            ),
+            schematic("", &label("label", 1, "{A0}")),
+            none(),
+        ),
+        (
+            "many aliases of buses in a schematic",
+            empty(),
+            schematic("", &repeat(150_000, |i| format!(r#"(bus_alias "A{i}" (members "x"))"#))),
+            none(),
+        ),
+        ("a symbol with a long name that cannot be read", empty(), unreadable(&long), none()),
+    ]
+}
+
 /// Projects with something long that is used often, but does not have to be copied for that.
 fn small_projects() -> Vec<Files> {
     let long = "x".repeat(50_000);
@@ -579,8 +681,14 @@ fn draw((what, project, root, child): &Files) -> (Result<View, OverBudget>, usiz
     ]
     .into_iter()
     .collect();
-    let project = Project::load(&files, "demo.kicad_pro", &LoadOptions::default()).unwrap();
+    let options = LoadOptions::default().lenient(true);
+    let project = Project::load(&files, "demo.kicad_pro", &options).unwrap();
     assert_eq!(project.problems, [], "{what}");
+    for schematic in project.schematics.values() {
+        let unreadable = schematic.invalid_lib_symbols.len();
+        assert_eq!(unreadable, usize::from(what.contains("cannot be read")), "{what}");
+        assert_eq!(schematic.invalid_items().count(), 0, "{what}");
+    }
 
     let before = IN_USE.load(Ordering::Relaxed);
     MOST.store(before, Ordering::Relaxed);
@@ -591,7 +699,7 @@ fn draw((what, project, root, child): &Files) -> (Result<View, OverBudget>, usiz
 
 #[test]
 fn memory_is_limited() {
-    for project in large_projects() {
+    for project in large_projects().into_iter().chain(projects_with_long_text()) {
         let what = project.0;
         let (view, most) = draw(&project);
         assert_eq!(view, Err(OverBudget { limit: LIMIT as u64 }), "{what}");

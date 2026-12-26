@@ -66,7 +66,7 @@ impl Drawing<'_> {
                 _ => SchematicLayer::SheetField,
             };
             let text = match child {
-                Some(child) => self.text().shown_sheet_field(child, &field.name),
+                Some(child) => self.text().shown_sheet_field(child, &field.name).into(),
                 None => self.unescape(&field.value),
             };
             let text = self.with_name(field, text);

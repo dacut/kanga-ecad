@@ -56,7 +56,7 @@ mod uuid;
 
 pub use {
     angle::Angle,
-    budget::{Budget, OverBudget},
+    budget::{Budget, Loan, OverBudget},
     color::Color,
     embedded_files::{EmbeddedFile, EmbeddedFileType, EmbeddedFiles},
     fill::{Fill, FillType},

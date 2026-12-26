@@ -11,8 +11,8 @@ use {
         InstancePath, SHEET_FILE_FIELD, SHEET_NAME_FIELD, SHEET_REF_SUFFIX_FIELD, Schematic, Sheet,
         SheetInstance,
     },
-    kanga_kicad_symbol::unescape,
-    std::collections::HashMap,
+    kanga_kicad_symbol::unescape_within,
+    std::{borrow::Cow, collections::HashMap},
 };
 
 /// One use of a sheet in the hierarchy, with what that use resolves to.
@@ -252,16 +252,17 @@ fn sheet_ref_suffix(sheet: &Sheet, above: &[&[Property]], budget: &Budget) -> St
         return String::new();
     };
 
-    if text.value.is_empty() || budget.lend_for_text(&text.value).is_err() {
+    if text.value.is_empty() {
         return String::new();
     }
 
+    let Ok(_loan) = budget.lend_for_text(&text.value) else { return String::new() };
+
     let mut scopes = vec![sheet.properties.as_slice()];
     scopes.extend_from_slice(above);
+    let text = unescape_within(&text.value, budget);
     let budget = TextBudget::new(budget);
-    let expanded = expand_text_vars(&unescape(&text.value), 0, &|token| {
-        suffix_field(&scopes, token, 0, &budget)
-    });
+    let expanded = expand_text_vars(&text, 0, &|token| suffix_field(&scopes, token, 0, &budget));
 
     // A suffix that outgrew the budget is not a usable suffix.
     if budget.is_used_up() { String::new() } else { expanded }
@@ -273,26 +274,26 @@ fn sheet_ref_suffix(sheet: &Sheet, above: &[&[Property]], budget: &Budget) -> St
 /// Every value found is charged to `budget`. Once it runs out, references are left unresolved
 /// (KiCad has no limit, so a field referring to itself many times grows exponentially with
 /// [`MAX_DEPTH`]).
-fn suffix_field(
-    scopes: &[&[Property]],
+fn suffix_field<'a>(
+    scopes: &[&'a [Property]],
     token: &str,
     depth: usize,
     budget: &TextBudget<'_>,
-) -> Option<String> {
+) -> Option<Cow<'a, str>> {
     let property = scopes.iter().find_map(|fields| fields.iter().find(|p| p.name == token))?;
 
     if [SHEET_NAME_FIELD, SHEET_FILE_FIELD, SHEET_REF_SUFFIX_FIELD].contains(&token) {
         return None;
     }
 
-    budget.all().lend_for_text(&property.value).ok()?;
-    let value = budget.charge(unescape(&property.value))?;
+    let _loan = budget.all().lend_for_text(&property.value).ok()?;
+    let value = budget.charge(unescape_within(&property.value, budget.all()))?;
 
     if value.contains("${") && depth < MAX_DEPTH {
         let depth = depth + 1;
         let expanded =
             expand_text_vars(&value, depth, &|token| suffix_field(scopes, token, depth, budget));
-        budget.charge(expanded)
+        budget.charge(expanded.into())
     } else {
         Some(value)
     }

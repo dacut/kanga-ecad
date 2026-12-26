@@ -58,13 +58,13 @@ use {
         layer::{GRAPHIC_LAYERS, RULE_AREA_LAYERS},
     },
     kanga_image_header::Header,
-    kanga_kicad_common::{OverBudget, Point as KicadPoint, Property, SchCoord, Uuid},
+    kanga_kicad_common::{Point as KicadPoint, Property, SchCoord, Uuid},
     kanga_kicad_connectivity::{Connectivity, NetKind},
     kanga_kicad_design::{Design, DesignText, Nets},
     kanga_kicad_net_class::EffectiveClass,
     kanga_kicad_scene_shape::{Canvas, FileShape, Vector, point},
     kanga_kicad_schematic::{Image, Item, RuleArea, Shape, ShapeKind},
-    kanga_kicad_symbol::unescape,
+    kanga_kicad_symbol::{Polyline, ShapeStyle, unescape_within},
     kanga_scene::{
         Geometry, Image as SceneImage, Item as SceneItem, ItemId, Scene, Shape as SceneShape,
     },
@@ -238,18 +238,15 @@ impl Drawing<'_> {
     }
 
     /// Text without its escapes, or nothing if there is not enough memory for that.
-    fn unescape(&self, text: &str) -> String {
-        match self.design.budget().lend_for_text(text) {
-            Ok(()) => unescape(text),
-            Err(OverBudget { .. }) => String::new(),
-        }
+    fn unescape<'t>(&self, text: &'t str) -> Cow<'t, str> {
+        unescape_within(text, self.design.budget())
     }
 
     /// The text of a field with its name, if that is shown.
-    fn with_name(&self, field: &Property, text: String) -> String {
+    fn with_name<'t>(&self, field: &Property, text: Cow<'t, str>) -> Cow<'t, str> {
         let names = [field.name.len(), 2, text.len()];
         if field.show_name && self.design.budget().spend_all(names).is_ok() {
-            format!("{}: {text}", field.name)
+            format!("{}: {text}", field.name).into()
         } else {
             text
         }
@@ -286,12 +283,22 @@ impl Drawing<'_> {
     fn rule_area(&mut self, area: &RuleArea) {
         // The line back to the start may be missing in the file.
         let mut outline = Cow::Borrowed(&area.outline);
-        if outline.points.first() != outline.points.last() {
-            if self.design.budget().spend(size_of_val(outline.points.as_slice())).is_err() {
+        if let (Some(&first), Some(&last)) = (outline.points.first(), outline.points.last())
+            && first != last
+        {
+            let count = outline.points.len() + 1;
+            if self.design.budget().spend_each(count, size_of::<KicadPoint>()).is_err() {
                 return;
             }
-            let first = outline.points.first().copied();
-            outline.to_mut().points.extend(first);
+            let mut points = Vec::with_capacity(count);
+            points.extend_from_slice(&outline.points);
+            points.push(first);
+
+            // What the user added to the style is not drawn, and can be long.
+            let Polyline { start_ending, end_ending, ref style, .. } = *outline;
+            let ShapeStyle { private, stroke, fill, .. } = *style;
+            let style = ShapeStyle { private, stroke, fill, ..ShapeStyle::default() };
+            outline = Cow::Owned(Polyline { points, start_ending, end_ending, style });
         }
 
         let mut canvas = self.canvas();
