@@ -44,9 +44,14 @@ impl MemoryStorage {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn get(&self, path: &str) -> Result<Option<StoredFile>, FileError> {
+    /// Gives what `get` makes of the file at `path`, if there is one.
+    fn get<T>(
+        &self,
+        path: &str,
+        get: impl FnOnce(&StoredFile) -> Result<T, FileError>,
+    ) -> Result<Option<T>, FileError> {
         check_path(path)?;
-        Ok(self.files().files.get(path).cloned())
+        self.files().files.get(path).map(get).transpose()
     }
 }
 
@@ -71,15 +76,16 @@ impl Storage for MemoryStorage {
         path: &'a str,
         max_bytes: usize,
     ) -> BoxFuture<'a, Result<Option<StoredFile>, FileError>> {
-        let file = match self.get(path) {
-            Ok(Some(file)) if file.contents.len() > max_bytes => Err(too_large(path, max_bytes)),
-            other => other,
-        };
-        Box::pin(ready(file))
+        Box::pin(ready(self.get(path, |file| {
+            if file.contents.len() > max_bytes {
+                return Err(too_large(path, max_bytes));
+            }
+            Ok(file.clone())
+        })))
     }
 
     fn version<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<Option<Version>, FileError>> {
-        Box::pin(ready(self.get(path).map(|file| file.map(|file| file.version))))
+        Box::pin(ready(self.get(path, |file| Ok(file.version.clone()))))
     }
 }
 

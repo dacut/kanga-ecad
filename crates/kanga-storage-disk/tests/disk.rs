@@ -5,7 +5,7 @@ use {
     kanga_storage::Storage as _,
     kanga_storage_disk::DiskStorage,
     std::{
-        fs,
+        fs::{self, File},
         path::{Path, PathBuf},
     },
 };
@@ -30,11 +30,17 @@ async fn projects() {
         fs::create_dir(root.join(hidden)).unwrap();
         fs::write(root.join(hidden).join("no.kicad_pro.txt"), "").unwrap();
     }
-    fs::write(root.join(".git/no.kicad_pro"), "").unwrap();
+    for hidden in [".git/no.kicad_pro", "._z.kicad_pro"] {
+        fs::write(root.join(hidden), "").unwrap();
+    }
+    let deep = "d/".repeat(60);
+    fs::create_dir_all(root.join(&deep)).unwrap();
+    fs::write(root.join(&deep).join("x.kicad_pro"), "{}").unwrap();
+    let deep = format!("{deep}x.kicad_pro");
 
     let storage = DiskStorage::new(&root).unwrap();
     let projects = storage.projects().await.unwrap();
-    assert_eq!(projects, ["a/B.KICAD_PRO", "a/b/x y.kicad_pro", "z.kicad_pro"]);
+    assert_eq!(projects, ["a/B.KICAD_PRO", "a/b/x y.kicad_pro", &deep, "z.kicad_pro"]);
 
     assert!(DiskStorage::new(dir.join("none")).is_err());
     assert!(DiskStorage::new(root.join("z.kicad_pro")).is_err());
@@ -58,8 +64,10 @@ async fn files() {
     assert_eq!(storage.read(path, 9).await.unwrap_err().kind, FileErrorKind::TooLarge);
     assert_eq!(storage.read("a/x.kicad_sch/y", 10).await, Ok(None));
 
-    // The same size, and put in place as programs do that replace files at once.
+    // The same size and time, and put in place as programs do that replace files at once.
     fs::write(root.join("new"), "0123456780").unwrap();
+    let modified = fs::metadata(&file).unwrap().modified().unwrap();
+    File::options().write(true).open(root.join("new")).unwrap().set_modified(modified).unwrap();
     fs::rename(root.join("new"), &file).unwrap();
     let second = storage.read(path, 10).await.unwrap().unwrap();
     assert_eq!(second.contents, b"0123456780");

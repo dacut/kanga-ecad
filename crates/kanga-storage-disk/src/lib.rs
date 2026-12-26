@@ -17,13 +17,10 @@ use {
         io::{self, ErrorKind, Read as _},
         path::{Path, PathBuf},
         sync::Arc,
-        time::UNIX_EPOCH,
+        time::{SystemTime, UNIX_EPOCH},
     },
     tokio::task::spawn_blocking,
 };
-
-/// How deep to look for projects.
-const MAX_DEPTH: usize = 32;
 
 /// How many files and directories to look at for projects, so that a directory that is much too large,
 /// such as a whole disk, is an error and does not take forever.
@@ -138,7 +135,9 @@ fn read(root: &Path, path: &str, max_bytes: usize) -> Result<Option<StoredFile>,
         if contents.len() > max_bytes {
             return Err(too_large(path, max_bytes));
         }
-        // Otherwise, some of the contents may be from before a change and some from after it.
+        // Otherwise, some of the contents may be from before a change and some from after it. If the path
+        // leads to another file by now, this is still a version that was there, and asking for the
+        // version again shows the change.
         if after == version(&metadata) {
             return Ok(Some(StoredFile { contents, version: after }));
         }
@@ -147,31 +146,37 @@ fn read(root: &Path, path: &str, max_bytes: usize) -> Result<Option<StoredFile>,
     Err(FileError::new(path, FileErrorKind::Unavailable, message))
 }
 
-/// The version of a file: when it changed, its size, and, where there are such, its number, which is
-/// another one if the file was replaced.
+/// The version of a file: when it was modified and its size, and what tells if it was replaced by one
+/// where these are the same. On Unix, that is its number and when anything about it changed. Elsewhere, it
+/// is when the file was created, which is less certain: Windows can give a file the time of the one it
+/// replaces.
 fn version(metadata: &Metadata) -> Version {
-    let modified = metadata.modified().ok().and_then(|time| time.duration_since(UNIX_EPOCH).ok());
-    let modified = modified.map_or(0, |time| time.as_nanos());
+    let nanoseconds = |time: io::Result<SystemTime>| {
+        time.ok().and_then(|time| time.duration_since(UNIX_EPOCH).ok()).map_or(0, |t| t.as_nanos())
+    };
+    let modified = nanoseconds(metadata.modified());
     #[cfg(unix)]
-    let number = {
+    let replaced = {
         use std::os::unix::fs::MetadataExt as _;
         format!("{}-{}.{}", metadata.ino(), metadata.ctime(), metadata.ctime_nsec())
     };
     #[cfg(not(unix))]
-    let number = "";
-    Version::new(format!("{modified}-{}-{number}", metadata.len()))
+    let replaced = nanoseconds(metadata.created());
+    Version::new(format!("{modified}-{}-{replaced}", metadata.len()))
 }
 
-/// Finds the project files in `root` and the directories in it, but not in hidden ones.
+/// Finds the project files in `root` and the directories in it, but not hidden files or those in hidden
+/// directories. On some disks, macOS puts a hidden file `._x.kicad_pro` beside `x.kicad_pro`, for one.
 fn find_projects(root: &Path, max_entries: usize) -> Result<Vec<String>, FileError> {
     let mut projects = Vec::new();
     let mut entries = 0;
-    let mut directories = vec![(root.to_owned(), String::new(), 0)];
+    // Links are not followed, so this ends.
+    let mut directories = vec![(root.to_owned(), String::new())];
 
-    while let Some((directory, prefix, depth)) = directories.pop() {
+    while let Some((directory, prefix)) = directories.pop() {
         let listing = match fs::read_dir(&directory) {
             Ok(listing) => listing,
-            Err(error) if depth == 0 => return Err(FileError::from_io("", &error)),
+            Err(error) if prefix.is_empty() => return Err(FileError::from_io("", &error)),
             // Others may not be ours to read, or be gone by now.
             Err(_) => continue,
         };
@@ -189,9 +194,7 @@ fn find_projects(root: &Path, max_entries: usize) -> Result<Vec<String>, FileErr
             let path = format!("{prefix}{name}");
             let Ok(kind) = entry.file_type() else { continue };
             if kind.is_dir() {
-                if depth < MAX_DEPTH {
-                    directories.push((entry.path(), format!("{path}/"), depth + 1));
-                }
+                directories.push((entry.path(), format!("{path}/")));
             } else if is_project(&path) && matches!(find(root, &path), Ok(Some(_))) {
                 projects.push(path);
             }

@@ -53,7 +53,7 @@ The cost is a server with state. Open projects live in memory, so they need evic
 recovery after a crash, and, with more than one server process, routing to the process that has
 them. A server that opens files from strangers also needs limits on size, memory, and time.
 
-All core crates, which are all but the server's own, still build for WebAssembly, and CI checks it. That keeps open the option of
+All core crates still build for WebAssembly, and CI checks it. That keeps open the option of
 running commands in the browser too, if waiting for the server ever feels slow.
 
 ## Crates
