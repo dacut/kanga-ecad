@@ -46,6 +46,7 @@ let address: string;
 let browser: Browser;
 let page: Page;
 let errors: string[];
+let screenshots: number;
 
 function write(file: string, contents: string) {
   writeFileSync(join(directory, "demo", file), contents);
@@ -93,6 +94,7 @@ beforeEach(async () => {
   write("child.kicad_sch", schematic(4, 80));
   page = await browser.newPage({ viewport: { width: 1000, height: 700 } });
   errors = [];
+  screenshots = 0;
   page.on("pageerror", (error) => errors.push(String(error)));
   // Refusals of the content policy are only told here.
   page.on("console", (message) => {
@@ -111,6 +113,18 @@ async function open() {
   await page.locator(".message").waitFor({ state: "hidden" });
 }
 
+/** Checks that nothing went wrong in the page. */
+function expectNoErrors() {
+  // In WebKit, Playwright adds an empty style for each screenshot, which the content policy refuses.
+  let expected = kind === webkit ? screenshots : 0;
+  const isExpected = (error: string) =>
+    error.startsWith("Refused to apply a stylesheet") && expected-- > 0;
+  assert.deepEqual(
+    errors.filter((error) => !isExpected(error)),
+    [],
+  );
+}
+
 /** The color of the drawing at a place in millimeters, when all of the page is shown. */
 async function colorAt(x: number, y: number): Promise<number[]> {
   const drawing = page.locator(".drawing");
@@ -120,6 +134,7 @@ async function colorAt(x: number, y: number): Promise<number[]> {
     box.width / 2 + (x - WIDTH / 2) * scale,
     box.height / 2 + (y - HEIGHT / 2) * scale,
   ];
+  screenshots++;
   const image = (await drawing.screenshot()).toString("base64");
   // The page itself is not allowed to load this.
   const reader = await browser.newPage();
@@ -175,7 +190,7 @@ test("sheets are drawn, and change when their files do", async () => {
   await expectColor(100, 80, RED);
   write("demo.kicad_pro", "{}");
   await page.getByText("could not be loaded").waitFor({ state: "hidden" });
-  assert.deepEqual(errors, []);
+  expectNoErrors();
 });
 
 test("sheets are chosen, and layers hidden", async () => {
@@ -198,7 +213,7 @@ test("sheets are chosen, and layers hidden", async () => {
   await expectColor(100, 80, PAGE);
   await wires.check();
   await expectColor(100, 80, RED);
-  assert.deepEqual(errors, []);
+  expectNoErrors();
 });
 
 test("changes do not hide that a sheet does not exist", async () => {
@@ -219,7 +234,7 @@ test("changes do not hide that a sheet does not exist", async () => {
   await page.goBack();
   await message.waitFor({ state: "hidden" });
   await expectColor(100, 80, RED);
-  assert.deepEqual(errors, []);
+  expectNoErrors();
 });
 
 test("the drawing is moved and zoomed", async () => {
@@ -244,7 +259,7 @@ test("the drawing is moved and zoomed", async () => {
   await expectColor(140, 105 - 27.5, RED);
   await page.locator("canvas").press("Home");
   await expectColor(100, 50, RED);
-  assert.deepEqual(errors, []);
+  expectNoErrors();
 });
 
 test("the page connects again after the server was away", async () => {
@@ -259,7 +274,7 @@ test("the page connects again after the server was away", async () => {
   await page.locator(".connection.live").waitFor();
   await expectColor(100, 80, RED);
   await page.getByText("Child <b>").waitFor({ state: "hidden" });
-  assert.deepEqual(errors, []);
+  expectNoErrors();
 });
 
 test("problems are shown", async () => {
