@@ -22,6 +22,7 @@ npm run check         # Types and formatting; `npm run format` formats
 npm test              # Without a browser
 npm run build         # Into dist
 npm run test:browser  # With a browser and the server; see test/browser/viewer.test.ts
+npm run test:desktop  # With the desktop application, on Linux; see test/desktop/desktop.test.ts
 ```
 
 The browser tests need `cargo build -p kanga-server`, `npm run build`, and
