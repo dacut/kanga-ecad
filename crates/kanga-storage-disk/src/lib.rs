@@ -97,8 +97,8 @@ impl DiskStorage {
         &self.root.path
     }
 
-    /// Runs `work` where it can wait for the disk. Whatever comes of it, errors included, says
-    /// nothing about this storage if the directory is no longer there after it.
+    /// Runs `work` where it can wait for the disk, if the directory is there. If it no longer is
+    /// afterwards, whatever came of the work, errors included, says nothing about this storage.
     fn run<'a, T: Send + 'static>(
         &self,
         path: &'a str,
@@ -108,6 +108,7 @@ impl DiskStorage {
         Box::pin(async move {
             let owned = path.to_owned();
             let work = move || {
+                root.check(&owned)?;
                 let result = work(&root.path, &owned);
                 root.check(&owned)?;
                 result
