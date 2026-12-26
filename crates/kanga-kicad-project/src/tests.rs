@@ -1021,3 +1021,26 @@ fn design_limits() {
     let project = Project::load(&files, "demo.kicad_pro", &options).unwrap();
     assert!(matches!(project.problems[..], [Problem::Recursion { .. }]));
 }
+
+/// What files say, or do not say, does not get them past the limits.
+#[test]
+fn design_limits_of_bad_files() {
+    let load = |files: &MemoryFiles, bytes, depth| {
+        let options = LoadOptions::default().limits(DesignLimits { bytes, depth });
+        Project::load(files, "demo.kicad_pro", &options)
+    };
+
+    // A file that cannot be read is as large as it is.
+    let mut files = two_uses("");
+    files.insert("sub/child.kicad_sch", schematic(2, &format!("({})", "x".repeat(10_000))));
+    assert!(matches!(load(&files, 20_000, 2), Err(LoadError::TooLarge(_))));
+    let project = load(&files, 30_000, 2).unwrap();
+    assert!(matches!(project.problems[..], [Problem::Invalid { .. }, Problem::Invalid { .. }]));
+
+    // A sheet without a file is a sheet too.
+    let mut files = MemoryFiles::new();
+    files.insert("demo.kicad_pro", "{}");
+    files.insert("demo.kicad_sch", schematic(1, &sheet(0xa, 10, "A", "", &[])));
+    assert!(matches!(load(&files, 10_000, 1), Err(LoadError::TooLarge(_))));
+    assert_eq!(load(&files, 10_000, 2).unwrap().hierarchy.len(), 2);
+}

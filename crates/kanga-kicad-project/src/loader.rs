@@ -180,7 +180,8 @@ impl ProjectLoader {
             Supplied::Unreadable(_) | Supplied::Invalid(_) => Vec::new(),
         };
 
-        if matches!(supplied, Supplied::Read(_)) {
+        // Every use of a file that could not be read repeats why, which can be about as long.
+        if matches!(supplied, Supplied::Read(_) | Supplied::Invalid(_)) {
             self.contents.insert(path.to_owned(), (bytes, more.clone()));
         }
 
@@ -258,7 +259,7 @@ impl ProjectLoader {
                 continue;
             };
             // Sheets that contain themselves are left out of the project.
-            if open.iter().any(|(ancestor, _)| ancestor == file) {
+            if open.iter().skip(1).any(|(ancestor, _)| ancestor == file) {
                 continue;
             }
 
