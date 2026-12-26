@@ -48,7 +48,7 @@ impl<'a> TextBudget<'a> {
     }
 
     /// Text made of some parts, or nothing if there is not enough memory for it in the design's
-    /// budget.
+    /// budget. This is for the values of variables, which are [charged](Self::charge) next.
     pub(crate) fn join<'t>(
         &self,
         parts: impl IntoIterator<Item = &'t str, IntoIter: Clone>,
@@ -192,15 +192,19 @@ pub(crate) fn resolve_text_vars<'t, 'v>(
 }
 
 /// Turns escaped references (`\${...}`, `\@{...}`) into the text they stand for, as KiCad does
-/// for text it shows (`FinalizeTextVarExpansion`). There is no text if `budget` is not enough.
+/// for text it shows (`FinalizeTextVarExpansion`). A copy is charged to `budget`, and there is no text
+/// if that is not enough for it.
 pub(crate) fn finalize<'t>(text: Cow<'t, str>, budget: &Budget) -> Cow<'t, str> {
     if !text.contains("\\${") && !text.contains("\\@{") {
         return text;
     }
 
-    match budget.lend_for_text(&text) {
-        Ok(_loan) => text.replace("\\${", "${").replace("\\@{", "@{").into(),
-        Err(_) => "".into(),
+    // There are two copies for a moment.
+    match budget.lend(text.len()) {
+        Ok(_loan) if budget.spend(text.len()).is_ok() => {
+            text.replace("\\${", "${").replace("\\@{", "@{").into()
+        }
+        _ => "".into(),
     }
 }
 

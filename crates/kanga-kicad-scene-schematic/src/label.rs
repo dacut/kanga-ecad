@@ -255,9 +255,13 @@ impl<'a> Drawing<'a> {
 
         let pages = pages.map(|&(_, sheet)| self.design.sheets[sheet].path.page.as_str());
         // The list is copied once.
-        let bytes = pages.clone().map(|page| size_of::<&str>() + 2 * (page.len() + 1));
+        let budget = self.design.budget();
+        let bytes = pages.clone().map(|page| size_of::<&str>() + page.len() + 1);
         let bytes = bytes.fold(options.prefix.len() + options.suffix.len(), usize::saturating_add);
-        let Ok(_loan) = self.design.budget().lend(bytes) else { return String::new() };
+        let Ok(_loan) = budget.lend(bytes) else { return String::new() };
+        if budget.spend(bytes).is_err() {
+            return String::new();
+        }
 
         let pages: Vec<&str> = pages.collect();
         let list = match pages.as_slice() {

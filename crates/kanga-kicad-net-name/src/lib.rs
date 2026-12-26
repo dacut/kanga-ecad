@@ -172,7 +172,7 @@ fn is_escaped(chars: &[char], at: usize) -> bool {
 }
 
 /// Reads the name of a vector bus, `PREFIX[FIRST..LAST]`, as KiCad's `NET_SETTINGS::ParseBusVector`
-/// does, or gives `None` if `bus` is not one.
+/// does, or gives `None` if `bus` is not one. What is around the range is charged to `budget`.
 pub fn parse_vector(bus: &str, budget: &Budget) -> Option<Result<VectorBus, TooManyMembers>> {
     let Ok(_loan) = budget.lend_for_text(bus) else { return Some(Err(TooManyMembers)) };
 
@@ -323,6 +323,10 @@ pub fn parse_vector(bus: &str, budget: &Budget) -> Option<Result<VectorBus, TooM
     }
 
     let (begin, end) = (begin.min(end), begin.max(end));
+
+    if budget.spend(bus.len()).is_err() {
+        return Some(Err(TooManyMembers));
+    }
 
     let prefix: String = prefix.into_iter().collect();
     let longest = prefix.len() + width + suffix.len();

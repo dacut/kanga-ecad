@@ -40,9 +40,13 @@ unsafe impl GlobalAlloc for Counter {
 /// What drawing the projects here may take.
 const LIMIT: usize = 8 << 20;
 
-/// What it may take in fact. Not all is counted, such as the room that lists have for more, and some
-/// is only there for a short time.
-const MOST_ALLOWED: usize = 2 * LIMIT;
+/// Other limits. With more, it gets further before it stops, or is done, so other parts have to keep to
+/// them.
+const OTHER_LIMITS: [usize; 3] = [LIMIT / 4, LIMIT / 2, LIMIT * 2];
+
+/// How many times the limit it may take in fact. Not all is counted, such as the room that lists have
+/// for more, and some is only there for a short time.
+const MOST_ALLOWED: usize = 2;
 
 const HEADER: &str = r#"(kicad_sch (version 20261123) (generator "eeschema") (paper "A4")"#;
 
@@ -241,10 +245,26 @@ fn large_projects() -> Vec<Files> {
             none(),
         ),
         (
-            "many labels for a bus",
+            "a bus below a sheet with a long name",
             empty(),
-            schematic("", &repeat(500, |index| label("label", index, "B[0..999]"))),
-            none(),
+            schematic("", &sheet(10, &long[..32 << 10], "child.kicad_sch", "")),
+            schematic("", &label("label", 1, "D[0..99]")),
+        ),
+        (
+            "named groups below a sheet with a long name",
+            empty(),
+            schematic("", &sheet(10, &long[..32 << 10], "child.kicad_sch", "")),
+            schematic(
+                "",
+                &(label("label", 1, "G{D[0..99]}")
+                    + &label("hierarchical_label", 2, "G{D[0..99]}")),
+            ),
+        ),
+        (
+            "a global bus on many sheets",
+            empty(),
+            many_sheets(500),
+            schematic("", &label("global_label", 1, "D[0..99]")),
         ),
         (
             "wires on top of each other",
@@ -612,7 +632,7 @@ fn projects_with_long_text() -> Vec<Files> {
     ]
 }
 
-/// Projects with something long that is used often, but does not have to be copied for that.
+/// Projects with something long or large that is used often, but does not have to be copied for that.
 fn small_projects() -> Vec<Files> {
     let long = "x".repeat(50_000);
     let empty = || "{}".to_owned();
@@ -652,6 +672,12 @@ fn small_projects() -> Vec<Files> {
             String::new(),
         ),
         (
+            "many labels for a bus",
+            empty(),
+            schematic("", &repeat(500, |index| label("label", index, "B[0..999]"))),
+            String::new(),
+        ),
+        (
             "a net with a long name",
             empty(),
             schematic(
@@ -670,8 +696,7 @@ fn small_projects() -> Vec<Files> {
     ]
 }
 
-/// Draws a project with the limit, and also gives the most memory that was used for that.
-fn draw((what, project, root, child): &Files) -> (Result<View, OverBudget>, usize) {
+fn load((what, project, root, child): &Files) -> Project {
     let leaf = schematic("", "");
     let files: MemoryFiles = [
         ("demo.kicad_pro", project.as_str()),
@@ -689,27 +714,33 @@ fn draw((what, project, root, child): &Files) -> (Result<View, OverBudget>, usiz
         assert_eq!(unreadable, usize::from(what.contains("cannot be read")), "{what}");
         assert_eq!(schematic.invalid_items().count(), 0, "{what}");
     }
+    project
+}
 
+/// Draws a project with a limit, which it has to keep to.
+fn draw(what: &str, project: &Project, limit: usize) -> Result<View, OverBudget> {
     let before = IN_USE.load(Ordering::Relaxed);
     MOST.store(before, Ordering::Relaxed);
-    let options = DesignOptions::default().max_bytes(LIMIT as u64);
-    let view = View::new(&project, &options);
-    (view, MOST.load(Ordering::Relaxed) - before)
+    let view = View::new(project, &DesignOptions::default().max_bytes(limit as u64));
+    let most = MOST.load(Ordering::Relaxed) - before;
+    assert!(most <= MOST_ALLOWED * limit, "{what}: {most} bytes with a limit of {limit}");
+    view
 }
 
 #[test]
 fn memory_is_limited() {
-    for project in large_projects().into_iter().chain(projects_with_long_text()) {
-        let what = project.0;
-        let (view, most) = draw(&project);
-        assert_eq!(view, Err(OverBudget { limit: LIMIT as u64 }), "{what}");
-        assert!(most <= MOST_ALLOWED, "{what}: {most} bytes");
-    }
+    let large = large_projects().into_iter().chain(projects_with_long_text());
+    let small = small_projects().into_iter();
 
-    for project in small_projects() {
-        let what = project.0;
-        let (view, most) = draw(&project);
-        assert!(view.is_ok(), "{what}: {view:?}");
-        assert!(most <= MOST_ALLOWED, "{what}: {most} bytes");
+    for (files, is_large) in large.map(|p| (p, true)).chain(small.map(|p| (p, false))) {
+        let (what, project) = (files.0, load(&files));
+        assert_eq!(draw(what, &project, LIMIT).is_err(), is_large, "{what}");
+
+        for limit in OTHER_LIMITS {
+            // More than enough makes no difference.
+            if limit < LIMIT || is_large {
+                let _ = draw(what, &project, limit);
+            }
+        }
     }
 }

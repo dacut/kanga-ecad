@@ -22,17 +22,15 @@ pub fn unescape(source: &str) -> String {
     out
 }
 
-/// [Unescapes](unescape) text that can be long, which only copies it if there can be escapes. There
-/// is no text if `budget` is not enough for that.
+/// [Unescapes](unescape) text that can be long, which only copies it if there can be escapes. Copies
+/// are charged to `budget`, and there is no text if that is not enough for one.
 pub fn unescape_within<'t>(source: &'t str, budget: &Budget) -> Cow<'t, str> {
     if !source.contains('{') {
         return source.into();
     }
 
-    match budget.lend_for_text(source) {
-        Ok(_loan) => unescape(source).into(),
-        Err(_) => "".into(),
-    }
+    // The result is no longer than this, and is all that is made.
+    if budget.spend(source.len()).is_ok() { unescape(source).into() } else { "".into() }
 }
 
 /// Adds the text that `source` stands for. Only that is made, however deeply braces are nested.
@@ -258,8 +256,12 @@ mod tests {
     fn unescaping_within_a_budget() {
         let budget = Budget::new(1_000);
         assert!(matches!(unescape_within("a", &budget), Cow::Borrowed("a")));
-        assert_eq!(unescape_within("{slash}", &budget), "/");
         assert_eq!(unescape_within(&"a".repeat(1_000), &budget).len(), 1_000);
+        assert_eq!(budget.spent(), 0);
+
+        // All copies can be kept, so they add up.
+        let copies = ["{slash}"; 2].map(|text| unescape_within(text, &budget));
+        assert_eq!((copies, budget.spent()), (["/", "/"].map(Cow::from), 14));
         assert!(!budget.is_exceeded());
         assert_eq!(unescape_within(&"{lt}".repeat(1_000), &budget), "");
         assert!(budget.is_exceeded());

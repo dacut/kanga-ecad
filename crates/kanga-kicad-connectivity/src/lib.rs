@@ -186,7 +186,7 @@ impl Connectivity {
         if budget.is_exceeded() {
             return Self::default();
         }
-        let graph = graph::build(design, &aliases);
+        let Ok(graph) = graph::build(design, &aliases) else { return Self::default() };
 
         // Names are used to sort the nets and to find their classes.
         let names = graph.components.iter().filter_map(|component| component.name.as_ref());
@@ -198,7 +198,7 @@ impl Connectivity {
             .iter()
             .enumerate()
             .filter(|(_, c)| !c.items.is_empty())
-            .filter_map(|(i, c)| Some((c.name.clone()?, i)))
+            .filter_map(|(i, c)| Some((c.name.as_deref()?.to_owned(), i)))
             .collect();
         graph::sort_by_name(&mut named);
 
@@ -210,7 +210,7 @@ impl Connectivity {
 
         for component in graph.components.iter().filter(|c| !c.classes.is_empty()) {
             if let Some(name) = &component.name {
-                assignments.insert(name.clone(), component.classes.clone());
+                assignments.insert(name.to_string(), component.classes.clone());
             }
         }
 

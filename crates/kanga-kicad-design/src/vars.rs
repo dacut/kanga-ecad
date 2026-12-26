@@ -148,15 +148,11 @@ impl<'a> DesignText<'a> {
         self.finish(self.design.sheet_field_shown(&self.run(), sheet, name, 0))
     }
 
-    /// Text as it is shown, or nothing if there is not enough memory for a copy.
+    /// Text as it is shown, or nothing if there is not enough memory for it. Whoever gets it keeps
+    /// it for as long as they like, so it is charged.
     fn finish(&self, text: Cow<'_, str>) -> String {
-        match finalize(text, self.budget) {
-            Cow::Owned(text) => text,
-            Cow::Borrowed(text) => match self.budget.lend(text.len()) {
-                Ok(_loan) => text.to_owned(),
-                Err(_) => String::new(),
-            },
-        }
+        let text = finalize(text, self.budget);
+        if self.budget.spend(text.len()).is_ok() { text.into_owned() } else { String::new() }
     }
 
     fn run(&self) -> Run<'a> {
@@ -943,7 +939,8 @@ fn parent_of<'s>(sheet: &'s crate::DesignSheet<'_>) -> &'s [Uuid] {
     &path[..path.len().saturating_sub(1)]
 }
 
-/// Whether two texts are the same but for the case of their letters.
+/// Whether two texts are the same but for the case of their letters, each of which is changed on its
+/// own, as `wxString::Lower` does. A `Σ` at the end of a word is `σ` in KiCad too, not `ς`.
 fn is_same_in_lowercase(a: &str, b: &str) -> bool {
     a.chars().flat_map(char::to_lowercase).eq(b.chars().flat_map(char::to_lowercase))
 }
@@ -994,6 +991,9 @@ mod tests {
     #[test]
     fn operating_points() {
         // KiCad's pattern also takes `OPEN`, reading `E` as the separator.
+        assert!(is_same_in_lowercase("Out", "oUT") && is_same_in_lowercase("ΟΣ", "οσ"));
+        assert!(!is_same_in_lowercase("ΟΣ", "ος") && !is_same_in_lowercase("OUT", "OUT1"));
+
         for token in ["OP", "OP:1", "OP:out.3V", "OP.2mA", "OP:power", "OPx", "OPEN"] {
             assert!(is_operating_point(token), "{token}");
         }

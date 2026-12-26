@@ -19,14 +19,20 @@ use std::{
 #[derive(Debug)]
 pub struct Budget {
     limit: u64,
+
+    /// How much was spent, besides what was lent.
     spent: AtomicU64,
 
     /// How much is lent now.
     lent: AtomicU64,
 
-    /// The most that was lent at a time, which is a part of `spent`.
+    /// The most that was lent at a time, which counts as spent too.
     most_lent: AtomicU64,
 }
+
+/// Whoever spends or borrows something first adds it, and then looks at what all have added. With this,
+/// all threads agree on the order of that, so the one that adds too much always sees it.
+const ORDER: Ordering = Ordering::SeqCst;
 
 /// What is [lent](Budget::lend) from a [`Budget`]. It is given back when this is dropped.
 #[derive(Debug)]
@@ -39,7 +45,7 @@ pub struct Loan<'a> {
 impl Drop for Loan<'_> {
     fn drop(&mut self) {
         let less = |lent: u64| lent.saturating_sub(self.bytes);
-        self.budget.lent.update(Ordering::Relaxed, Ordering::Relaxed, less);
+        self.budget.lent.update(ORDER, ORDER, less);
     }
 }
 
@@ -88,9 +94,9 @@ impl Budget {
     pub fn lend(&self, bytes: usize) -> Result<Loan<'_>, OverBudget> {
         let loan = Loan { budget: self, bytes: bytes as u64 };
         let more = |lent: u64| lent.saturating_add(loan.bytes);
-        let lent = more(self.lent.update(Ordering::Relaxed, Ordering::Relaxed, more));
-        let before = self.most_lent.fetch_max(lent, Ordering::Relaxed);
-        self.add(lent.saturating_sub(before))?;
+        let lent = more(self.lent.update(ORDER, ORDER, more));
+        self.most_lent.fetch_max(lent, ORDER);
+        self.check()?;
         Ok(loan)
     }
 
@@ -102,7 +108,7 @@ impl Budget {
 
     fn add(&self, bytes: u64) -> Result<(), OverBudget> {
         let add = |spent: u64| spent.saturating_add(bytes);
-        self.spent.update(Ordering::Relaxed, Ordering::Relaxed, add);
+        self.spent.update(ORDER, ORDER, add);
         self.check()
     }
 
@@ -124,7 +130,7 @@ impl Budget {
 
     /// How many bytes were spent, or would have been.
     pub fn spent(&self) -> u64 {
-        self.spent.load(Ordering::Relaxed)
+        self.spent.load(ORDER).saturating_add(self.most_lent.load(ORDER))
     }
 }
 
@@ -133,9 +139,9 @@ impl Clone for Budget {
     fn clone(&self) -> Self {
         Self {
             limit: self.limit,
-            spent: self.spent().into(),
+            spent: self.spent.load(ORDER).into(),
             lent: AtomicU64::new(0),
-            most_lent: self.most_lent.load(Ordering::Relaxed).into(),
+            most_lent: self.most_lent.load(ORDER).into(),
         }
     }
 }
@@ -214,7 +220,7 @@ mod tests {
         drop((second, third));
 
         // What did not fit is not lent.
-        assert_eq!(budget.lent.load(Ordering::Relaxed), 0);
+        assert_eq!(budget.lent.load(ORDER), 0);
     }
 
     #[test]
@@ -230,6 +236,27 @@ mod tests {
                 });
             }
         });
-        assert_eq!((budget.spent(), budget.lent.load(Ordering::Relaxed)), (40, 0));
+        assert_eq!((budget.spent(), budget.lent.load(ORDER)), (40, 0));
+
+        // Of loans and spending that are too much together, not all succeed.
+        for _ in 0..1_000 {
+            let budget = Budget::new(39);
+            let all_tried = std::sync::Barrier::new(4);
+            let succeeded = std::thread::scope(|scope| {
+                let tries = [0, 1, 2, 3].map(|index| {
+                    let (budget, all_tried) = (&budget, &all_tried);
+                    scope.spawn(move || {
+                        let loan = (index > 0).then(|| budget.lend(10));
+                        let is_ok = loan
+                            .as_ref()
+                            .map_or_else(|| budget.spend(10).is_ok(), |loan| loan.is_ok());
+                        all_tried.wait();
+                        is_ok
+                    })
+                });
+                tries.map(|thread| thread.join().unwrap()).iter().filter(|is_ok| **is_ok).count()
+            });
+            assert!(succeeded < 4 && budget.is_exceeded());
+        }
     }
 }

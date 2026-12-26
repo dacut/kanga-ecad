@@ -818,7 +818,7 @@ fn memory() {
     assert!(design(1).symbols.is_empty());
 
     // Text is resolved until there is no memory left for it.
-    let tight = design(needed + 1_500);
+    let tight = design(needed + 2_500);
     let text = tight.text(Nets::Unknown);
     assert_eq!(text.resolve_sheet_text(0, "${LONG}").len(), 1_000);
     assert!(!tight.budget().is_exceeded());
@@ -852,6 +852,12 @@ fn memory_of_long_values() {
     assert_eq!(design.text(Nets::Unknown).resolve_sheet_text(0, "${LONG}"), "${LONG}");
     let spent = design.budget().spent() - before;
     assert!((100_000..100_100).contains(&spent), "{spent}");
+
+    // What is shown can be kept, so it counts each time, even if it is as it was written.
+    let before = design.budget().spent();
+    let texts = [(); 3].map(|()| design.text(Nets::Unknown).resolve_sheet_text(0, &long));
+    assert!(texts.iter().all(|text| *text == long));
+    assert_eq!(design.budget().spent() - before, 300_000);
 }
 
 /// A symbol's drawings do not count as pins, and what its pins take is only lent.

@@ -57,11 +57,15 @@ impl TextArea<'_> {
         [left, top, right, bottom].map(|margin| f64::from(margin.iu()))
     }
 
-    /// Breaks text into lines that fit. There are none if `budget` is not enough for that.
+    /// Breaks text into lines that fit, which are charged to `budget`. There are none if that is not
+    /// enough for it.
     pub fn wrap(&self, text: &str, style: &TextStyle, budget: &Budget) -> String {
-        // The result can have a line break after each letter.
-        let bytes = scratch_bytes(text).saturating_add(text.len().saturating_mul(4));
-        let Ok(_loan) = budget.lend(bytes) else { return String::new() };
+        let Ok(_loan) = budget.lend(scratch_bytes(text)) else { return String::new() };
+
+        // The result can have a line break after each letter, and room for twice as much.
+        if budget.spend_each(4, text.len()).is_err() {
+            return String::new();
+        }
 
         let [[left, top], [right, bottom]] = self.corners;
         let [margin_left, margin_top, margin_right, margin_bottom] = self.margins();
