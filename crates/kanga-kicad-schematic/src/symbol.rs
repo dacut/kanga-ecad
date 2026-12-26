@@ -582,8 +582,13 @@ impl PlacedSymbol {
     /// All pins with a number have the alternate function that is selected for one of them.
     pub fn placed_pins<'a>(&'a self, definition: &'a Symbol) -> Vec<PlacedPin<'a>> {
         let mut records: HashMap<&str, VecDeque<Uuid>> = HashMap::new();
+        // The same as `alternate_of` gives, without searching for each of what can be many pins.
+        let mut alternates: HashMap<&str, &str> = HashMap::new();
         for pin in &self.pins {
             records.entry(&pin.number).or_default().push_back(pin.uuid);
+            if let Some(name) = pin.alternate.as_deref().filter(|name| !name.is_empty()) {
+                alternates.insert(&pin.number, name);
+            }
         }
 
         let unit = u32::try_from(self.unit).unwrap_or(0);
@@ -624,7 +629,8 @@ impl PlacedSymbol {
                 let uuid = uuid.filter(|uuid| !uuid.is_nil()).unwrap_or_else(|| {
                     self.uuid.derive(pin.number.bytes().chain([0]).chain(count.to_be_bytes()))
                 });
-                PlacedPin { part, pin, uuid, alternate: self.alternate_of(&pin.number) }
+                let alternate = alternates.get(pin.number.as_str()).copied();
+                PlacedPin { part, pin, uuid, alternate }
             })
             .collect()
     }
@@ -724,6 +730,11 @@ mod tests {
         symbol.pins.push(other);
         let uuids: Vec<Uuid> = found(&symbol).into_iter().map(|(uuid, _)| uuid).collect();
         assert_eq!(uuids, [recorded, symbol.pins[0].uuid]);
+
+        // The last alternate function counts.
+        symbol.pins[2].alternate = Some("OTHER".to_owned());
+        assert_eq!(symbol.alternate_of("2"), Some("OTHER"));
+        assert!(found(&symbol).iter().all(|(_, name)| name.as_deref() == Some("OTHER")));
     }
 
     #[test]
