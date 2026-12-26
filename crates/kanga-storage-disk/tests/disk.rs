@@ -91,6 +91,7 @@ async fn links() {
     fs::write(root.join("a/real.kicad_pro"), "real").unwrap();
     symlink("a/real.kicad_pro", root.join("inside.kicad_pro")).unwrap();
     symlink("../outside/secret.kicad_pro", root.join("file.kicad_pro")).unwrap();
+    symlink("../outside/none.kicad_pro", root.join("none.kicad_pro")).unwrap();
     symlink("../outside", root.join("out")).unwrap();
     symlink("..", root.join("a/loop")).unwrap();
     symlink("none", root.join("broken.kicad_pro")).unwrap();
@@ -101,12 +102,46 @@ async fn links() {
     assert_eq!(storage.root(), fs::canonicalize(&root).unwrap());
 
     assert_eq!(storage.read("inside.kicad_pro", 10).await.unwrap().unwrap().contents, b"real");
-    assert_eq!(storage.read("broken.kicad_pro", 10).await, Ok(None));
-    for path in ["file.kicad_pro", "out/secret.kicad_pro", "a/loop/out/secret.kicad_pro"] {
+    assert_eq!(storage.read("a/loop/none", 10).await, Ok(None));
+    // Nothing tells which of these are there.
+    let mut messages = Vec::new();
+    for path in [
+        "file.kicad_pro",
+        "none.kicad_pro",
+        "broken.kicad_pro",
+        "out/secret.kicad_pro",
+        "out/none.kicad_pro",
+        "out/none/x",
+        "out/secret.kicad_pro/x",
+        "a/loop/out/secret.kicad_pro",
+        "a/loop/out/none",
+    ] {
         let error = storage.read(path, 10).await.unwrap_err();
         assert_eq!(error.kind, FileErrorKind::PermissionDenied, "{path}");
-        let error = storage.version(path).await.unwrap_err();
-        assert_eq!(error.kind, FileErrorKind::PermissionDenied, "{path}");
+        assert_eq!(storage.version(path).await, Err(error.clone()), "{path}");
+        messages.push(error.message);
     }
+    messages.dedup();
+    assert_eq!(messages.len(), 1, "{messages:?}");
     assert_eq!(storage.projects().await.unwrap(), ["a/real.kicad_pro", "inside.kicad_pro"]);
+}
+
+/// Directories that are not ours to read do not keep others from being listed.
+#[cfg(unix)]
+#[tokio::test]
+async fn unreadable() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let root = directory("unreadable").join("root");
+    fs::write(root.join("a/b/hidden.kicad_pro"), "{}").unwrap();
+    fs::write(root.join("a/x.kicad_pro"), "{}").unwrap();
+    let set_mode = |mode| fs::set_permissions(root.join("a/b"), fs::Permissions::from_mode(mode));
+    set_mode(0o000).unwrap();
+    let projects = DiskStorage::new(&root).unwrap().projects().await;
+    let can_read_all = fs::read_dir(root.join("a/b")).is_ok();
+    set_mode(0o755).unwrap();
+    // An administrator can read it anyway.
+    if !can_read_all {
+        assert_eq!(projects.unwrap(), ["a/x.kicad_pro"]);
+    }
 }

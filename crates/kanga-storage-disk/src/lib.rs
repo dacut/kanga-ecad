@@ -7,7 +7,7 @@
 //! Nothing outside the directory can be read. Symbolic links in it work if they lead to somewhere
 //! else in it, but projects are not looked for in linked directories. This is no protection from
 //! someone who can change the directory while the server runs: they could replace a file with a link
-//! between when it is checked and when it is read.
+//! between when it is checked and when it is read, or with a pipe, which reading would wait for.
 
 use {
     kanga_kicad_project::{FileError, FileErrorKind},
@@ -87,24 +87,51 @@ impl Storage for DiskStorage {
 
 /// Finds the file at `path`. Gives its real path, or `None` if there is none.
 fn find(root: &Path, path: &str) -> Result<Option<(PathBuf, Metadata)>, FileError> {
-    check_path(path)?;
-    let found = fs::canonicalize(root.join(path))
-        .and_then(|real| fs::metadata(&real).map(|metadata| (real, metadata)));
-    let (real, metadata) = match found {
-        Ok(found) => found,
+    let Some(real) = resolve(root, path)? else { return Ok(None) };
+    let metadata = match fs::metadata(&real) {
+        Ok(metadata) => metadata,
         Err(error) if is_missing(&error) => return Ok(None),
         Err(error) => return Err(FileError::from_io(path, &error)),
     };
 
-    if !real.starts_with(root) {
-        let message = "a link to outside of this storage";
-        return Err(FileError::new(path, FileErrorKind::PermissionDenied, message));
-    }
     // Others, such as pipes, could make reading wait forever.
     if !metadata.is_file() {
         return Err(FileError::new(path, FileErrorKind::InvalidPath, "not a file"));
     }
     Ok(Some((real, metadata)))
+}
+
+/// Follows the links in `path`. Gives `None` if nothing is there.
+///
+/// Links that lead to nothing and those that lead outside are the same error, so that nobody can find
+/// out what there is outside.
+fn resolve(root: &Path, path: &str) -> Result<Option<PathBuf>, FileError> {
+    check_path(path)?;
+    let bad_link = || {
+        let message = "a link that does not lead to anything in this storage";
+        FileError::new(path, FileErrorKind::PermissionDenied, message)
+    };
+    let error = match fs::canonicalize(root.join(path)) {
+        Ok(real) if real.starts_with(root) => return Ok(Some(real)),
+        Ok(_) => return Err(bad_link()),
+        Err(error) => error,
+    };
+
+    // Find out where it went wrong.
+    let mut at = root.to_owned();
+    for step in path.split('/') {
+        at.push(step);
+        match fs::symlink_metadata(&at) {
+            Ok(metadata) if metadata.is_symlink() => {
+                let real = fs::canonicalize(&at).ok().filter(|real| real.starts_with(root));
+                at = real.ok_or_else(bad_link)?;
+            }
+            Ok(_) => {}
+            Err(error) if is_missing(&error) => return Ok(None),
+            Err(error) => return Err(FileError::from_io(path, &error)),
+        }
+    }
+    if is_missing(&error) { Ok(None) } else { Err(FileError::from_io(path, &error)) }
 }
 
 fn is_missing(error: &io::Error) -> bool {
@@ -132,13 +159,13 @@ fn read(root: &Path, path: &str, max_bytes: usize) -> Result<Option<StoredFile>,
             Err(error) => return Err(FileError::from_io(path, &error)),
         };
 
-        if contents.len() > max_bytes {
-            return Err(too_large(path, max_bytes));
-        }
-        // Otherwise, some of the contents may be from before a change and some from after it. If the path
+        // If this is not so, some of the contents may be from before a change and some from after it. If the path
         // leads to another file by now, this is still a version that was there, and asking for the
         // version again shows the change.
         if after == version(&metadata) {
+            if contents.len() > max_bytes {
+                return Err(too_large(path, max_bytes));
+            }
             return Ok(Some(StoredFile { contents, version: after }));
         }
     }
@@ -166,7 +193,7 @@ fn version(metadata: &Metadata) -> Version {
 }
 
 /// Finds the project files in `root` and the directories in it, but not hidden files or those in hidden
-/// directories. On some disks, macOS puts a hidden file `._x.kicad_pro` beside `x.kicad_pro`, for one.
+/// directories, nor what cannot be read from this storage. On some disks, macOS puts a hidden file `._x.kicad_pro` beside `x.kicad_pro`, for one.
 fn find_projects(root: &Path, max_entries: usize) -> Result<Vec<String>, FileError> {
     let mut projects = Vec::new();
     let mut entries = 0;
@@ -174,14 +201,13 @@ fn find_projects(root: &Path, max_entries: usize) -> Result<Vec<String>, FileErr
     let mut directories = vec![(root.to_owned(), String::new())];
 
     while let Some((directory, prefix)) = directories.pop() {
-        let listing = match fs::read_dir(&directory) {
-            Ok(listing) => listing,
-            Err(error) if prefix.is_empty() => return Err(FileError::from_io("", &error)),
-            // Others may not be ours to read, or be gone by now.
-            Err(_) => continue,
-        };
+        let listing = fs::read_dir(&directory);
+        if let (Err(error), true) = (&listing, prefix.is_empty()) {
+            return Err(FileError::from_io("", error));
+        }
 
-        for entry in listing.flatten() {
+        for entry in or_skip(&prefix, listing)?.into_iter().flatten() {
+            let Some(entry) = or_skip(&prefix, entry)? else { continue };
             entries += 1;
             if entries > max_entries {
                 let message = format!("more than {max_entries} files to look for projects in");
@@ -192,17 +218,39 @@ fn find_projects(root: &Path, max_entries: usize) -> Result<Vec<String>, FileErr
             let name = entry.file_name();
             let Some(name) = name.to_str().filter(|name| !name.starts_with('.')) else { continue };
             let path = format!("{prefix}{name}");
-            let Ok(kind) = entry.file_type() else { continue };
+            let Some(kind) = or_skip(&path, entry.file_type())? else { continue };
             if kind.is_dir() {
                 directories.push((entry.path(), format!("{path}/")));
-            } else if is_project(&path) && matches!(find(root, &path), Ok(Some(_))) {
-                projects.push(path);
+            } else if is_project(&path) {
+                match find(root, &path) {
+                    Ok(Some(_)) => projects.push(path),
+                    Ok(None) => {}
+                    Err(error) if is_unreadable(error.kind) => {}
+                    Err(error) => return Err(error),
+                }
             }
         }
     }
 
     projects.sort_unstable();
     Ok(projects)
+}
+
+/// Gives `None` for what is gone by now or not ours to read, such as `lost+found` on a disk of its own.
+fn or_skip<T>(path: &str, result: io::Result<T>) -> Result<Option<T>, FileError> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if is_missing(&error) => Ok(None),
+        Err(error) => match FileError::from_io(path, &error) {
+            error if is_unreadable(error.kind) => Ok(None),
+            error => Err(error),
+        },
+    }
+}
+
+/// Whether an error says that a file cannot be read from this storage at all.
+fn is_unreadable(kind: FileErrorKind) -> bool {
+    matches!(kind, FileErrorKind::PermissionDenied | FileErrorKind::InvalidPath)
 }
 
 #[cfg(test)]

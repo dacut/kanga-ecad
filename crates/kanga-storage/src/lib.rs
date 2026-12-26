@@ -27,7 +27,7 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// A place where designs are kept.
 pub trait Storage: Send + Sync {
     /// The paths of the project files (`.kicad_pro`), sorted. A storage can leave out those that are
-    /// hidden, but if it cannot look everywhere else, that is an error.
+    /// hidden and those it is not allowed to read. If it cannot look for others, that is an error.
     fn projects(&self) -> BoxFuture<'_, Result<Vec<String>, FileError>>;
 
     /// Reads the file at `path`, or gives `Ok(None)` if there is no such file.
