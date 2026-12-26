@@ -349,26 +349,38 @@ fn add_legacy_instances(
     name: &str,
     budget: &mut Budget,
 ) -> Result<(), OverBudget> {
-    let mut added = None;
-    // Of each field, as they can be from different entries.
-    let mut longest = [0; 3];
+    let entries: Vec<(&InstancePath, &LegacySymbolInstance)> = paths
+        .iter()
+        .filter_map(|&path| {
+            let mut key = path.clone();
+            key.0.push(symbol.uuid);
+            Some((path, legacy.get(&key)?))
+        })
+        .collect();
 
-    for &path in paths {
-        let mut key = path.clone();
-        key.0.push(symbol.uuid);
-        let Some(entry) = legacy.get(&key) else { continue };
+    if entries.is_empty() {
+        return Ok(());
+    }
 
+    // These are in the root's file so far, but every use of the symbol will have them.
+    let longest = |text: fn(&LegacySymbolInstance) -> Option<&String>| {
+        entries.iter().filter_map(|(_, entry)| text(entry)).map(String::len).max().unwrap_or(0)
+    };
+    let bytes = longest(|entry| Some(&entry.reference))
+        + longest(|entry| entry.value.as_ref())
+        + longest(|entry| entry.footprint.as_ref());
+    budget.spend(bytes.saturating_mul(paths.len()))?;
+
+    let mut added = AddedInstances::new(&symbol.instances);
+
+    for (path, entry) in entries {
         let instance = SymbolInstance {
             path: path.clone(),
             reference: entry.reference.clone(),
             unit: entry.unit,
             variants: BTreeMap::new(),
         };
-        added.get_or_insert_with(|| AddedInstances::new(&symbol.instances)).add(
-            &mut symbol.instances,
-            instance,
-            name,
-        );
+        added.add(&mut symbol.instances, instance, name, budget)?;
 
         let fields = [
             ("Reference", Some(&entry.reference)),
@@ -376,9 +388,7 @@ fn add_legacy_instances(
             ("Footprint", entry.footprint.as_ref()),
         ];
 
-        for ((name, value), longest) in fields.into_iter().zip(&mut longest) {
-            *longest = value.map_or(0, String::len).max(*longest);
-
+        for (name, value) in fields {
             if let Some(value) = value.filter(|v| !v.is_empty())
                 && let Some(field) = symbol.property_mut(name)
             {
@@ -387,8 +397,7 @@ fn add_legacy_instances(
         }
     }
 
-    // These were in the root's file, but every use of the symbol has them now.
-    budget.spend(longest.iter().sum::<usize>().saturating_mul(paths.len()))
+    Ok(())
 }
 
 /// Gives `symbol` an instance for each use of its sheet at `paths` that it has none for.
@@ -408,9 +417,6 @@ fn add_missing_instances(
             continue;
         }
 
-        // The rest is as long as in the symbol.
-        budget.spend(size_of_val(path.0.as_slice()))?;
-
         let first = |own: bool| {
             let mut projects = symbol.instances.iter().filter(|p| !own || p.name == name);
             projects.find_map(|project| project.paths.first())
@@ -427,7 +433,7 @@ fn add_missing_instances(
 
         instance.path = path.clone();
         present.insert(strip_virtual_root(path).to_vec());
-        added.add(&mut symbol.instances, instance, name);
+        added.add(&mut symbol.instances, instance, name, budget)?;
     }
 
     Ok(())
@@ -445,14 +451,17 @@ impl AddedInstances {
     }
 
     /// Adds `instance` under project `name`, replacing any instance with the same path, and drops
-    /// projects without instances.
+    /// projects without instances. Its path and name are spent, but its texts have to be before.
     fn add(
         &mut self,
         projects: &mut Vec<ProjectInstances<SymbolInstance>>,
         instance: SymbolInstance,
         name: &str,
-    ) {
-        if !self.0.insert(instance.path.clone()) {
+        budget: &mut Budget,
+    ) -> Result<(), OverBudget> {
+        if self.0.insert(instance.path.clone()) {
+            budget.spend(size_of_val(instance.path.0.as_slice()))?;
+        } else {
             prune(projects, |_, existing| existing.path != instance.path);
         }
 
@@ -460,16 +469,20 @@ impl AddedInstances {
 
         match projects.last_mut() {
             Some(last) if last.name == name => last.paths.push(instance),
-            _ => projects.push(ProjectInstances { name: name.to_owned(), paths: vec![instance] }),
+            _ => {
+                budget.spend(name.len())?;
+                projects.push(ProjectInstances { name: name.to_owned(), paths: vec![instance] });
+            }
         }
+
+        Ok(())
     }
 }
 
 /// Keeps the instances for which `keep(project name, instance)` holds, and drops emptied projects.
 fn prune<T>(projects: &mut Vec<ProjectInstances<T>>, keep: impl Fn(&str, &T) -> bool) {
-    for project in projects.iter_mut() {
-        let name = project.name.clone();
-        project.paths.retain(|instance| keep(&name, instance));
+    for ProjectInstances { name, paths } in projects.iter_mut() {
+        paths.retain(|instance| keep(name, instance));
     }
 
     projects.retain(|project| !project.paths.is_empty());

@@ -2,7 +2,7 @@
 
 use {
     super::*,
-    kanga_kicad_schematic::{PlacedSymbol, ProjectInstances, SymbolInstance},
+    kanga_kicad_schematic::{LegacySymbolInstance, PlacedSymbol, ProjectInstances, SymbolInstance},
     std::cell::RefCell,
 };
 
@@ -1352,6 +1352,53 @@ fn limits_of_repairs() {
     let paths = SHEETS * DEPTH * size_of::<Uuid>() as u64;
     assert!(matches!(load(&files, size + paths / 2), Err(LoadError::TooLarge(_))));
     assert_eq!(load(&files, size + paths + 200_000).unwrap(), self::load(&files));
+}
+
+/// Repairing spends exactly what it adds, and before it copies what is long.
+#[test]
+fn costs_of_repairs() {
+    let mut files = MemoryFiles::new();
+    files.insert("demo.kicad_pro", "{}");
+    files.insert("demo.kicad_sch", schematic(1, &resistor(0xc, "R?", &[])));
+    let mut project = load(&files);
+    let symbol = |project: &mut Project| -> PlacedSymbol {
+        project.schematics["demo.kicad_sch"].symbols().next().unwrap().clone()
+    };
+    let check = |project: &Project, bytes: usize| {
+        let bytes = bytes as u64;
+        assert!(project.clone().repair_within(bytes - 1).is_err());
+        assert!(project.clone().repair_within(bytes).is_ok());
+    };
+    // It is already repaired.
+    assert!(project.clone().repair_within(0).is_ok());
+
+    // A symbol without an instance gets one, with its path and the name of the project.
+    let root = project.schematics.get_mut("demo.kicad_sch").unwrap();
+    for item in &mut root.items {
+        if let Item::Symbol(symbol) = item {
+            symbol.instances.clear();
+        }
+    }
+    let instance = size_of::<Uuid>() + "demo".len();
+    check(&project, instance);
+
+    // So does one from the list of an old root, with its texts.
+    let root = project.schematics.get_mut("demo.kicad_sch").unwrap();
+    root.version = 20220914;
+    root.symbol_instances = Some(vec![LegacySymbolInstance {
+        path: path(&[0xc]),
+        reference: "R".repeat(1_000),
+        unit: 1,
+        value: Some("V".repeat(100)),
+        footprint: Some("F".repeat(10)),
+    }]);
+    // The root's page, "1", is from an old list too.
+    check(&project, instance + 1_110 + 1);
+
+    // If the texts are too much, nothing is copied.
+    let before = symbol(&mut project);
+    assert!(project.repair_within(1_109).is_err());
+    assert_eq!(symbol(&mut project), before);
 }
 
 /// Nothing is wanted if not even the first sheet is within the limits.
