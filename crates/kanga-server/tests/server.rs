@@ -130,6 +130,23 @@ async fn requests() {
     assert_eq!((scene.items.len(), position), (WIRES, project.position));
 }
 
+/// What many get is not compressed for each of them.
+#[tokio::test]
+async fn nothing_is_compressed() {
+    let server = router(storage(), options());
+    let project = format!("project={PROJECT}");
+    for path in
+        ["projects", &format!("project?{project}"), &format!("scene?{project}&sheet={ROOT}")]
+    {
+        let request = Request::get(format!("/api/{path}"))
+            .header("host", "localhost")
+            .header("accept-encoding", "gzip");
+        let response = server.clone().oneshot(request.body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(!response.headers().contains_key("content-encoding"), "{path}");
+    }
+}
+
 #[tokio::test]
 async fn errors() {
     let server = router(storage(), options());

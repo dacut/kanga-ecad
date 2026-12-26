@@ -217,6 +217,8 @@ impl Entry {
                     }
                 }
                 Err(error) => {
+                    // This can be so for all projects at once, and each makes a new description.
+                    let _turn = shared.loading.acquire().await;
                     (changed, try_again) = (None, true);
                     failed_revision(latest.clone(), error).await
                 }

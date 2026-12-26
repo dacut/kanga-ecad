@@ -68,10 +68,7 @@ time = { version = "0.3.47", default-features = false, features = ["std"] }
 tokio = { version = "1.55.0", default-features = false }
 tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect"] }
 tower = { version = "0.5.3", default-features = false, features = ["util"] }
-tower-http = { version = "0.7.1", default-features = false, features = [
-    "compression-gzip",
-    "set-header",
-] }
+tower-http = { version = "0.7.1", default-features = false, features = ["set-header"] }
 zip = { version = "9.9.0", default-features = false, features = [
     "bzip2",
     "deflate",

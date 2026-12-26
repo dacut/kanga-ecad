@@ -14,6 +14,9 @@
 //! Projects can come from strangers. [`Limits`] keep them from using too much memory. Viewers
 //! cannot either: what is sent to many is shared, and connections that do not accept it are closed.
 //!
+//! Nothing is compressed, since that would take work and memory for each of them. The proxy that a
+//! server needs for HTTPS can do so, also for scenes, which are `application/octet-stream`.
+//!
 //! There is no limit on the time that it takes to load a project. Usually, that only depends on its
 //! size, but strangers can make projects that take much longer, and others have to wait for them
 //! ([`Limits::loading_projects`]).
@@ -38,7 +41,7 @@ use {
     kanga_storage::Storage,
     std::{sync::Arc, time::Duration},
     tokio::{net::TcpListener, sync::Semaphore},
-    tower_http::{compression::CompressionLayer, set_header::SetResponseHeaderLayer},
+    tower_http::set_header::SetResponseHeaderLayer,
 };
 
 /// How a server works.
@@ -177,6 +180,5 @@ pub fn router(storage: Arc<dyn Storage>, options: ServerOptions) -> Router {
         .layer(header(header::CACHE_CONTROL, "no-store"))
         .layer(header(header::X_CONTENT_TYPE_OPTIONS, "nosniff"))
         .layer(header(same_origin, "same-origin"))
-        .layer(CompressionLayer::new())
         .with_state(server)
 }
