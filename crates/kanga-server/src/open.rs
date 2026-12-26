@@ -9,7 +9,7 @@ use {
     },
     axum::{body::Bytes, http::StatusCode},
     kanga_kicad_common::Uuid,
-    kanga_live::{LiveProject, View},
+    kanga_live::LiveProject,
     kanga_storage::{Storage, check_path, is_project},
     std::{
         collections::{BTreeSet, HashMap},
@@ -201,12 +201,24 @@ impl Entry {
                         continue;
                     }
                     changed = None;
-                    let view = loaded.and_then(|loaded| check(loaded, &mut read));
-                    next_revision(latest.clone(), view, options.limits.info_bytes).await
+                    let next = match loaded {
+                        Ok(loaded) => {
+                            let max_info = options.limits.info_bytes;
+                            next_revision(latest.clone(), loaded, &read, max_info).await
+                        }
+                        Err(error) => Err(error),
+                    };
+                    match next {
+                        Ok((next, now_read)) => {
+                            read = now_read;
+                            next
+                        }
+                        Err(error) => failed_revision(latest.clone(), error).await,
+                    }
                 }
                 Err(error) => {
                     (changed, try_again) = (None, true);
-                    next_revision(latest.clone(), Err(error), options.limits.info_bytes).await
+                    failed_revision(latest.clone(), error).await
                 }
             };
             if let Some(next) = next {
@@ -242,17 +254,6 @@ impl Entry {
     }
 }
 
-/// Refuses a project with a file that could be read before, but no longer can. Otherwise, its
-/// sheets would be empty until somebody repairs it. `read` has the files that could be read, and
-/// has those of `loaded` afterwards unless that is refused.
-fn check(loaded: Loaded, read: &mut BTreeSet<String>) -> Result<View, ApiError> {
-    if let Some((_, problem)) = loaded.broken.iter().find(|(file, _)| read.contains(*file)) {
-        return Err(ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, problem));
-    }
-    *read = loaded.read;
-    Ok(loaded.view)
-}
-
 /// The first revision of a project, and the schematics that could be read.
 async fn first_revision(
     loaded: Loaded,
@@ -264,31 +265,33 @@ async fn first_revision(
     Ok((revision.await??, loaded.read))
 }
 
-/// The revision after `latest`, if there is something new.
+/// The revision after `latest`, if there is something new, and the schematics that could be read.
+///
+/// Refuses a project with a file that could be read before, as `read` says, but no longer can.
+/// Otherwise, its sheets would be empty until somebody repairs it. As long as projects are refused,
+/// viewers see what is in `latest`, so `read` has to stay as it is.
 async fn next_revision(
     latest: Arc<Revision>,
-    view: Result<View, ApiError>,
+    loaded: Loaded,
+    read: &BTreeSet<String>,
     max_info: usize,
-) -> Option<Revision> {
-    let failed = latest.clone();
-    let result = match view {
-        Ok(view) => {
-            let next = move || {
-                let next = latest.live.updated(view);
-                next.map(|next| Revision::new(next, max_info)).transpose()
-            };
-            compute(next).await.flatten()
-        }
-        Err(error) => Err(error),
-    };
-    match result {
-        Ok(next) => next,
-        Err(error) => {
-            // This is only longer than that of the last revision by the error, which is short.
-            let next = move || Revision::new(failed.live.failed(error.message)?, usize::MAX).ok();
-            compute(next).await.ok().flatten()
-        }
+) -> Result<(Option<Revision>, BTreeSet<String>), ApiError> {
+    if let Some((_, problem)) = loaded.broken.iter().find(|(file, _)| read.contains(*file)) {
+        return Err(ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, problem));
     }
+    let next = move || {
+        let next = latest.live.updated(loaded.view);
+        next.map(|next| Revision::new(next, max_info)).transpose()
+    };
+    Ok((compute(next).await??, loaded.read))
+}
+
+/// The revision after `latest` that says why the project could not be loaded again, unless that
+/// says so already.
+async fn failed_revision(latest: Arc<Revision>, error: ApiError) -> Option<Revision> {
+    // This is only longer than that of the last revision by the error, which is short.
+    let next = move || Revision::new(latest.live.failed(error.message)?, usize::MAX).ok();
+    compute(next).await.ok().flatten()
 }
 
 fn new_instance() -> Result<Uuid, ApiError> {

@@ -639,6 +639,40 @@ async fn long_names() {
     }
 }
 
+/// Files that viewers still see are not forgotten if a change is refused, so that they are not
+/// replaced by empty sheets if they come back broken.
+#[tokio::test]
+async fn refused_changes_forget_nothing() {
+    let storage = storage();
+    let sheet = |name: &str| {
+        let sheet = format!(
+            r#"(sheet (at 10 10) (size 20 20) (uuid "00000000-0000-0000-0000-000000000002")
+                (property "Sheetname" "{name}") (property "Sheetfile" "{name}.kicad_sch"))"#
+        );
+        let pages = "(sheet_instances";
+        schematic(&[10; WIRES]).replace(pages, &format!("{sheet} {pages}"))
+    };
+    storage.insert(ROOT, sheet("child"));
+    storage.insert("demo/child.kicad_sch", schematic(&[20; WIRES]));
+    let mut options = options();
+    options.limits.info_bytes = 2_000;
+    let server = router(storage.clone(), options);
+    let mut socket = connect(&listen(server.clone()).await, None).await.unwrap();
+    let project = receive_project(&server, &mut socket).await;
+    assert_eq!((project.sheets.len(), project.problems.len()), (2, 0), "{project:?}");
+
+    // This is refused, and does not use the child.
+    storage.insert(ROOT, sheet(&"x".repeat(3_000)));
+    let project = receive_project(&server, &mut socket).await;
+    assert!(project.error.unwrap().contains("2000 bytes"));
+
+    storage.insert("demo/child.kicad_sch", "(");
+    storage.insert(ROOT, sheet("child"));
+    let project = receive_project(&server, &mut socket).await;
+    assert!(project.error.unwrap().contains("child.kicad_sch"));
+    assert_eq!((project.sheets.len(), project.problems.len()), (2, 0));
+}
+
 /// A file that cannot be read is not tried again until it changes.
 #[tokio::test]
 async fn unreadable_file() {

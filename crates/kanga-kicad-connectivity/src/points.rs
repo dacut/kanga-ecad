@@ -5,7 +5,12 @@ use {
     kanga_kicad_common::{Budget, Loan, OverBudget},
 };
 
-/// How far from a segment a point can be to lie on it, or a bit more, along each axis.
+/// How far a point on a segment can be outside of the box around the segment, along each axis. With
+/// 2, the squared distance would be 4, which is too far (see `on_segment`).
+const OUTSIDE: i64 = 1;
+
+/// How far a point on a segment can be from it, or a bit more. For segments that are not along an
+/// axis, this can be more than 1.
 const REACH: i64 = 2;
 
 /// The most points that are looked at one by one.
@@ -48,35 +53,31 @@ impl<'a> PointTree<'a> {
         Ok(Self { points, boxes, _loan })
     }
 
-    /// Gives the indices of all points that are at most [`REACH`] from the segment `a`–`b`, and
-    /// some that are not, until `found` returns an error.
-    pub(crate) fn near<E>(
-        &self,
-        a: Position,
-        b: Position,
-        found: &mut impl FnMut(Position, usize) -> Result<(), E>,
-    ) -> Result<(), E> {
-        if self.points.is_empty() { Ok(()) } else { self.near_in(0, &self.points, (a, b), found) }
+    /// Gives the indices of all points on the segment `a`–`b`, and some that are not.
+    pub(crate) fn near(&self, a: Position, b: Position, found: &mut impl FnMut(Position, usize)) {
+        if !self.points.is_empty() {
+            self.near_in(0, &self.points, (a, b), found);
+        }
     }
 
     /// The same for the box at `index`, which has `points`.
-    fn near_in<E>(
+    fn near_in(
         &self,
         index: usize,
         points: &[(Position, usize)],
         segment: (Position, Position),
-        found: &mut impl FnMut(Position, usize) -> Result<(), E>,
-    ) -> Result<(), E> {
+        found: &mut impl FnMut(Position, usize),
+    ) {
         let area = &self.boxes[index];
         if !area.is_near(segment) {
-            return Ok(());
+            return;
         }
         let Some(second) = area.second else {
-            return points.iter().try_for_each(|&(point, index)| found(point, index));
+            return points.iter().for_each(|&(point, index)| found(point, index));
         };
         let (first_points, second_points) = points.split_at(points.len() / 2);
-        self.near_in(index + 1, first_points, segment, found)?;
-        self.near_in(second, second_points, segment, found)
+        self.near_in(index + 1, first_points, segment, found);
+        self.near_in(second, second_points, segment, found);
     }
 }
 
@@ -103,18 +104,18 @@ fn divide(points: &mut [(Position, usize)], by_y: bool, boxes: &mut Vec<PointBox
 }
 
 impl PointBox {
-    /// Whether a point in the box can be near a segment.
+    /// Whether a point in the box can be on a segment.
     fn is_near(&self, (a, b): (Position, Position)) -> bool {
-        let low = (self.low.0 - REACH, self.low.1 - REACH);
-        let high = (self.high.0 + REACH, self.high.1 + REACH);
-        if a.0.max(b.0) < low.0
-            || a.0.min(b.0) > high.0
-            || a.1.max(b.1) < low.1
-            || a.1.min(b.1) > high.1
+        if a.0.max(b.0) < self.low.0 - OUTSIDE
+            || a.0.min(b.0) > self.high.0 + OUTSIDE
+            || a.1.max(b.1) < self.low.1 - OUTSIDE
+            || a.1.min(b.1) > self.high.1 + OUTSIDE
         {
             return false;
         }
-        // It is not if all corners are on one side of the line.
+        // It is not if all corners, with some room, are on one side of the line.
+        let low = (self.low.0 - REACH, self.low.1 - REACH);
+        let high = (self.high.0 + REACH, self.high.1 + REACH);
         let corners = [low, (low.0, high.1), (high.0, low.1), high];
         let sides = corners.map(|corner| turn(a, b, corner).signum());
         sides != [1; 4] && sides != [-1; 4]
@@ -147,18 +148,47 @@ mod tests {
                 };
                 let is_on = |point| squared_distance(a, b, point) <= 3;
                 let mut found = Vec::new();
-                let result: Result<(), ()> = tree.near(a, b, &mut |point, index| {
+                tree.near(a, b, &mut |point, index| {
                     assert_eq!(points[index], point);
                     if is_on(point) {
                         found.push(index);
                     }
-                    Ok(())
                 });
-                assert!(result.is_ok());
                 found.sort_unstable();
                 let all: Vec<_> = (0..count).filter(|&index| is_on(points[index])).collect();
                 assert_eq!(found, all, "{a:?} {b:?}");
             }
+        }
+    }
+
+    /// Boxes with a single point leave no room for mistakes in how far away points can be.
+    #[test]
+    fn close_points() {
+        let budget = Budget::unlimited();
+        let near = || (-4..=12).flat_map(|x| (-4..=12).map(move |y| (x, y)));
+        for point in near() {
+            let tree = PointTree::new([point].into_iter(), &budget).unwrap();
+            for b in near() {
+                let mut is_found = false;
+                tree.near((0, 0), b, &mut |_, _| is_found = true);
+                assert!(is_found || squared_distance((0, 0), b, point) > 3, "{point:?} {b:?}");
+            }
+        }
+    }
+
+    /// Points that are close to a segment along an axis, but not on it, are not looked at.
+    #[test]
+    fn points_beside_segments() {
+        const COUNT: i64 = 10_000;
+        let budget = Budget::unlimited();
+        for is_vertical in [false, true] {
+            let at = |x: i64, y: i64| if is_vertical { (y, x) } else { (x, y) };
+            let points =
+                (0..COUNT as usize).map(|index| at(index as i64, 2 - index as i64 % 2 * 4));
+            let tree = PointTree::new(points, &budget).unwrap();
+            let mut looked_at = 0;
+            tree.near(at(0, 0), at(COUNT, 0), &mut |_, _| looked_at += 1);
+            assert!(looked_at < 100, "{looked_at}");
         }
     }
 
@@ -172,11 +202,7 @@ mod tests {
             let tree = PointTree::new((0..COUNT as usize).map(|i| at(i as i64)), &budget).unwrap();
             let mut looked_at = 0;
             for index in 0..COUNT {
-                let mut look = |_, _| {
-                    looked_at += 1;
-                    Ok::<(), ()>(())
-                };
-                tree.near(at(index), at(index + 1), &mut look).unwrap();
+                tree.near(at(index), at(index + 1), &mut |_, _| looked_at += 1);
             }
             assert!(looked_at < 30 * COUNT, "{looked_at}");
         }

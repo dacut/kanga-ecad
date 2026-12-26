@@ -476,6 +476,53 @@ struct Port {
     contact: Contact,
 }
 
+/// Connects segments to the points inside them.
+fn add_points_inside(
+    items: &[ItemFact],
+    points: &mut BTreeMap<Position, Vec<Port>>,
+    budget: &Budget,
+) -> Result<(), OverBudget> {
+    let count = items.iter().filter(|item| item.segment.is_some()).count();
+    // The points of all segments, and of one, whose list can have room for twice as many.
+    let _loan = budget.lend(
+        count
+            .saturating_mul(size_of::<((Position, Position), usize)>())
+            .saturating_add(points.len().saturating_mul(size_of::<&mut Vec<Port>>()))
+            .saturating_add(points.len().saturating_mul(2 * size_of::<usize>())),
+    )?;
+    let mut segments = Vec::with_capacity(count);
+    segments.extend(items.iter().enumerate().filter_map(|(index, item)| {
+        let (a, b) = item.segment?;
+        Some(((a.min(b), a.max(b)), index))
+    }));
+    segments.sort_unstable();
+    let tree = PointTree::new(points.keys().copied(), budget)?;
+    let mut points: Vec<&mut Vec<Port>> = points.values_mut().collect();
+    let mut inside = Vec::new();
+
+    // All segments can be on top of each other, so points are only looked for once for the same.
+    for same in segments.chunk_by(|(left, _), (right, _)| left == right) {
+        let (a, b) = same[0].0;
+        inside.clear();
+        tree.near(a, b, &mut |position, at| {
+            if position != a && position != b && on_segment(a, b, position) {
+                inside.push(at);
+            }
+        });
+
+        for &(_, index) in same {
+            let contact = if items[index].kind == Kind::Bus { Contact::Bus } else { Contact::Wire };
+            budget.spend_each(inside.len(), 2 * size_of::<Port>())?;
+
+            for &at in &inside {
+                points[at].push(Port { item: index, contact });
+            }
+        }
+    }
+
+    Ok(())
+}
+
 /// Unites items that meet (KiCad's `BuildScreenIslands`).
 fn build_islands(items: &[ItemFact], budget: &Budget) -> Vec<Island> {
     let mut points: BTreeMap<Position, Vec<Port>> = BTreeMap::new();
@@ -497,31 +544,13 @@ fn build_islands(items: &[ItemFact], budget: &Budget) -> Vec<Island> {
         }
     }
 
-    // Segments also connect to the points inside them.
-    let segments =
-        items.iter().enumerate().filter_map(|(index, item)| Some((index, item.segment?)));
-    let Ok(tree) = PointTree::new(points.keys().copied(), budget) else { return Vec::new() };
-    let mut points: Vec<Vec<Port>> = points.into_values().collect();
-
-    for (index, (a, b)) in segments {
-        let contact = if items[index].kind == Kind::Bus { Contact::Bus } else { Contact::Wire };
-        let is_enough = tree.near(a, b, &mut |position, at| {
-            if position != a && position != b && on_segment(a, b, position) {
-                // All segments can be on top of each other.
-                budget.spend(2 * size_of::<Port>())?;
-                points[at].push(Port { item: index, contact });
-            }
-            Ok::<(), OverBudget>(())
-        });
-
-        if is_enough.is_err() {
-            return Vec::new();
-        }
+    if add_points_inside(items, &mut points, budget).is_err() {
+        return Vec::new();
     }
 
     let mut sets = UnionFind::new(items.len());
 
-    for ports in &mut points {
+    for ports in points.values_mut() {
         let has_bus = ports.iter().any(|p| p.contact == Contact::Bus);
 
         for port in ports.iter_mut() {
