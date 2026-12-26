@@ -1,10 +1,11 @@
 //! Where a server keeps designs: on a local disk, in object storage, or elsewhere.
 //!
-//! [`Storage`] is the interface. It is asynchronous but needs no particular runtime. For now, it only
-//! reads. `kanga-storage-disk` has the one for local disks, and [`MemoryStorage`] is for tests.
+//! [`Storage`] is the interface. It is asynchronous but needs no particular runtime. For now, it
+//! only reads. `kanga-storage-disk` has the one for local disks, and [`MemoryStorage`] is for
+//! tests.
 //!
-//! Every file has a [`Version`], which changes when the file does. It tells whether a design has to be
-//! loaded again.
+//! Every file has a [`Version`], which changes when the file does. It tells whether a design has to
+//! be loaded again.
 //!
 //! # Paths
 //!
@@ -26,23 +27,23 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// A place where designs are kept.
 pub trait Storage: Send + Sync {
-    /// The paths of the project files (`.kicad_pro`), sorted. A storage can leave out those that are
-    /// hidden, those it is not allowed to read, and those whose paths are not [allowed](check_path).
-    /// If it cannot look for others, that is an error.
+    /// The paths of the project files (`.kicad_pro`), sorted. A storage can leave out those that
+    /// are hidden, those it is not allowed to read, and those whose paths are not
+    /// [allowed](check_path). If it cannot look for others, that is an error.
     fn projects(&self) -> BoxFuture<'_, Result<Vec<String>, FileError>>;
 
     /// Reads the file at `path`, or gives `Ok(None)` if there is no such file.
     ///
-    /// A file of more than `max_bytes` is an error ([`FileErrorKind::TooLarge`]), without reading all
-    /// of it.
+    /// A file of more than `max_bytes` is an error ([`FileErrorKind::TooLarge`]), without reading
+    /// all of it.
     fn read<'a>(
         &'a self,
         path: &'a str,
         max_bytes: usize,
     ) -> BoxFuture<'a, Result<Option<StoredFile>, FileError>>;
 
-    /// The version of the file at `path`, or `Ok(None)` if there is no such file. This does not read
-    /// it.
+    /// The version of the file at `path`, or `Ok(None)` if there is no such file. This does not
+    /// read it.
     fn version<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<Option<Version>, FileError>>;
 }
 
@@ -56,8 +57,8 @@ pub struct StoredFile {
     pub version: Version,
 }
 
-/// Which version of a file something is. Two are equal if the file has not changed between them. They
-/// say nothing else, such as which is newer.
+/// Which version of a file something is. Two are equal if the file has not changed between them.
+/// They say nothing else, such as which is newer.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct Version(String);
 
@@ -78,8 +79,9 @@ impl fmt::Display for Version {
 pub const MAX_PATH_BYTES: usize = 1024;
 
 /// Checks that `path` is a path in a storage: one or more names with `/` between them, of at most
-/// [`MAX_PATH_BYTES`] in all. It cannot be absolute or have the steps `.` and `..`. It also cannot have characters that separate steps, or
-/// name drives or streams, on some platforms only (`\` and `:`), or that end names (NUL).
+/// [`MAX_PATH_BYTES`] in all. It cannot be absolute or have the steps `.` and `..`. It also cannot
+/// have characters that separate steps, or name drives or streams, on some platforms only (`\` and
+/// `:`), or that end names (NUL).
 pub fn check_path(path: &str) -> Result<(), FileError> {
     let is_name =
         |step: &str| !matches!(step, "" | "." | "..") && !step.contains(['\\', ':', '\0']);

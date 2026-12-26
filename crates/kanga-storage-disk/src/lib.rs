@@ -1,13 +1,14 @@
 //! KiCad projects in a directory on a local disk, as a [`Storage`]. It has to be used from a Tokio
 //! runtime.
 //!
-//! The directory and those in it are ordinary: KiCad can open the projects, and changes that KiCad or
-//! others make show up as new [versions](Version) of the files.
+//! The directory and those in it are ordinary: KiCad can open the projects, and changes that KiCad
+//! or others make show up as new [versions](Version) of the files.
 //!
 //! Nothing outside the directory can be read. Symbolic links in it work if they lead to somewhere
 //! else in it, but projects are not looked for in linked directories. This is no protection from
-//! someone who can change the directory while the server runs: they could replace a file with a link
-//! between when it is checked and when it is read, or with a pipe, which reading would wait for.
+//! someone who can change the directory while the server runs: they could replace a file with a
+//! link between when it is checked and when it is read, or with a pipe, which reading would wait
+//! for.
 
 use {
     kanga_kicad_project::{FileError, FileErrorKind},
@@ -22,8 +23,8 @@ use {
     tokio::task::spawn_blocking,
 };
 
-/// How many files and directories to look at for projects, so that a directory that is much too large,
-/// such as a whole disk, is an error and does not take forever.
+/// How many files and directories to look at for projects, so that a directory that is much too
+/// large, such as a whole disk, is an error and does not take forever.
 const MAX_ENTRIES: usize = 500_000;
 
 /// How often to read a file again that changes while it is read.
@@ -103,8 +104,8 @@ fn find(root: &Path, path: &str) -> Result<Option<(PathBuf, Metadata)>, FileErro
 
 /// Follows the links in `path`. Gives `None` if nothing is there.
 ///
-/// No step can lead outside, not even if a later one leads back. Links that lead to nothing and those
-/// that lead outside are the same error, so that nobody can find out what there is outside.
+/// No step can lead outside, not even if a later one leads back. Links that lead to nothing and
+/// those that lead outside are the same error, so that nobody can find out what there is outside.
 fn resolve(root: &Path, path: &str) -> Result<Option<PathBuf>, FileError> {
     check_path(path)?;
     let mut at = root.to_owned();
@@ -151,9 +152,9 @@ fn read(root: &Path, path: &str, max_bytes: usize) -> Result<Option<StoredFile>,
             Err(error) => return Err(FileError::from_io(path, &error)),
         };
 
-        // If this is not so, some of the contents may be from before a change and some from after it. If the path
-        // leads to another file by now, this is still a version that was there, and asking for the
-        // version again shows the change.
+        // If this is not so, some of the contents may be from before a change and some from after
+        // it. If the path leads to another file by now, this is still a version that was there, and
+        // asking for the version again shows the change.
         if after == version(&metadata) {
             if contents.len() > max_bytes {
                 return Err(too_large(path, max_bytes));
@@ -165,10 +166,10 @@ fn read(root: &Path, path: &str, max_bytes: usize) -> Result<Option<StoredFile>,
     Err(FileError::new(path, FileErrorKind::Unavailable, message))
 }
 
-/// The version of a file: when it was modified and its size, and what tells if it was replaced by one
-/// where these are the same. On Unix, that is its number and when anything about it changed. Elsewhere, it
-/// is when the file was created, which is less certain: Windows can give a file the time of the one it
-/// replaces.
+/// The version of a file: when it was modified and its size, and what tells if it was replaced by
+/// one where these are the same. On Unix, that is its number and when anything about it changed.
+/// Elsewhere, it is when the file was created, which is less certain: Windows can give a file the
+/// time of the one it replaces.
 fn version(metadata: &Metadata) -> Version {
     let nanoseconds = |time: io::Result<SystemTime>| {
         time.ok().and_then(|time| time.duration_since(UNIX_EPOCH).ok()).map_or(0, |t| t.as_nanos())
@@ -184,8 +185,9 @@ fn version(metadata: &Metadata) -> Version {
     Version::new(format!("{modified}-{}-{replaced}", metadata.len()))
 }
 
-/// Finds the project files in `root` and the directories in it, but not hidden files or those in hidden
-/// directories, nor what cannot be read from this storage. On some disks, macOS puts a hidden file `._x.kicad_pro` beside `x.kicad_pro`, for one.
+/// Finds the project files in `root` and the directories in it, but not hidden files or those in
+/// hidden directories, nor what cannot be read from this storage. On some disks, macOS puts a
+/// hidden file `._x.kicad_pro` beside `x.kicad_pro`, for one.
 fn find_projects(root: &Path, max_entries: usize) -> Result<Vec<String>, FileError> {
     let mut projects = Vec::new();
     let mut entries = 0;
@@ -210,6 +212,10 @@ fn find_projects(root: &Path, max_entries: usize) -> Result<Vec<String>, FileErr
             let name = entry.file_name();
             let Some(name) = name.to_str().filter(|name| !name.starts_with('.')) else { continue };
             let path = format!("{prefix}{name}");
+            // Nothing in a directory with such a path could be read either.
+            if check_path(&path).is_err() {
+                continue;
+            }
             let Some(kind) = or_skip(&path, entry.file_type())? else { continue };
             if kind.is_dir() {
                 directories.push((entry.path(), format!("{path}/")));
@@ -228,7 +234,8 @@ fn find_projects(root: &Path, max_entries: usize) -> Result<Vec<String>, FileErr
     Ok(projects)
 }
 
-/// Gives `None` for what is gone by now or not ours to read, such as `lost+found` on a disk of its own.
+/// Gives `None` for what is gone by now or not ours to read, such as `lost+found` on a disk of its
+/// own.
 fn or_skip<T>(path: &str, result: io::Result<T>) -> Result<Option<T>, FileError> {
     match result {
         Ok(value) => Ok(Some(value)),
@@ -248,6 +255,21 @@ fn is_unreadable(kind: FileErrorKind) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Directories whose names are not allowed do not count, however much is in them.
+    #[cfg(unix)]
+    #[test]
+    fn names_that_are_not_allowed() {
+        let root = std::env::temp_dir().join(format!("kanga-storage-disk-{}", std::process::id()));
+        fs::create_dir_all(root.join("a:b")).unwrap();
+        for index in 0..10 {
+            fs::write(root.join(format!("a:b/{index}.kicad_pro")), "{}").unwrap();
+        }
+        fs::write(root.join("x.kicad_pro"), "{}").unwrap();
+        let projects = find_projects(&root, 5);
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(projects.unwrap(), ["x.kicad_pro"]);
+    }
 
     #[test]
     fn too_many_files() {
