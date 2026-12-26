@@ -11,16 +11,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, afterEach, before, beforeEach, test } from "node:test";
 import { type Browser, type Page, chromium, webkit } from "playwright";
+import { BLUE, PAGE, RED, isNear, placeInDrawing, schematic } from "../schematic.ts";
 
 const web = join(import.meta.dirname, "../..");
 const program = process.env["KANGA_SERVER"] ?? join(web, "../target/debug/kanga-server");
 const kind = process.env["KANGA_BROWSER"] === "webkit" ? webkit : chromium;
-
-/** The page is A4. */
-const [WIDTH, HEIGHT] = [297, 210];
-const PAGE = [250, 250, 247];
-const RED = [255, 0, 0];
-const BLUE = [0, 0, 255];
 
 /** A blue pixel, stretched over 20 mm. */
 const IMAGE = `(image (at 50 150) (scale 236.2) (uuid "00000000-0000-0000-0000-000000000003")
@@ -31,14 +26,6 @@ const child = `(sheet (at 200 100) (size 30 20) (stroke (width 0) (type solid)) 
   (property "Sheetname" "Child <b>" (at 200 99 0) (effects (font (size 1.27 1.27))))
   (property "Sheetfile" "child.kicad_sch" (at 200 121 0) (effects (font (size 1.27 1.27))))
   (instances (project "demo" (path "/00000000-0000-0000-0000-000000000001" (page "2")))))`;
-
-/** A schematic with a thick red wire across the page at a height in millimeters. */
-function schematic(id: number, y: number, more = ""): string {
-  return `(kicad_sch (version 20250114) (generator "test")
-    (uuid "00000000-0000-0000-0000-00000000000${id}") (paper "A4") (lib_symbols)
-    (wire (pts (xy 20 ${y}) (xy 180 ${y})) (stroke (width 4) (type solid) (color 255 0 0 1))
-      (uuid "00000000-0000-0000-0000-000000000002")) ${more})`;
-}
 
 let directory: string;
 let server: ChildProcess;
@@ -129,12 +116,7 @@ function expectNoErrors() {
 /** The color of the drawing at a place in millimeters, when all of the page is shown. */
 async function colorAt(x: number, y: number): Promise<number[]> {
   const drawing = page.locator(".drawing");
-  const box = (await drawing.boundingBox())!;
-  const scale = Math.min(box.width / WIDTH, box.height / HEIGHT) * 0.95;
-  const place = [
-    box.width / 2 + (x - WIDTH / 2) * scale,
-    box.height / 2 + (y - HEIGHT / 2) * scale,
-  ];
+  const place = placeInDrawing((await drawing.boundingBox())!, x, y);
   screenshots++;
   const image = (await drawing.screenshot()).toString("base64");
   // The page itself is not allowed to load this.
@@ -150,15 +132,10 @@ async function colorAt(x: number, y: number): Promise<number[]> {
       context.drawImage(loaded, 0, 0);
       return [...context.getImageData(x, y, 1, 1).data.slice(0, 3)];
     },
-    [image, place[0]!, place[1]!] as const,
+    [image, place.x, place.y] as const,
   );
   await reader.close();
   return color;
-}
-
-function isNear(color: number[], expected: number[]): boolean {
-  // Browsers may convert colors for the screen.
-  return color.every((part, index) => Math.abs(part - expected[index]!) <= 12);
 }
 
 /** Waits for a color, as drawings change a little later than the page. */
@@ -271,7 +248,7 @@ test("the drawing is moved and zoomed", async () => {
   await expectColor(100, 50, RED);
   const box = (await page.locator(".drawing").boundingBox())!;
   const [x, y] = [box.x + box.width / 2, box.y + box.height / 2];
-  const scale = Math.min(box.width / WIDTH, box.height / HEIGHT) * 0.95;
+  const { scale } = placeInDrawing(box, 0, 0);
 
   await page.mouse.move(x, y);
   await page.mouse.down();

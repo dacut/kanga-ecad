@@ -1,0 +1,22 @@
+[package]
+name = "kanga-desktop"
+description = "A trial of the desktop application, which shows electronic designs without a network"
+keywords = ["eda", "kicad", "viewer"]
+categories = ["gui"]
+authors.workspace = true
+edition.workspace = true
+homepage.workspace = true
+license.workspace = true
+publish = false
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[build-dependencies]
+tauri-build.workspace = true
+
+[dependencies]
+kanga-server.workspace = true
+kanga-storage-disk.workspace = true
+tauri.workspace = true
+tokio = { workspace = true, features = ["net"] }

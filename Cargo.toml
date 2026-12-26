@@ -40,6 +40,7 @@ kanga-live = { path = "crates/kanga-live", version = "0.1.0" }
 kanga-protocol = { path = "crates/kanga-protocol", version = "0.1.0" }
 kanga-storage = { path = "crates/kanga-storage", version = "0.1.0" }
 kanga-storage-disk = { path = "crates/kanga-storage-disk", version = "0.1.0" }
+kanga-server = { path = "crates/kanga-server", version = "0.1.0" }
 kanga-scene-svg = { path = "crates/kanga-scene-svg", version = "0.1.0" }
 
 # These are only for tests and not published. Without a version, Cargo leaves them out of the
@@ -64,6 +65,8 @@ regex = { version = "1.13.2", default-features = false, features = ["std", "unic
 regex-automata = { version = "0.4.19", default-features = false, features = ["meta", "std", "unicode"] }
 serde = { version = "1.0.228", default-features = false, features = ["std", "derive"] }
 serde_json = { version = "1.0.145", default-features = false, features = ["std"] }
+tauri = { version = "2.13.1", default-features = false, features = ["wry", "x11"] }
+tauri-build = { version = "2.8.1", default-features = false }
 time = { version = "0.3.47", default-features = false, features = ["std"] }
 tokio = { version = "1.55.0", default-features = false }
 tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect"] }

@@ -24,3 +24,6 @@
 # Packages and builds of the web viewer
 /web/dist
 /web/node_modules
+
+# Schemas that Tauri generates for editors
+/crates/kanga-desktop/gen
