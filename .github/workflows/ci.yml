@@ -138,7 +138,7 @@ jobs:
       - run: |
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends \
-            imagemagick libwebkit2gtk-4.1-dev webkit2gtk-driver xauth xvfb
+            imagemagick libwebkit2gtk-4.1-dev webkitgtk-webdriver xauth xvfb
 
       - run: cargo clippy -p kanga-desktop --all-targets --all-features -- -D warnings
 
@@ -149,7 +149,7 @@ jobs:
 
       # WebKitGTK's driver is not always in the search path.
       - run: |
-          WEBKIT_DRIVER="$(dpkg -L webkit2gtk-driver | grep '/WebKitWebDriver$' | head -n 1)"
+          WEBKIT_DRIVER="$(dpkg -L webkitgtk-webdriver | grep '/WebKitWebDriver$' | head -n 1)"
           export WEBKIT_DRIVER
           xvfb-run --auto-servernum --server-args="-screen 0 1280x1024x24" npm run test:desktop
         working-directory: web
