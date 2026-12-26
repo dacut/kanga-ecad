@@ -107,7 +107,8 @@ async fn run(arguments: Arguments) -> Result<(), String> {
     let listener = TcpListener::bind(listen).await.map_err(failed)?;
     let address = listener.local_addr().map_err(failed)?;
     println!("Serving the projects in {root} on http://{address}");
-    serve(listener, Arc::new(storage), options).await.map_err(|error| error.to_string())
+    serve(listener, Arc::new(storage), options).await;
+    Ok(())
 }
 
 #[cfg(test)]

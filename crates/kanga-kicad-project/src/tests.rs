@@ -1433,6 +1433,7 @@ fn limits_of_repairs() {
 /// Repairing spends exactly what it adds, and before it copies what is long.
 #[test]
 fn costs_of_repairs() {
+    let memory = &Budget::unlimited();
     let mut files = MemoryFiles::new();
     files.insert("demo.kicad_pro", "{}");
     files.insert("demo.kicad_sch", schematic(1, &resistor(0xc, "R?", &[])));
@@ -1442,11 +1443,11 @@ fn costs_of_repairs() {
     };
     let check = |project: &Project, bytes: usize| {
         let bytes = bytes as u64;
-        assert!(project.clone().repair_within(bytes - 1).is_err());
-        assert!(project.clone().repair_within(bytes).is_ok());
+        assert!(project.clone().repair_within(bytes - 1, memory).is_err());
+        assert!(project.clone().repair_within(bytes, memory).is_ok());
     };
     // It is already repaired.
-    assert!(project.clone().repair_within(0).is_ok());
+    assert!(project.clone().repair_within(0, memory).is_ok());
 
     // A symbol without an instance gets one, with its path and the name of the project.
     let root = project.schematics.get_mut("demo.kicad_sch").unwrap();
@@ -1473,7 +1474,7 @@ fn costs_of_repairs() {
 
     // If the texts are too much, nothing is copied.
     let before = symbol(&mut project);
-    assert!(project.repair_within(1_109).is_err());
+    assert!(project.repair_within(1_109, memory).is_err());
     assert_eq!(symbol(&mut project), before);
 }
 

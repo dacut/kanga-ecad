@@ -1,9 +1,14 @@
 //! Connections, before there is anything to say on them.
 
 use {
+    axum::Router,
+    hyper::server::conn::http1,
+    hyper_util::{
+        rt::{TokioIo, TokioTimer},
+        service::TowerToHyperService,
+    },
     std::{
         io::{self, ErrorKind, IoSlice},
-        net::SocketAddr,
         pin::Pin,
         sync::Arc,
         task::{Context, Poll, ready},
@@ -24,40 +29,53 @@ const STALL_TIME: Duration = Duration::from_secs(60);
 /// takes memory, so a few bytes now and then are not enough.
 const MIN_ACCEPTED: usize = 64 << 10;
 
-/// How long a connection can do nothing at all. Pings keep those of WebSockets busy.
+/// How long the other side can take to send the headers of a request, from when the server is ready
+/// for it. Otherwise, it could keep its place by sending a byte now and then.
+const HEADER_TIME: Duration = Duration::from_secs(30);
+
+/// How long a connection can do nothing at all after that. Pings keep those of WebSockets busy.
 const IDLE_TIME: Duration = Duration::from_secs(300);
 
-/// Accepts a limited number of connections. Others wait until one of them is closed.
-pub(crate) struct Listener {
-    listener: TcpListener,
-    places: Arc<Semaphore>,
-}
-
-impl Listener {
-    pub(crate) fn new(listener: TcpListener, connections: usize) -> Self {
-        Self { listener, places: Arc::new(Semaphore::new(connections)) }
+/// Answers the requests on a limited number of connections at the same time. Others wait until one
+/// of them is closed.
+pub(crate) async fn serve_connections(listener: TcpListener, connections: usize, router: Router) {
+    let places = Arc::new(Semaphore::new(connections));
+    let service = TowerToHyperService::new(router);
+    let mut http = http1::Builder::new();
+    http.timer(TokioTimer::new()).header_read_timeout(HEADER_TIME);
+    loop {
+        let place = places.clone().acquire_owned().await.expect("this is never closed");
+        let stream = accept(&listener).await;
+        let connection = TokioIo::new(Connection::new(stream, Some(place)));
+        let connection = http.serve_connection(connection, service.clone()).with_upgrades();
+        tokio::spawn(async move {
+            // This fails if the other side is gone, or gave the server a reason to close it.
+            let _ = connection.await;
+        });
     }
 }
 
-impl axum::serve::Listener for Listener {
-    type Io = Connection<TcpStream>;
-    type Addr = SocketAddr;
-
-    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
-        let place = self.places.clone().acquire_owned().await.expect("this is never closed");
-        // This waits and tries again if there is an error.
-        let (stream, address) = axum::serve::Listener::accept(&mut self.listener).await;
-        (Connection::new(stream, Some(place)), address)
-    }
-
-    fn local_addr(&self) -> io::Result<Self::Addr> {
-        self.listener.local_addr()
+async fn accept(listener: &TcpListener) -> TcpStream {
+    loop {
+        match listener.accept().await {
+            Ok((stream, _)) => return stream,
+            // This was only about one connection.
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::ConnectionAborted
+                        | ErrorKind::ConnectionRefused
+                        | ErrorKind::ConnectionReset
+                ) => {}
+            // There may be too many open files, for example, until some are closed.
+            Err(_) => sleep(Duration::from_secs(1)).await,
+        }
     }
 }
 
 /// A connection that fails once the other side no longer accepts what it is sent, or does nothing.
 /// Otherwise, it would keep what waits to be sent for as long as it likes.
-pub(crate) struct Connection<T> {
+struct Connection<T> {
     stream: T,
 
     /// How many bytes were accepted since [`Self::waited`] was zero.

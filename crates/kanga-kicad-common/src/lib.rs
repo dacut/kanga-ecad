@@ -63,7 +63,7 @@ pub use {
     invalid_item::InvalidItem,
     line_ending::{LineEnding, LineEndingStyle},
     paper::{Paper, PaperSize},
-    property::{CustomProperties, Property},
+    property::{CustomProperties, FieldNames, Property},
     sort::sort_leniently,
     strings::str_num_cmp,
     stroke::{LineStyle, Stroke},

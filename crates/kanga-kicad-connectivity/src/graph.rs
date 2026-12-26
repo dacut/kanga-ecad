@@ -350,8 +350,12 @@ pub(crate) struct PinInfo {
 }
 
 /// Works out the nets and buses of `design`.
-pub(crate) fn build(design: &Design<'_>, aliases: &BusAliases) -> Result<Graph, OverBudget> {
+pub(crate) fn build(
+    design: &Design<'_>,
+    aliases: &BTreeMap<String, Vec<String>>,
+) -> Result<Graph, OverBudget> {
     let budget = design.budget();
+    let aliases = BusAliases::new(aliases, budget)?;
     let sheets = design.sheets.len();
     let mut ranked: Vec<usize> = (0..sheets).collect();
     ranked.sort_by(|a, b| design.sheets[*a].path.path.cmp(&design.sheets[*b].path.path));
@@ -399,7 +403,7 @@ pub(crate) fn build(design: &Design<'_>, aliases: &BusAliases) -> Result<Graph, 
         }
 
         let sources =
-            sheet_sources(design, sheet, &islands, &paths, &children, aliases, &mut schemas)?;
+            sheet_sources(design, sheet, &islands, &paths, &children, &aliases, &mut schemas)?;
 
         for island in &islands.islands {
             records.push(record(sheet, island, &sources, &order, budget));
@@ -653,7 +657,7 @@ fn sheet_sources(
     islands: &SheetIslands,
     paths: &[Name],
     children: &[HashMap<Uuid, usize>],
-    aliases: &BusAliases,
+    aliases: &BusAliases<'_>,
     schemas: &mut HashMap<Name, Option<Rc<BusSchema>>>,
 ) -> Result<HashMap<Uuid, Source>, OverBudget> {
     let budget = design.budget();

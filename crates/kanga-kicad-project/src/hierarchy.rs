@@ -30,6 +30,20 @@ pub struct SheetPath {
     pub virtual_page: usize,
 }
 
+impl SheetPath {
+    /// About how much memory this takes, with the lists and sets that it is in, and copies of it
+    /// that are there while others are looked at.
+    pub(crate) fn memory(&self) -> usize {
+        let texts = [&self.file, &self.name, &self.page].map(String::len);
+        1_000 + 4 * (path_memory(&self.path) + texts.iter().sum::<usize>())
+    }
+}
+
+/// How much memory the steps of a path take.
+pub(crate) fn path_memory(path: &InstancePath) -> usize {
+    size_of_val(path.0.as_slice())
+}
+
 /// Removes a leading nil UUID, which stands for KiCad's virtual root above the top-level sheets
 /// (KiCad's `SCHEMATIC::NormalizeInstancePath`).
 pub fn strip_virtual_root(path: &InstancePath) -> &[Uuid] {

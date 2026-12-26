@@ -5,12 +5,15 @@ use {
         DrawItem,
         escape::{escape_filter, unescape},
     },
-    kanga_kicad_common::{EmbeddedFiles, Property, SchCoord},
+    kanga_kicad_common::{EmbeddedFiles, FieldNames, Property, SchCoord},
     kanga_kicad_sexpr::{
         Atom, AtomKind, Context, DecodeError, EncodeError, Entry, FileFormat, FromSexpr, List,
         ListDecoder, ToSexpr, Value, pair,
     },
-    std::{borrow::Cow, collections::BTreeSet},
+    std::{
+        borrow::Cow,
+        collections::{BTreeSet, HashMap, hash_map},
+    },
 };
 
 /// Before this version, a symbol's body styles were not declared; De Morgan was inferred from
@@ -23,9 +26,6 @@ pub const MANDATORY_FIELDS: [&str; 5] =
 
 /// Whether each mandatory field is visible when KiCad creates it.
 const MANDATORY_FIELD_VISIBLE: [bool; 5] = [true, true, false, false, false];
-
-/// How many numbered renames KiCad tries for a duplicate user field name.
-const DUPLICATE_RENAME_ATTEMPTS: usize = 9;
 
 /// Which kind of power symbol a symbol is.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -325,7 +325,8 @@ impl FromSexpr for Symbol {
         let ctx = &ctx.with_format(FileFormat::SymbolLibrary);
         let mut d = ListDecoder::new(value, "symbol")?;
         let mut symbol = Self::new(unescape_slash(d.next(ctx)?));
-        let mut fields = FieldCollector::default();
+        let mut fields = FieldCollector::new();
+        let mut first_unit = None;
 
         for child in d.children() {
             let child = child?;
@@ -359,10 +360,17 @@ impl FromSexpr for Symbol {
                 head if DrawItem::HEADS.contains(&head) => {
                     let item = child.decode(ctx)?;
 
-                    match symbol.units.iter_mut().find(|u| u.unit == 1 && u.body_style == 1) {
-                        Some(unit) => unit.items.push(item),
-                        None => symbol.units.push(Unit { items: vec![item], ..Unit::new(1, 1) }),
-                    }
+                    // Units are only ever added at the end, so the first one stays the first.
+                    let is_first = |u: &Unit| u.unit == 1 && u.body_style == 1;
+                    let index = first_unit
+                        .or_else(|| symbol.units.iter().position(is_first))
+                        .unwrap_or_else(|| {
+                            symbol.units.push(Unit::new(1, 1));
+                            symbol.units.len() - 1
+                        });
+
+                    first_unit = Some(index);
+                    symbol.units[index].items.push(item);
                 }
 
                 _ => return Err(child.unexpected()),
@@ -389,16 +397,27 @@ impl FromSexpr for Symbol {
 
 /// Sorts properties into KiCad's model: mandatory fields (in a fixed order, with canonical
 /// names), special `ki_*` keys, then user fields with duplicates renamed.
-#[derive(Default)]
 struct FieldCollector {
     mandatory: [Option<Property>; 5],
     user: Vec<Property>,
+    names: FieldNames,
     keywords: Option<String>,
     footprint_filters: Option<Vec<String>>,
     locked: bool,
 }
 
 impl FieldCollector {
+    fn new() -> Self {
+        Self {
+            mandatory: Default::default(),
+            user: Vec::new(),
+            names: FieldNames::new(MANDATORY_FIELDS),
+            keywords: None,
+            footprint_filters: None,
+            locked: false,
+        }
+    }
+
     fn add(&mut self, mut property: Property) {
         if let Some(index) =
             MANDATORY_FIELDS.iter().position(|name| name.eq_ignore_ascii_case(&property.name))
@@ -430,27 +449,12 @@ impl FieldCollector {
             }
 
             _ => {
-                // KiCad renames a duplicate to `name_1` through `name_9`, and drops it if those
-                // are all taken.
-                if self.name_taken(&property.name) {
-                    let base = property.name.clone();
-                    let renamed = (1..=DUPLICATE_RENAME_ATTEMPTS)
-                        .map(|n| format!("{base}_{n}"))
-                        .find(|name| !self.name_taken(name));
-
-                    match renamed {
-                        Some(name) => property.name = name,
-                        None => return,
-                    }
+                if let Some(name) = self.names.take(property.name) {
+                    property.name = name;
+                    self.user.push(property);
                 }
-
-                self.user.push(property);
             }
         }
-    }
-
-    fn name_taken(&self, name: &str) -> bool {
-        MANDATORY_FIELDS.contains(&name) || self.user.iter().any(|p| p.name == name)
     }
 
     fn finish(self, symbol: &mut Symbol) {
@@ -574,6 +578,7 @@ fn decode_footprints(
 
 fn decode_pin_maps(mut d: ListDecoder<'_>, ctx: &Context) -> Result<Vec<PinMap>, DecodeError> {
     let mut maps: Vec<PinMap> = Vec::new();
+    let mut by_name: HashMap<String, usize> = HashMap::new();
 
     for child in d.children() {
         let mut child = child?;
@@ -583,6 +588,7 @@ fn decode_pin_maps(mut d: ListDecoder<'_>, ctx: &Context) -> Result<Vec<PinMap>,
         }
 
         let mut map = PinMap { name: child.next(ctx)?, entries: Vec::new() };
+        let mut by_pin: HashMap<String, usize> = HashMap::new();
 
         for entry in child.children() {
             let mut entry = entry?;
@@ -594,13 +600,24 @@ fn decode_pin_maps(mut d: ListDecoder<'_>, ctx: &Context) -> Result<Vec<PinMap>,
             let pin = entry.next(ctx)?;
             let pad = entry.next(ctx)?;
             entry.finish()?;
-            map.set_entry(pin, pad);
+
+            // As `PinMap::set_entry` does, but without going through all entries for each.
+            match by_pin.entry(pin) {
+                hash_map::Entry::Occupied(known) => map.entries[*known.get()].1 = pad,
+                hash_map::Entry::Vacant(new) => {
+                    map.entries.push((new.key().clone(), pad));
+                    new.insert(map.entries.len() - 1);
+                }
+            }
         }
 
         // A map with a name already seen replaces the earlier one in place.
-        match maps.iter_mut().find(|m| m.name == map.name) {
-            Some(existing) => *existing = map,
-            None => maps.push(map),
+        match by_name.get(&map.name) {
+            Some(&index) => maps[index] = map,
+            None => {
+                by_name.insert(map.name.clone(), maps.len());
+                maps.push(map);
+            }
         }
     }
 
@@ -657,9 +674,11 @@ fn decode_unit(
         .strip_prefix(prefix)
         .and_then(|rest| rest.get(rest.chars().next().map_or(0, char::len_utf8)..))
         .ok_or_else(|| invalid("name prefix"))?;
-    let parts: Vec<&str> = suffix.split('_').filter(|part| !part.is_empty()).collect();
-
-    let [unit, body_style] = parts[..] else { return Err(invalid("name suffix")) };
+    // Not all are collected, as there can be any number of them.
+    let mut parts = suffix.split('_').filter(|part| !part.is_empty());
+    let (Some(unit), Some(body_style), None) = (parts.next(), parts.next(), parts.next()) else {
+        return Err(invalid("name suffix"));
+    };
     let unit = unit.trim_start().parse().map_err(|_| invalid("number"))?;
     let body_style = body_style.trim_start().parse().map_err(|_| invalid("body style number"))?;
 

@@ -13,6 +13,10 @@
 //!
 //! Projects can come from strangers. [`Limits`] keep them from using too much memory. Viewers
 //! cannot either: what is sent to many is shared, and connections that do not accept it are closed.
+//!
+//! There is no limit on the time that it takes to load a project. Usually, that only depends on its
+//! size, but strangers can make projects that take much longer, and others have to wait for them
+//! ([`Limits::loading_projects`]).
 
 mod api;
 mod connection;
@@ -23,7 +27,7 @@ mod load;
 mod open;
 
 use {
-    crate::{connection::Listener, listing::Listing, open::Projects},
+    crate::{connection::serve_connections, listing::Listing, open::Projects},
     axum::{
         Router,
         http::{HeaderName, HeaderValue, header},
@@ -32,7 +36,7 @@ use {
     },
     kanga_kicad_project::DesignLimits,
     kanga_storage::Storage,
-    std::{io, sync::Arc, time::Duration},
+    std::{sync::Arc, time::Duration},
     tokio::{net::TcpListener, sync::Semaphore},
     tower_http::{compression::CompressionLayer, set_header::SetResponseHeaderLayer},
 };
@@ -130,17 +134,16 @@ struct Server {
     viewers: Arc<Semaphore>,
 }
 
-/// Serves the projects in `storage` to all who connect.
+/// Serves the projects in `storage` to all who connect, for as long as this is polled.
 ///
-/// A connection is closed when nothing was sent on it either way for five minutes, or when the other
-/// side accepts less than 64 KiB in a minute although there is more.
-pub async fn serve(
-    listener: TcpListener,
-    storage: Arc<dyn Storage>,
-    options: ServerOptions,
-) -> io::Result<()> {
-    let listener = Listener::new(listener, options.limits.connections);
-    axum::serve(listener, router(storage, options)).await
+/// A connection is closed when
+///
+/// - the headers of the next request do not arrive within 30 seconds,
+/// - nothing was sent on it either way for five minutes, or
+/// - the other side accepts less than 64 KiB in a minute although there is more.
+pub async fn serve(listener: TcpListener, storage: Arc<dyn Storage>, options: ServerOptions) {
+    let connections = options.limits.connections;
+    serve_connections(listener, connections, router(storage, options)).await;
 }
 
 /// What [`serve`] answers requests with. It has to run in a Tokio runtime with a clock. This does

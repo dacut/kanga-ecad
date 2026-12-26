@@ -8,11 +8,40 @@ use {
     kanga_kicad_sexpr::{
         Context, DecodeError, EncodeError, FileFormat, FromSexpr, List, ListDecoder, ToSexpr, Value,
     },
-    std::collections::BTreeMap,
+    std::collections::{BTreeMap, HashSet},
 };
 
 /// Before this version, a property value of `~` meant empty.
 const TILDE_NOT_EMPTY_VERSION: u32 = 20250318;
+
+/// How many numbered names KiCad tries for a field whose name is taken.
+const RENAME_ATTEMPTS: usize = 9;
+
+/// The names of a symbol's fields so far, to give each a name of its own as KiCad does when it
+/// reads them.
+#[derive(Clone, Debug, Default)]
+pub struct FieldNames(HashSet<String>);
+
+impl FieldNames {
+    /// Starts with `names`, which are taken.
+    pub fn new<'a>(names: impl IntoIterator<Item = &'a str>) -> Self {
+        Self(names.into_iter().map(str::to_owned).collect())
+    }
+
+    /// Takes `name`, or the first of `name_1` through `name_9` that is free if it is taken. Returns
+    /// the name, or `None` if there is none left, in which case KiCad drops the field.
+    pub fn take(&mut self, name: String) -> Option<String> {
+        let name = if self.0.contains(&name) {
+            let mut others = (1..=RENAME_ATTEMPTS).map(|n| format!("{name}_{n}"));
+            others.find(|other| !self.0.contains(other))?
+        } else {
+            name
+        };
+
+        self.0.insert(name.clone());
+        Some(name)
+    }
+}
 
 /// A named text value attached to a symbol, sheet, or label, such as `Reference` or `Value`:
 ///
@@ -245,6 +274,22 @@ mod tests {
 
     fn decode(src: &str, ctx: &Context) -> Property {
         Property::from_sexpr(&parse(src).unwrap(), ctx).unwrap()
+    }
+
+    #[test]
+    fn field_names() {
+        let mut names = FieldNames::new(["Value"]);
+        let mut take = |name: &str| names.take(name.to_owned());
+        assert_eq!(take("a").as_deref(), Some("a"));
+        assert_eq!(take("a_2").as_deref(), Some("a_2"));
+        // The name that is taken already is skipped.
+        for number in [1, 3, 4, 5, 6, 7, 8, 9] {
+            assert_eq!(take("a"), Some(format!("a_{number}")));
+        }
+        assert_eq!(take("a"), None);
+        assert_eq!(take("a_1").as_deref(), Some("a_1_1"));
+        assert_eq!(take("Value").as_deref(), Some("Value_1"));
+        assert_eq!(take("value").as_deref(), Some("value"));
     }
 
     #[test]

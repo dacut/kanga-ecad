@@ -18,7 +18,7 @@ use {
     serde::de::DeserializeOwned,
     std::{
         sync::{
-            Arc,
+            Arc, Mutex,
             atomic::{AtomicBool, AtomicUsize, Ordering},
         },
         time::Duration,
@@ -26,7 +26,7 @@ use {
     tokio::{
         io::{AsyncReadExt as _, AsyncWriteExt as _},
         net::{TcpListener, TcpStream},
-        time::{sleep, timeout},
+        time::{Instant, sleep, timeout},
     },
     tokio_tungstenite::{
         MaybeTlsStream, WebSocketStream, connect_async,
@@ -436,8 +436,8 @@ async fn following_the_newest_revision() {
     assert!(receive_project(&server, &mut socket).await.error.is_some());
 }
 
-/// A storage that can be gone, with a file that cannot be read, one that takes long, and a root
-/// schematic that somebody may be writing.
+/// A storage that can be gone, with a file that cannot be read, one that takes long, and one that
+/// somebody may be writing.
 #[derive(Default)]
 struct BadStorage {
     storage: Arc<MemoryStorage>,
@@ -448,8 +448,8 @@ struct BadStorage {
     slow: &'static str,
     is_blocked: AtomicBool,
 
-    /// Whether the root schematic is different, and incomplete, each time somebody looks at it.
-    is_writing: AtomicBool,
+    /// This is different, and incomplete, each time somebody looks at it.
+    written: Mutex<&'static str>,
     reads: AtomicUsize,
     searches: AtomicUsize,
 }
@@ -493,8 +493,8 @@ impl Storage for BadStorage {
     fn version<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<Option<Version>, FileError>> {
         Box::pin(async move {
             self.check()?;
-            if path == ROOT && self.is_writing.load(Ordering::Relaxed) {
-                self.storage.insert(ROOT, "(");
+            if path == *self.written.lock().unwrap() {
+                self.storage.insert(path, "(");
             }
             self.storage.version(path).await
         })
@@ -549,17 +549,54 @@ async fn files_that_change_while_waiting() {
     ends[0] = 20;
     storage.storage.insert(ROOT, schematic(&ends));
     sleep(interval * 20).await;
-    storage.is_writing.store(true, Ordering::Relaxed);
+    *storage.written.lock().unwrap() = ROOT;
     storage.is_blocked.store(false, Ordering::Relaxed);
     slow.await.unwrap();
     sleep(interval * 20).await;
 
     ends[0] = 30;
-    storage.is_writing.store(false, Ordering::Relaxed);
+    *storage.written.lock().unwrap() = "";
     storage.storage.insert(ROOT, schematic(&ends));
     // There was no error, which would come first.
     assert_eq!(receive_update(&mut socket, &mut scene).await, 2);
     assert_eq!(scene, get_scene(&server).await.0);
+}
+
+/// A new file of the project is left alone as well until it is written.
+#[tokio::test]
+async fn new_files() {
+    const CHILD: &str = "demo/child.kicad_sch";
+
+    let storage = storage();
+    storage.insert(CHILD, "(");
+    let storage =
+        Arc::new(BadStorage { storage, written: Mutex::new(CHILD), ..BadStorage::default() });
+    let server = router(storage.clone(), options());
+    let mut socket = connect(&listen(server.clone()).await, None).await.unwrap();
+    assert_eq!(receive_project(&server, &mut socket).await.sheets.len(), 1);
+
+    let reads = || storage.reads.load(Ordering::Relaxed);
+    let before = reads();
+    let sheet = r#"(sheet (at 10 10) (size 20 20) (uuid "00000000-0000-0000-0000-000000000002")
+        (property "Sheetname" "Child") (property "Sheetfile" "child.kicad_sch"))"#;
+    let pages = "(sheet_instances";
+    let root = schematic(&[10; WIRES]).replace(pages, &format!("{sheet} {pages}"));
+    storage.storage.insert(ROOT, root);
+    let wait = async {
+        while reads() < before + 3 {
+            sleep(options().poll_interval).await;
+        }
+    };
+    timeout(LONG, wait).await.unwrap();
+    sleep(options().poll_interval * 20).await;
+    *storage.written.lock().unwrap() = "";
+    let child = schematic(&[10]).replace("000000000001", "000000000003");
+    storage.storage.insert(CHILD, child);
+
+    // Nobody saw what was there before.
+    let project = receive_project(&server, &mut socket).await;
+    assert_eq!((project.sheets.len(), project.position.revision), (2, 2));
+    assert!(project.error.is_none() && project.problems.is_empty(), "{project:?}");
 }
 
 /// A file that cannot be read is not tried again until it changes.
@@ -647,6 +684,36 @@ async fn connection_limit() {
     assert!(read.await.is_err());
     drop(first);
     assert!(timeout(LONG, second.read(&mut buffer)).await.unwrap().unwrap() > 0);
+}
+
+/// Sending a request very slowly does not keep a connection open, and neither does sending none
+/// after the first. Time only passes here when there is nothing else to do.
+#[tokio::test(start_paused = true)]
+async fn slow_requests() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(serve(listener, storage(), options()));
+
+    let request = "GET /api/session HTTP/1.1\r\nhost: localhost\r\n\r\n";
+    for (start, rest) in [("GET / HTTP/1.1\r\n", "a: b\r\n"), (request, "")] {
+        let (mut reader, mut writer) = TcpStream::connect(address).await.unwrap().into_split();
+        writer.write_all(start.as_bytes()).await.unwrap();
+        let start = Instant::now();
+        let slow = tokio::spawn(async move {
+            loop {
+                sleep(Duration::from_secs(5)).await;
+                if writer.write_all(rest.as_bytes()).await.is_err() {
+                    return;
+                }
+            }
+        });
+        let mut buffer = Vec::new();
+        // This can also fail, depending on what the server did not read.
+        let _ = timeout(LONG * 10, reader.read_to_end(&mut buffer)).await.unwrap();
+        let time = start.elapsed().as_secs();
+        assert!((30..45).contains(&time), "{time}");
+        slow.abort();
+    }
 }
 
 /// A viewer that does not answer is given up, even if there is something to send to it all the

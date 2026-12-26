@@ -138,11 +138,12 @@ impl Entry {
         let shared = self.shared.clone();
         let turn = shared.loading.acquire().await;
         let (mut files, loaded) = self.load().await;
-        drop(turn);
         let first = match loaded {
             Ok(loaded) => first_revision(loaded).await,
             Err(error) => Err(error),
         };
+        // That takes time and memory as well.
+        drop(turn);
         // The files that were read are those of the last revision without an error.
         let (mut latest, mut read) = match first {
             Ok((latest, read)) => (Arc::new(latest), read),
@@ -189,10 +190,16 @@ impl Entry {
                         changed = Some(later);
                         continue;
                     }
-                    changed = None;
-                    let (now, loaded) = self.load().await;
-                    files = now;
+                    let loaded;
+                    (files, loaded) = self.load().await;
                     try_again = loaded.as_ref().is_err_and(ApiError::is_temporary);
+                    // The project can have files now that it did not have before, which others may
+                    // still be writing. This is loaded again once all are as they were read.
+                    if !try_again && !files.are_among(&now) {
+                        (changed, try_again) = (Some(files.clone()), true);
+                        continue;
+                    }
+                    changed = None;
                     let view = loaded.and_then(|loaded| check(loaded, &mut read));
                     next_revision(latest.clone(), view).await
                 }

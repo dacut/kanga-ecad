@@ -25,6 +25,11 @@ impl Files {
         }
         Ok(Self(files))
     }
+
+    /// Whether these are the same in `others`, which can have more.
+    pub(crate) fn are_among(&self, others: &Self) -> bool {
+        self.0.iter().all(|(path, file)| others.0.get(path) == Some(file))
+    }
 }
 
 /// What a file is like now (see [`Files`]). It is an error if that cannot be told.
@@ -145,6 +150,6 @@ pub(crate) async fn compute<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, ApiError> {
     spawn_blocking(work).await.map_err(|_| {
-        ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "the server failed to load the project")
+        ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "the server failed to do this")
     })
 }

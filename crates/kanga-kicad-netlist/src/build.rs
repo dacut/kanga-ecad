@@ -294,8 +294,9 @@ fn component(
             .symbol
             .properties
             .iter()
-            .filter(|p| !is_mandatory(&p.name) && !p.private)
-            .map(|p| (p.name.clone(), shown(primary, &p.name)))
+            .enumerate()
+            .filter(|(_, p)| !is_mandatory(&p.name) && !p.private)
+            .map(|(at, p)| (p.name.clone(), design.shown_field_at(primary, at).unwrap_or_default()))
             .collect();
 
         (
@@ -382,6 +383,7 @@ fn unit_fields(
     let reference = design.symbols[primary].reference.to_lowercase();
     let mut mandatory: [Option<(Rank, String)>; 4] = Default::default();
     let mut fields: Vec<(String, String, (bool, Rank))> = Vec::new();
+    let mut by_name: HashMap<&str, usize> = HashMap::new();
 
     for (index, use_) in design.symbols.iter().enumerate() {
         if use_.reference.to_lowercase() != reference {
@@ -400,21 +402,24 @@ fn unit_fields(
             }
         }
 
-        for property in &use_.symbol.properties {
+        for (at, property) in use_.symbol.properties.iter().enumerate() {
             if is_mandatory(&property.name) || property.private {
                 continue;
             }
 
-            let text = design.shown_field(index, &property.name).unwrap_or_default();
+            let text = design.shown_field_at(index, at).unwrap_or_default();
             let field_rank = (text.is_empty(), rank);
 
-            match fields.iter_mut().find(|(name, _, _)| *name == property.name) {
+            match by_name.get(property.name.as_str()).map(|&known| &mut fields[known]) {
                 Some(field) if field_rank < field.2 => {
                     field.1 = text;
                     field.2 = field_rank;
                 }
                 Some(_) => {}
-                None => fields.push((property.name.clone(), text, field_rank)),
+                None => {
+                    by_name.insert(&property.name, fields.len());
+                    fields.push((property.name.clone(), text, field_rank));
+                }
             }
         }
     }
@@ -432,10 +437,11 @@ fn properties(design: &Design<'_>, index: usize) -> Vec<Property> {
         .symbol
         .properties
         .iter()
-        .filter(|p| !is_mandatory(&p.name) && !p.private)
-        .map(|p| Property {
+        .enumerate()
+        .filter(|(_, p)| !is_mandatory(&p.name) && !p.private)
+        .map(|(at, p)| Property {
             name: p.name.clone(),
-            value: Some(design.shown_field(index, &p.name).unwrap_or_default()),
+            value: Some(design.shown_field_at(index, at).unwrap_or_default()),
         })
         .collect();
 

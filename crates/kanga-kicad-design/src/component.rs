@@ -114,6 +114,7 @@ fn merge_fields(symbols: &[DesignSymbol<'_>], units: &[usize]) -> Component {
 
     let mut mandatory: [Option<Rank>; 4] = [None; 4];
     let mut ranks: Vec<(bool, Rank)> = Vec::new();
+    let mut by_name: HashMap<&str, usize> = HashMap::new();
 
     for &index in units {
         let symbol = &symbols[index];
@@ -140,13 +141,14 @@ fn merge_fields(symbols: &[DesignSymbol<'_>], units: &[usize]) -> Component {
             // An empty value ranks after any text, so it never hides another unit's.
             let field_rank = (field.value.is_empty(), rank);
 
-            match component.fields.iter().position(|f| f.name == field.name) {
+            match by_name.get(field.name.as_str()).copied() {
                 Some(at) if field_rank < ranks[at] => {
                     component.fields[at].value = field.value.clone();
                     ranks[at] = field_rank;
                 }
                 Some(_) => {}
                 None => {
+                    by_name.insert(&field.name, ranks.len());
                     component.fields.push(field.clone());
                     ranks.push(field_rank);
                 }

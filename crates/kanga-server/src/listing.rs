@@ -1,7 +1,7 @@
 //! Looking for projects.
 
 use {
-    crate::{api::project_entries, error::ApiError},
+    crate::{api::project_entries, error::ApiError, load::compute},
     axum::{body::Bytes, http::StatusCode},
     kanga_storage::Storage,
     std::sync::Arc,
@@ -14,6 +14,13 @@ use {
 pub(crate) struct Listing {
     storage: Arc<dyn Storage>,
     last: Arc<Mutex<Option<Found>>>,
+}
+
+/// The [entries](project_entries) of projects, or `known` if they are the same. Those who are slow
+/// to accept them then share one copy, however often they ask.
+fn entries(paths: Vec<String>, known: Option<Bytes>) -> Bytes {
+    let entries = project_entries(paths);
+    known.filter(|known| *known == entries).unwrap_or(entries)
 }
 
 struct Found {
@@ -42,7 +49,11 @@ impl Listing {
         // to stop, and others would then start while it is still at it.
         let search = tokio::spawn(async move {
             let started = Instant::now();
-            let projects = storage.projects().await.map(project_entries).map_err(ApiError::from);
+            let known = last.take().and_then(|found| found.projects.ok());
+            let projects = match storage.projects().await {
+                Ok(paths) => compute(move || entries(paths, known)).await,
+                Err(error) => Err(error.into()),
+            };
             *last = Some(Found { started, projects: projects.clone() });
             projects
         });
@@ -50,5 +61,20 @@ impl Listing {
             let message = "the server failed to look for projects";
             Err(ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_same_entries() {
+        let find = |path: &str, known| entries(vec![path.to_owned()], known);
+        let first = find("a.kicad_pro", None);
+        let same = find("a.kicad_pro", Some(first.clone()));
+        assert_eq!(same.as_ptr(), first.as_ptr());
+        let other = find("b.kicad_pro", Some(first.clone()));
+        assert!(other != first && other == find("b.kicad_pro", None));
     }
 }

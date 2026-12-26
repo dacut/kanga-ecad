@@ -5,6 +5,14 @@ use kanga_kicad_sexpr::Value;
 /// The most that an atom takes. Some are kept as they were read, or in lists of their own.
 const ATOM: u64 = 72;
 
+/// The most that a step takes in the path of a sheet or symbol, which starts with a `/`: its UUID,
+/// in a list that is growing.
+const STEP: u64 = 48;
+
+/// The most that a filter for footprints takes besides its text. A field has any number of them,
+/// with spaces in between.
+const FILTER: u64 = 80;
+
 /// The most that a list takes, besides what is in it: a pin, a field, a point, and so on.
 const LIST: u64 = 400;
 
@@ -26,7 +34,22 @@ pub(crate) fn schematic_memory(value: &Value) -> u64 {
 fn value_memory(value: &Value) -> u64 {
     match value {
         // Twice for texts that end up in a list that is growing.
-        Value::Atom(atom) => ATOM + 2 * atom.text().len() as u64,
-        Value::List(list) => LIST + list.items.iter().map(value_memory).sum::<u64>(),
+        Value::Atom(atom) => {
+            ATOM + 2 * atom.text().len() as u64 + STEP * count(atom.text(), |byte| byte == b'/')
+        }
+        Value::List(list) => {
+            let filters = match &list.items[..] {
+                [_, name, value, ..] if name.as_string() == Some("ki_fp_filters") => {
+                    count(value.as_string().unwrap_or_default(), |byte| byte.is_ascii_whitespace())
+                }
+                _ => 0,
+            };
+            LIST + FILTER * filters + list.items.iter().map(value_memory).sum::<u64>()
+        }
     }
+}
+
+/// How many bytes of `text` are such.
+fn count(text: &str, is_such: impl Fn(u8) -> bool) -> u64 {
+    text.bytes().filter(|&byte| is_such(byte)).count() as u64
 }

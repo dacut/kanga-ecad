@@ -9,7 +9,7 @@ use {
         symbol::{field_text, symbol_attributes, unit_name, variant_lib_symbol},
         text::{TextBudget, expand_text_vars, finalize, resolve_text_vars},
     },
-    kanga_kicad_common::{Budget, Loan, OverBudget, TitleBlock, Uuid},
+    kanga_kicad_common::{Budget, Loan, OverBudget, Property, TitleBlock, Uuid},
     kanga_kicad_schematic::{
         PlacedPin, SHEET_FILE_FIELD, SHEET_NAME_FIELD, SHEET_REF_SUFFIX_FIELD, Variant,
     },
@@ -92,6 +92,14 @@ impl<'a> DesignText<'a> {
     pub fn shown_field(&self, symbol: usize, name: &str) -> Option<String> {
         let use_ = self.design.symbols.get(symbol)?;
         let index = use_.symbol.properties.iter().position(|p| p.name == name)?;
+        self.shown_field_at(symbol, index)
+    }
+
+    /// Like [`shown_field`](Self::shown_field), for the field at `index` in the symbol's
+    /// [properties](kanga_kicad_schematic::PlacedSymbol::properties). Use this to go through all of
+    /// them.
+    pub fn shown_field_at(&self, symbol: usize, index: usize) -> Option<String> {
+        self.design.symbols.get(symbol)?.symbol.properties.get(index)?;
         let run = self.run();
         let variant = self.design.variant();
         Some(self.finish(self.design.symbol_field_shown(&run, symbol, index, variant, 0)))
@@ -142,10 +150,20 @@ impl<'a> DesignText<'a> {
     /// The text of the field `name` of the sheet use's box as KiCad shows it, with text variables
     /// resolved. Empty for a top-level sheet, which has no box, and for fields it does not have.
     pub fn shown_sheet_field(&self, sheet: usize, name: &str) -> String {
-        if sheet >= self.design.sheets.len() {
-            return String::new();
-        }
-        self.finish(self.design.sheet_field_shown(&self.run(), sheet, name, 0))
+        let property = self.design.sheet_field(sheet, name);
+        property.map_or_else(String::new, |property| self.finish_sheet_field(sheet, property))
+    }
+
+    /// Like [`shown_sheet_field`](Self::shown_sheet_field), for the field at `index` in the box's
+    /// [properties](kanga_kicad_schematic::Sheet::properties). Use this to go through all of them.
+    pub fn shown_sheet_field_at(&self, sheet: usize, index: usize) -> String {
+        let box_ = self.design.sheets.get(sheet).and_then(|use_| use_.sheet);
+        let property = box_.and_then(|box_| box_.properties.get(index));
+        property.map_or_else(String::new, |property| self.finish_sheet_field(sheet, property))
+    }
+
+    fn finish_sheet_field(&self, sheet: usize, property: &Property) -> String {
+        self.finish(self.design.sheet_field_shown(&self.run(), sheet, property, 0))
     }
 
     /// Text as it is shown, or nothing if there is not enough memory for it. Whoever gets it keeps
@@ -182,6 +200,12 @@ impl Design<'_> {
     /// [budget](Self::budget).
     pub fn shown_field(&self, symbol: usize, name: &str) -> Option<String> {
         self.text_for_files(&Budget::unlimited()).shown_field(symbol, name)
+    }
+
+    /// [`DesignText::shown_field_at`] without the design's nets, and without counting toward its
+    /// [budget](Self::budget).
+    pub fn shown_field_at(&self, symbol: usize, index: usize) -> Option<String> {
+        self.text_for_files(&Budget::unlimited()).shown_field_at(symbol, index)
     }
 
     /// [`DesignText::resolve_symbol_text`] without the design's nets, and without counting toward
@@ -659,7 +683,7 @@ impl Design<'_> {
                     };
 
                     if token == name {
-                        return Some(self.sheet_field_shown(run, sheet, &property.name, depth + 1));
+                        return Some(self.sheet_field_shown(run, sheet, property, depth + 1));
                     }
                 }
             }
@@ -699,19 +723,21 @@ impl Design<'_> {
         }
     }
 
+    /// The field `name` of a sheet's box, if it has one.
+    fn sheet_field(&self, sheet: usize, name: &str) -> Option<&Property> {
+        self.sheets.get(sheet)?.sheet?.properties.iter().find(|p| p.name == name)
+    }
+
     /// A sheet box's field, resolved (KiCad's `SCH_FIELD::GetShownText` on a sheet).
     fn sheet_field_shown<'r>(
         &'r self,
         run: &Run<'r>,
         sheet: usize,
-        name: &str,
+        property: &'r Property,
         depth: usize,
     ) -> Cow<'r, str> {
         let use_ = &self.sheets[sheet];
-        let Some(property) = use_.sheet.and_then(|b| b.properties.iter().find(|p| p.name == name))
-        else {
-            return "".into();
-        };
+        let name = property.name.as_str();
 
         // The variant's text is used as written; the field's own is unescaped.
         let overridden = (name != SHEET_REF_SUFFIX_FIELD)
@@ -748,7 +774,10 @@ impl Design<'_> {
                 // KiCad shows the name (`FOR_GUI`), removing escapes, so an escaped reference in a
                 // sheet name is expanded by the next pass over the text using the path.
                 let budget = run.budget.all();
-                let name = self.sheet_field_shown(run, index, SHEET_NAME_FIELD, depth);
+                let name = match self.sheet_field(index, SHEET_NAME_FIELD) {
+                    Some(property) => self.sheet_field_shown(run, index, property, depth),
+                    None => "".into(),
+                };
                 let name = finalize(name, budget);
                 // These are kept until all are known.
                 if budget.spend(name.len()).is_err() {

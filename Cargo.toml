@@ -58,6 +58,8 @@ axum = { version = "0.8.9", default-features = false, features = [
 base64 = { version = "0.22.1", default-features = false, features = ["std"] }
 futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
 getrandom = "0.4.3"
+hyper = { version = "1.12.0", default-features = false, features = ["http1", "server"] }
+hyper-util = { version = "0.1.22", default-features = false, features = ["service", "tokio"] }
 regex = { version = "1.13.2", default-features = false, features = ["std", "unicode"] }
 regex-automata = { version = "0.4.19", default-features = false, features = ["meta", "std", "unicode"] }
 serde = { version = "1.0.228", default-features = false, features = ["std", "derive"] }

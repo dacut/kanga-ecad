@@ -495,7 +495,9 @@ fn build_islands(items: &[ItemFact], budget: &Budget) -> Vec<Island> {
     }
 
     // Segments, by their leftmost x, to find the points inside them. Points are visited from left
-    // to right; segments are active from their leftmost x to their rightmost.
+    // to right; segments are active from their leftmost x to their rightmost. Most are horizontal
+    // or vertical, and sheets can have many long ones: horizontal ones are found by their y, and
+    // vertical ones are not active for long.
     let mut segments: Vec<(i64, i64, usize)> = items
         .iter()
         .enumerate()
@@ -508,19 +510,39 @@ fn build_islands(items: &[ItemFact], budget: &Budget) -> Vec<Island> {
 
     let mut sets = UnionFind::new(items.len());
     let (mut next, mut active): (usize, Vec<(i64, usize)>) = (0, Vec::new());
+    let mut horizontal: BTreeMap<(i64, usize), i64> = BTreeMap::new();
+    let mut nearby: Vec<(i64, usize)> = Vec::new();
 
     for (&position, ports) in &mut points {
         while let Some(&(min_x, max_x, index)) = segments.get(next)
             && min_x <= position.0
         {
-            active.push((max_x, index));
+            match items[index].segment {
+                Some((a, b)) if a.1 == b.1 => _ = horizontal.insert((a.1, index), max_x),
+                _ => active.push((max_x, index)),
+            }
+
             next += 1;
         }
 
         active.retain(|(max_x, _)| *max_x >= position.0);
         let before = ports.len();
 
-        for &(_, index) in &active {
+        // Those that have ended are removed when they are found.
+        nearby.clear();
+        let rows = (position.1 - 2, 0)..=(position.1 + 2, usize::MAX);
+        nearby.extend(horizontal.range(rows).map(|(&(y, index), _)| (y, index)));
+        nearby.retain(|key| {
+            let has_ended = horizontal[key] < position.0;
+
+            if has_ended {
+                horizontal.remove(key);
+            }
+
+            !has_ended
+        });
+
+        for &(_, index) in active.iter().chain(&nearby) {
             let Some((a, b)) = items[index].segment else { continue };
 
             if position != a && position != b && on_segment(a, b, position) {

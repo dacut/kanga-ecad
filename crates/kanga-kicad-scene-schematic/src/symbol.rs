@@ -119,7 +119,7 @@ impl Drawing<'_> {
             if field.hidden && !self.options.hidden_fields {
                 continue;
             }
-            let text = self.text().shown_field(index, &field.name).unwrap_or_default();
+            let text = self.text().shown_field_at(index, field_index).unwrap_or_default();
             let text = self.with_name(field, text.into());
             let mut canvas = self.canvas();
             self.symbol_field(&mut canvas, placed, &placement, field, &text);

@@ -51,7 +51,9 @@ moves its drawing; on release it sends one command, such as "move these items by
 
 The cost is a server with state. Open projects live in memory, so they need eviction when idle,
 recovery after a crash, and, with more than one server process, routing to the process that has
-them. A server that opens files from strangers also needs limits on size, memory, and time.
+them. A server that opens files from strangers also needs limits on size, memory, and time. There is
+none on time yet, and a project can be made to take much longer to load than others of its size.
+Before a server is open to strangers, it should load projects in a process that it can stop.
 
 All crates but the server still build for WebAssembly, and CI checks it. That keeps open the option
 of running commands in the browser too, if waiting for the server ever feels slow.

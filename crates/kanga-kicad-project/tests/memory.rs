@@ -44,11 +44,14 @@ fn schematic(symbols: &str, items: &str) -> String {
     )
 }
 
-/// Loads the project within ever higher limits, until one is enough. Gives that limit.
 fn load(what: &str, project_file: &str, schematic: &str) -> u64 {
-    let files: MemoryFiles =
-        [("a.kicad_pro", project_file), ("a.kicad_sch", schematic)].into_iter().collect();
-    let text = project_file.len() + schematic.len();
+    load_files(what, &[("a.kicad_pro", project_file), ("a.kicad_sch", schematic)])
+}
+
+/// Loads the project within ever higher limits, until one is enough. Gives that limit.
+fn load_files(what: &str, files: &[(&str, &str)]) -> u64 {
+    let text = files.iter().map(|(_, text)| text.len()).sum::<usize>();
+    let files: MemoryFiles = files.iter().copied().collect();
     let mut memory = 200_000;
 
     loop {
@@ -125,6 +128,18 @@ fn limited_memory() {
         ("(symbol (lib_id \"a\") ", "(pin \"\")", ")"),
         ("(symbol (lib_id \"a\") (instances (project \"\" ", "(path \"\")", ")))"),
         ("(symbol (lib_id \"a\") (instances ", "(project \"\")", "))"),
+        (
+            "(symbol (lib_id \"a\") (instances (project \"\" ",
+            "(path \"\" (variant (field)))",
+            ")))",
+        ),
+        ("(symbol (lib_id \"a\") (instances (project \"\" (path \"", "/a", "\"))))"),
+        ("(symbol (lib_id \"a\") (instances (project \"\" (path \"", "\\x2fa", "\"))))"),
+        ("(symbol (lib_id \"a\") (pin_map_override ", "(edit \"\" \"\")", "))"),
+        ("(symbol_instances (path \"", "/a", "\"))"),
+        ("(sheet_instances (path \"", "/a", "\"))"),
+        ("(text \"", "a", "\")"),
+        ("(text \"", "a", ""),
         ("(sheet ", "(pin \"\" input)", ")"),
         ("(sheet ", r#"(property "a" "")"#, ")"),
         ("(table (cells ", "(table_cell \"\")", "))"),
@@ -140,9 +155,28 @@ fn limited_memory() {
         ("(symbol \"a\" (symbol \"a_1_1\" ", "(rectangle)", "))"),
         ("(symbol \"a\" (symbol \"a_1_1\" ", "(text \"\")", "))"),
         ("(symbol \"a\" ", r#"(property "a" "")"#, ")"),
+        ("(symbol \"a\" (property \"ki_fp_filters\" \"", "a ", "\"))"),
+        ("(symbol \"a\" (property \"ki_fp_filters\" \"", "a\\t", "\"))"),
+        ("(symbol \"a\" (pin_maps ", "(pin_map \"\")", "))"),
+        ("(symbol \"a\" (pin_maps (pin_map \"\" ", "(entry \"\" \"\")", ")))"),
+        ("(symbol \"a\" (jumper_pin_groups ", "(\"a\")", "))"),
+        ("(symbol \"a\" (symbol \"a", "_a", "\"))"),
     ] {
         load(start, "{}", &schematic(&within(start, text, end), ""));
     }
+
+    let names = |start: &str, name: &dyn Fn(usize) -> String, end: &str| {
+        format!("{start}{}{end}", (0..BYTES / 15).map(name).collect::<String>())
+    };
+    let fields = names("(symbol \"a\" ", &|n| format!(r#"(property "{n}" "")"#), ")");
+    load("fields with names", "{}", &schematic(&fields, ""));
+    let fields = names("(symbol (lib_id \"a\") ", &|n| format!(r#"(property "{n}" "")"#), ")");
+    load("placed fields with names", "{}", &schematic("", &fields));
+    let maps = names("(symbol \"a\" (pin_maps ", &|n| format!(r#"(pin_map "{n}")"#), "))");
+    load("pin maps with names", "{}", &schematic(&maps, ""));
+    let entries =
+        names("(symbol \"a\" (pin_maps (pin_map \"\" ", &|n| format!(r#"(entry "{n}" "")"#), ")))");
+    load("pin map entries with names", "{}", &schematic(&entries, ""));
 
     // Settings of the project, and sheets that it lists.
     let empty = schematic("", "");
@@ -162,6 +196,78 @@ fn limited_memory() {
         load(&json[..20], &format!(r#"{{"schematic": {{"bus_aliases": {json}}}}}"#), &empty);
         load(&json[..20], &format!(r#"{{"schematic": {{"top_level_sheets": {json}}}}}"#), &empty);
     }
+
+    // What is copied to each use of a sheet, or made for each, or said about each.
+    const USES: usize = 300;
+    let some_sheets = |uses: usize, file: &str| -> String {
+        let sheet = |use_: usize| {
+            format!(
+                r#"(sheet (uuid "00000000-0000-0000-0001-{use_:012}")
+                    (property "Sheetname" "") (property "Sheetfile" "{file}"))"#
+            )
+        };
+        (0..uses).map(sheet).collect()
+    };
+    let sheets = |file: &str| some_sheets(USES, file);
+    let root = schematic("", &sheets("b.kicad_sch"));
+    let long = "a".repeat(BYTES);
+    let symbol_uuid = r#"(uuid "00000000-0000-0000-0000-000000000003")"#;
+    for (what, item) in [
+        ("references", format!(r#"(property "Reference" "{long}")"#)),
+        ("instances", format!(r#"(instances (project "" (path "" (reference "{long}"))))"#)),
+        ("variants", {
+            let start = r#"(instances (project "" (path "" "#;
+            let variants = (0..BYTES / 50).map(|n| format!(r#"(variant (name "{n}") (field))"#));
+            format!("{start}{})))", variants.collect::<String>())
+        }),
+    ] {
+        let item = schematic("", &format!(r#"(symbol (lib_id "a") {symbol_uuid} {item})"#));
+        load_files(what, &[("a.kicad_pro", "{}"), ("a.kicad_sch", &root), ("b.kicad_sch", &item)]);
+    }
+    let symbols: String = (0..300)
+        .map(|n| format!(r#"(symbol (lib_id "a") (uuid "00000000-0000-0000-0002-{n:012}"))"#))
+        .collect();
+    for (what, file) in [
+        ("symbols", schematic("", &symbols)),
+        ("invalid", format!("(kicad_sch (version 20261123) (uuid {long}))")),
+        ("invalid number", format!("(kicad_sch (version {long}))")),
+        ("sheets in sheets", schematic("", &some_sheets(10, "c.kicad_sch"))),
+        ("sheets that contain themselves", schematic("", &sheets("b.kicad_sch"))),
+    ] {
+        load_files(what, &[("a.kicad_pro", "{}"), ("a.kicad_sch", &root), ("b.kicad_sch", &file)]);
+    }
+    let variables = format!(r#"{{"text_variables": {{"X": "{}"}}}}"#, "a".repeat(30_000));
+    load("long paths", &variables, &schematic("", &sheets("${X}")));
+
+    // Lists in old roots, for each of the symbols and sheets, and for each sheet with the root.
+    let old = |items: &str, lists: &str| {
+        let text = schematic("", items).replace("20261123", "20220914");
+        text.replace("(sheet_instances", &format!("{lists} (sheet_instances"))
+    };
+    let paths: String = (0..USES)
+        .map(|n| {
+            format!(
+                r#"(path "/00000000-0000-0000-0001-{n:012}/00000000-0000-0000-0000-000000000003"
+                    (reference "{}") (unit 1) (value "b") (footprint "c"))"#,
+                "a".repeat(n)
+            )
+        })
+        .collect();
+    let lists = format!("(symbol_instances {paths})");
+    let root = old(&sheets("b.kicad_sch"), &lists);
+    let symbol = schematic("", &format!(r#"(symbol (lib_id "a") {symbol_uuid})"#));
+    load_files(
+        "old lists",
+        &[("a.kicad_pro", "{}"), ("a.kicad_sch", &root), ("b.kicad_sch", &symbol)],
+    );
+    let roots = |n| {
+        format!(
+            r#"{{"uuid": "00000000-0000-0000-0003-{n:012}", "name": "", "filename": "a.kicad_sch"}}"#
+        )
+    };
+    let roots = (0..100).map(roots).collect::<Vec<_>>().join(",");
+    let project_file = format!(r#"{{"schematic": {{"top_level_sheets": [{roots}]}}}}"#);
+    load("old lists of many roots", &project_file, &old("", &lists));
 
     // What KiCad writes takes much less than any of these.
     let wire = |index: usize| {
