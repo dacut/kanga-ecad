@@ -25,6 +25,7 @@ jobs:
   fmt:
     name: Formatting
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
 
@@ -38,6 +39,7 @@ jobs:
   clippy:
     name: Clippy
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
 
@@ -56,6 +58,7 @@ jobs:
   test:
     name: Tests
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
 
@@ -75,6 +78,7 @@ jobs:
   web:
     name: Web viewer
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
 
@@ -116,6 +120,7 @@ jobs:
   desktop:
     name: Desktop application
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
 
@@ -148,7 +153,8 @@ jobs:
         working-directory: web
 
       # WebKitGTK's driver is not always in the search path.
-      - run: |
+      - timeout-minutes: 3
+        run: |
           WEBKIT_DRIVER="$(dpkg -L webkitgtk-webdriver | grep '/WebKitWebDriver$' | head -n 1)"
           export WEBKIT_DRIVER
           xvfb-run --auto-servernum --server-args="-screen 0 1280x1024x24" npm run test:desktop
@@ -160,6 +166,7 @@ jobs:
   wasm:
     name: WebAssembly
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
 

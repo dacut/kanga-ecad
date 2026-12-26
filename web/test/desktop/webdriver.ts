@@ -19,8 +19,12 @@ export class Application {
     const driver = spawn(driverPath, [`--port=${port}`, "--host=127.0.0.1"], {
       // Tauri only lets itself be driven with this.
       env: { ...process.env, TAURI_WEBVIEW_AUTOMATION: "true" },
-      stdio: ["ignore", "inherit", "inherit"],
+      // WebKit's processes can outlive the driver. With the output of the test, they would keep
+      // whoever reads that waiting, so they get a pipe of their own, and a group to end them all.
+      detached: true,
+      stdio: ["ignore", "ignore", "pipe"],
     });
+    driver.stderr!.on("data", (text) => process.stderr.write(text));
     const failed = new Promise<never>((_, reject) => {
       driver.once("error", reject);
       driver.once("exit", (code) => reject(new Error(`the driver ended with ${code}`)));
@@ -36,7 +40,7 @@ export class Application {
       const { sessionId } = (await Promise.race([failed, created])) as { sessionId: string };
       return new Application(driver, `${address}/session/${sessionId}`);
     } catch (error) {
-      driver.kill();
+      end(driver);
       throw error;
     }
   }
@@ -45,7 +49,7 @@ export class Application {
     try {
       await send("DELETE", this.session);
     } finally {
-      this.driver.kill();
+      end(this.driver);
     }
   }
 
@@ -90,6 +94,19 @@ export class Application {
       ],
     };
     await send("POST", `${this.session}/actions`, { actions: [mouse] });
+  }
+}
+
+/** Ends the driver, and everything it started. */
+function end(driver: ChildProcess) {
+  driver.stderr!.destroy();
+  // It has none if it could not be started.
+  if (driver.pid === undefined) return;
+  try {
+    process.kill(-driver.pid, "SIGKILL");
+  } catch (error) {
+    // All of them may have ended already.
+    if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
   }
 }
 

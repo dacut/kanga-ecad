@@ -173,7 +173,16 @@ This covers projects stored locally. Taking a project from a shared server offli
 local copy, which can be saved back if nobody has changed the project in the meantime. If someone
 has, saving reports a conflict, and merging is manual.
 
-Electron is not supported. If the webview Tauri uses on Linux turns out not to be good enough,
+The page reaches the server through a port that only this computer can reach, since Tauri's
+protocols for pages of its own have no WebSockets. Other programs and users of the computer can
+reach it too, so the application needs a secret that only its page has.
+
+Electron is not supported. A trial, `crates/kanga-desktop`, shows that WebKitGTK, the webview Tauri
+uses on Linux, can draw schematics with WebGL2, follow changes, and be used with the mouse. CI
+checks that on Ubuntu by the colors on the screen. A sheet with 20,000 wires took about 40 ms per
+frame there, without a graphics processor. The trial says nothing about real graphics hardware:
+Tauri [reports](https://tauri.app/develop/debug/linux-graphics/) blank or flickering windows, mostly
+with NVIDIA, which has to be tried on such computers before a release. If that cannot be solved,
 Electron can run the server as a separate process instead.
 
 ## Choices made
@@ -181,7 +190,7 @@ Electron can run the server as a separate process instead.
 - **TypeScript for the UI.** Panels, text entry, accessibility, and embedding are easier there. What
   a design means stays in Rust.
 - **WebGL2, not WebGPU.** WebGPU is reported to be missing from WebKitGTK, which Tauri uses on
-  Linux. Test drawing there early.
+  Linux. WebGL2 works there.
 - **Schematics are edited before boards.** Interactive routing and design rule checks are projects of
   their own.
 - **One server process at first.** It has every open project. Routing between processes waits until
@@ -196,14 +205,15 @@ Electron can run the server as a separate process instead.
    widths, and dashes of net classes, and SVG output compared with `kicad-cli`'s. The frame around
    the page is still missing.
 3. **Viewer.** A read-only server on local disk and the web viewer. The protocol has revision numbers
-   and live changes from the start. Try Tauri on Linux here. *Done:* the server, which has no
-   sign-in yet and so only listens on its own computer unless told otherwise, and the web viewer.
+   and live changes from the start. *Done:* the server, which has no sign-in yet and so only listens
+   on its own computer unless told otherwise, the web viewer, and a trial of Tauri on Linux.
 4. **Footprints and boards** in the viewer.
 5. **Editing.** Commands, the log, undo, saving, and conflicts, for schematics: moving, properties,
    and wires first, then placing symbols from libraries. Tests run several simulated clients with
    interleaved commands, undo, and dropped connections, and check that all end with the same
    document.
 6. **S3.**
-7. **Tauri application,** including tests with no network.
+7. **Tauri application,** with the page built in, a secret for its server, and tests with no network
+   and on real graphics hardware.
 8. **Later:** who is here, shared highlights, comments, board editing, and more than one server
    process.

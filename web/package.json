@@ -13,8 +13,8 @@
     "check": "tsc && prettier --check .",
     "format": "prettier --write .",
     "test": "node --test 'test/*.test.ts'",
-    "test:browser": "node --test 'test/browser/*.test.ts'",
-    "test:desktop": "node --test 'test/desktop/*.test.ts'"
+    "test:browser": "node --test --test-timeout=120000 'test/browser/*.test.ts'",
+    "test:desktop": "node --test --test-timeout=60000 'test/desktop/*.test.ts'"
   },
   "dependencies": {
     "earcut": "3.3.0"
