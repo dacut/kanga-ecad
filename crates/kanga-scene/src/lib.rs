@@ -75,7 +75,7 @@ pub struct Layer {
 }
 
 /// A picture, as the bytes of a file.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, Hash, PartialEq)]
 pub struct Image {
     /// The kind of file, such as `image/png`.
     pub media_type: String,

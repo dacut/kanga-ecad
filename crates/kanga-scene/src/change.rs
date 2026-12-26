@@ -3,6 +3,7 @@
 use {
     crate::{Geometry, Image, Item, ItemId, Layer, Scene},
     std::{
+        cell::LazyCell,
         collections::{HashMap, VecDeque},
         error::Error,
         fmt::{self, Display, Formatter},
@@ -94,14 +95,22 @@ impl SceneChange {
             return None;
         }
 
-        let source = |image: &Image| match old.images.iter().position(|other| other == image) {
-            Some(index) => ImageSource::Kept(count(index)),
-            None => ImageSource::New(image.clone()),
+        // Images mostly stay where they are. The others are looked up by what is in them.
+        let by_content = LazyCell::new(|| {
+            let images = old.images.iter().enumerate();
+            images.map(|(index, image)| (image, index)).collect::<HashMap<_, _>>()
+        });
+        let source = |(index, image): (usize, &Image)| {
+            let is_same = old.images.get(index) == Some(image);
+            match is_same.then_some(index).or_else(|| by_content.get(image).copied()) {
+                Some(index) => ImageSource::Kept(count(index)),
+                None => ImageSource::New(image.clone()),
+            }
         };
         Some(Self {
             units_per_mm: new.units_per_mm,
             layers: new.layers.clone(),
-            images: new.images.iter().map(source).collect(),
+            images: new.images.iter().enumerate().map(source).collect(),
             items,
         })
     }
