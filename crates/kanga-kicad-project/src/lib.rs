@@ -66,10 +66,14 @@ pub struct LoadOptions {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DesignLimits {
     /// The most bytes that the schematics can have in all, counting each as often as it is used,
-    /// and each use as at least [`MIN_USE_BYTES`](Self::MIN_USE_BYTES) plus the length of the
-    /// file's path. Text variables that make a path longer than 32 KiB, which no system allows,
-    /// are too much as well.
+    /// and each use as at least [`MIN_USE_BYTES`](Self::MIN_USE_BYTES) plus the lengths of the
+    /// file's path and of that of the schematic with the sheet. Text variables that make a path
+    /// longer than 32 KiB, which no system allows, are too much as well.
     pub bytes: u64,
+
+    /// The most sheets, counting each as often as it is used. Finding what belongs to one takes
+    /// longer the more there are.
+    pub sheets: usize,
 
     /// How deep sheets can be in others. A top-level sheet has a depth of 1.
     pub depth: usize,
@@ -175,10 +179,10 @@ impl fmt::Display for LoadError {
             Self::Unreadable(e) => write!(f, "cannot read the project file: {e}"),
             Self::InvalidProjectFile(e) => write!(f, "invalid project file: {e}"),
             Self::Incomplete(files) => write!(f, "files not supplied: {}", files.join(", ")),
-            Self::TooLarge(DesignLimits { bytes, depth }) => write!(
+            Self::TooLarge(DesignLimits { bytes, sheets, depth }) => write!(
                 f,
-                "the design has more than {bytes} bytes, counting each use of a sheet, or more \
-                 than {depth} levels of sheets"
+                "the design has more than {bytes} bytes or {sheets} sheets, counting each use, or \
+                 more than {depth} levels of sheets"
             ),
         }
     }
@@ -372,7 +376,7 @@ impl Project {
                 .instances
                 .iter()
                 .flat_map(|project| &project.paths)
-                .find(|instance| hierarchy::strip_virtual_root(&instance.path) == parent)
+                .find(|instance| hierarchy::strip_virtual_root(&instance.path) == parent.0)
                 .map(|instance| instance.page.clone())
                 .unwrap_or_default();
 
@@ -395,13 +399,13 @@ impl Project {
     /// root, is ignored.
     pub fn is_path_in_project(&self, path: &InstancePath) -> bool {
         let path = hierarchy::strip_virtual_root(path);
-        path.0.first().is_some_and(|first| self.top_level_uuids().contains(first))
+        path.first().is_some_and(|first| self.top_level_uuids().contains(first))
     }
 
     /// Whether `path` is a use of a sheet in the hierarchy. A leading nil UUID is ignored.
     pub fn is_path_in_hierarchy(&self, path: &InstancePath) -> bool {
         let path = hierarchy::strip_virtual_root(path);
-        self.hierarchy.iter().any(|sheet| sheet.path == path)
+        self.hierarchy.iter().any(|sheet| sheet.path.0 == path)
     }
 
     /// The project file and every schematic, formatted as KiCad writes them, by path.

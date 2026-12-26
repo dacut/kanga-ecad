@@ -1,6 +1,10 @@
 //! The sheet hierarchy and its ordering.
 
-use {kanga_kicad_common::str_num_cmp, kanga_kicad_schematic::InstancePath, std::cmp::Ordering};
+use {
+    kanga_kicad_common::{Uuid, str_num_cmp},
+    kanga_kicad_schematic::InstancePath,
+    std::cmp::Ordering,
+};
 
 /// One use of a schematic file in the hierarchy (KiCad's `SCH_SHEET_PATH`).
 ///
@@ -28,10 +32,10 @@ pub struct SheetPath {
 
 /// Removes a leading nil UUID, which stands for KiCad's virtual root above the top-level sheets
 /// (KiCad's `SCHEMATIC::NormalizeInstancePath`).
-pub fn strip_virtual_root(path: &InstancePath) -> InstancePath {
+pub fn strip_virtual_root(path: &InstancePath) -> &[Uuid] {
     match path.0.split_first() {
-        Some((first, rest)) if first.is_nil() => InstancePath(rest.to_vec()),
-        _ => path.clone(),
+        Some((first, rest)) if first.is_nil() => rest,
+        _ => &path.0,
     }
 }
 

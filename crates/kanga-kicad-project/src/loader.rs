@@ -164,6 +164,14 @@ impl ProjectLoader {
 
         let roots = self.recorded_roots();
 
+        // Each counts, even if they all have the same file.
+        if let Some(DesignLimits { bytes, sheets, .. }) = self.options.limits
+            && (roots.len() > sheets || roots.len() as u64 > bytes / DesignLimits::MIN_USE_BYTES)
+        {
+            self.exceed();
+            return;
+        }
+
         if roots.is_empty() {
             self.want(self.in_project(&self.default_root()), 1);
         }
@@ -218,7 +226,7 @@ impl ProjectLoader {
                     if let Some(size) = &mut self.size {
                         // Even the names may be too much.
                         match &child {
-                            Some(child) => size.count(child.len() as u64),
+                            Some(child) => size.count((path.len() + child.len()) as u64),
                             None => size.is_exceeded = true,
                         }
 
@@ -450,17 +458,17 @@ impl DesignSize {
             Some((bytes, children)) => (*bytes, children.as_slice()),
             None => (0, [].as_slice()),
         };
-        let mut left = self.limits.bytes;
+        let (mut left, mut sheets_left) = (self.limits.bytes, self.limits.sheets);
         // The files from the top-level sheet down, each with the sheets in it that are still to be
         // looked at. The first stands for the project.
         let mut open = vec![("", top_level.iter())];
 
-        while let Some((_, sheets)) = open.last_mut() {
+        while let Some((parent, sheets)) = open.last_mut() {
             let Some(file) = sheets.next() else {
                 open.pop();
                 continue;
             };
-            match left.checked_sub(file.len() as u64) {
+            match left.checked_sub((parent.len() + file.len()) as u64) {
                 Some(rest) => left = rest,
                 None => return false,
             }
@@ -471,9 +479,10 @@ impl DesignSize {
 
             let (bytes, children) = contents(file);
             match left.checked_sub(bytes.max(DesignLimits::MIN_USE_BYTES)) {
-                Some(rest) if open.len() <= self.limits.depth => left = rest,
+                Some(rest) if open.len() <= self.limits.depth && sheets_left > 0 => left = rest,
                 _ => return false,
             }
+            sheets_left -= 1;
             open.push((file, children.iter()));
         }
         true
