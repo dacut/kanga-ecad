@@ -64,8 +64,7 @@
 //!
 //! - Stacked pin numbers (`[1-3]`) and pin-to-pad maps: a pin's pad is its number.
 //! - Net classes, rule areas, and net chains.
-//! - Labels' own text variables (fields of the label, `${CONNECTION_TYPE}`, and the like);
-//!   other text variables in labels are resolved.
+//! - `${CONNECTION_TYPE}` in labels; other text variables are resolved.
 //! - Unannotated symbols' nets are named with a hash of the symbol's UUID that may differ from
 //!   KiCad's (which depends on the version of Boost it is built with).
 
@@ -77,9 +76,9 @@ mod names;
 use {
     crate::graph::{ItemKey, NetKind as GraphKind},
     kanga_kicad_common::{Point, SchCoord, Uuid},
-    kanga_kicad_design::Design,
+    kanga_kicad_design::{Design, ItemNets},
     kanga_kicad_symbol::PinType,
-    std::collections::HashMap,
+    std::{collections::HashMap, sync::Arc},
 };
 
 /// A coordinate in internal units, saturated to the schematic's range.
@@ -160,6 +159,7 @@ pub struct Connectivity {
     pub nets: Vec<Net>,
 
     by_item: HashMap<NetItem, usize>,
+    short_names: HashMap<NetItem, Arc<str>>,
 }
 
 impl Connectivity {
@@ -180,7 +180,13 @@ impl Connectivity {
             .collect();
         graph::sort_by_name(&mut named);
 
-        let mut connectivity = Connectivity::default();
+        let short_names = graph.short_names.iter();
+        let mut connectivity = Connectivity {
+            short_names: short_names
+                .map(|(key, name)| (NetItem { sheet: key.sheet, uuid: key.uuid }, name.clone()))
+                .collect(),
+            ..Connectivity::default()
+        };
 
         for (position, (name, index)) in named.into_iter().enumerate() {
             let component = &graph.components[index];
@@ -234,9 +240,27 @@ impl Connectivity {
         self.by_item.get(&NetItem { sheet, uuid }).and_then(|&index| self.nets.get(index))
     }
 
+    /// The name that the net or bus of the item `uuid` has on its own sheet, in sheet use `sheet`,
+    /// which KiCad shows for `${SHORT_NET_NAME}`: without a path, and that of the strongest name on
+    /// the sheet, even if one on another names the net. It is escaped like [`Net::name`].
+    pub fn short_name_of(&self, sheet: usize, uuid: Uuid) -> Option<&str> {
+        self.net_of(sheet, uuid)?;
+        self.short_names.get(&NetItem { sheet, uuid }).map(|name| &**name)
+    }
+
     /// The net or bus named `name`.
     pub fn net(&self, name: &str) -> Option<&Net> {
         self.nets.iter().find(|net| net.name == name)
+    }
+}
+
+impl ItemNets for Connectivity {
+    fn net_name(&self, sheet: usize, item: Uuid) -> Option<&str> {
+        self.net_of(sheet, item).map(|net| net.name.as_str())
+    }
+
+    fn short_net_name(&self, sheet: usize, item: Uuid) -> Option<&str> {
+        self.short_name_of(sheet, item)
     }
 }
 
@@ -244,7 +268,7 @@ impl Connectivity {
 mod tests {
     use {
         super::*,
-        kanga_kicad_design::DesignOptions,
+        kanga_kicad_design::{DesignOptions, Nets},
         kanga_kicad_project::{LoadOptions, MemoryFiles, Project},
         std::collections::BTreeSet,
     };
@@ -339,6 +363,90 @@ mod tests {
             .map(|net| (net.name.as_str(), net.kind == NetKind::Bus))
             .collect();
         assert_eq!(nets, BTreeSet::from([("/A1", false), ("B", false)]));
+    }
+
+    /// Text can show the names of nets, in the design and on a sheet.
+    #[test]
+    fn names_in_text() {
+        let library = r#"(lib_symbols (symbol "Test:U"
+            (property "Reference" "U") (property "Value" "U")
+            (symbol "U_1_1"
+                (pin passive line (at 0 0 0) (length 1.27) (name "A") (number "1"))
+                (pin passive line (at 0 5 0) (length 1.27) (name "B") (number "2")))
+            (symbol "U_2_1"
+                (pin passive line (at 0 0 0) (length 1.27) (name "C") (number "3")))))"#;
+        let symbol = |id: u32, unit: u32, x: u32, reference: &str, path: &str| {
+            format!(
+                r#"(symbol (lib_id "Test:U") (at {x} 10 0) (unit {unit})
+                    (uuid "00000000-0000-0000-0000-0000000000{id}")
+                    (property "Reference" "{reference}" (at 0 0 0))
+                    (property "Value" "V" (at 0 0 0))
+                    (instances (project "demo"
+                        (path "{path}" (reference "{reference}") (unit {unit})))))"#
+            )
+        };
+        let root = "/00000000-0000-0000-0000-000000000001";
+        let child = format!("{root}/00000000-0000-0000-0000-000000000002");
+        let header = r#"(kicad_sch (version 20261123) (generator "eeschema") (paper "A4")"#;
+        let root_file = format!(
+            r#"{header} (uuid "00000000-0000-0000-0000-000000000001") {library}
+                {} {} (label "A/B" (at 10 10 0))
+                (sheet (at 50 50) (size 10 10) (uuid "00000000-0000-0000-0000-000000000002")
+                    (property "Sheetname" "Sub" (at 0 0 0))
+                    (property "Sheetfile" "child.kicad_sch" (at 0 0 0))
+                    (pin "P" input (at 50 55 180))
+                    (instances (project "demo" (path "{root}" (page "2")))))
+                (label "TOP" (at 50 55 0))
+                (sheet_instances (path "/" (page "1"))))"#,
+            symbol(11, 1, 10, "U1", root),
+            symbol(12, 2, 30, "U1", root),
+        );
+        let child_file = format!(
+            r#"{header} (uuid "00000000-0000-0000-0000-000000000003") {library} {}
+                (hierarchical_label "P" (shape input) (at 10 10 0)))"#,
+            symbol(13, 1, 10, "U2", &child),
+        );
+        let files: MemoryFiles = [
+            ("demo.kicad_pro", "{}"),
+            ("demo.kicad_sch", root_file.as_str()),
+            ("child.kicad_sch", child_file.as_str()),
+        ]
+        .into_iter()
+        .collect();
+        let project = Project::load(&files, "demo.kicad_pro", &LoadOptions::default()).unwrap();
+        let design = Design::new(&project, &DesignOptions::default());
+        let connectivity = Connectivity::new(&design);
+
+        let find = |reference: &str, unit: i32| {
+            let is_it = |s: &kanga_kicad_design::DesignSymbol<'_>| {
+                s.reference == reference && s.unit == unit
+            };
+            design.symbols.iter().position(is_it).unwrap()
+        };
+        let (first, second, inner) = (find("U1", 1), find("U1", 2), find("U2", 1));
+        for (symbol, variable, value) in [
+            (first, "NET_NAME(1)", "/A{slash}B"),
+            (first, "SHORT_NET_NAME(1)", "A{slash}B"),
+            (first, "NET_CLASS(1)", "Default"),
+            (first, "SHORT_NET_NAME(2)", "NC"),
+            (first, "NET_NAME(3)", "unconnected-(U1B-C-Pad3)"),
+            (second, "NET_NAME(1)", "/A{slash}B"),
+            (first, "NET_NAME(9)", "<Unresolved: pin 9>"),
+            (first, "OP", "--"),
+            (first, "OP:9", "?"),
+            (inner, "NET_NAME(1)", "/TOP"),
+            (inner, "SHORT_NET_NAME(1)", "P"),
+            (inner, "NET_NAME(3)", "<Unit B not placed>"),
+            (inner, "U1:NET_NAME(1)", "/A{slash}B"),
+        ] {
+            let text = format!("${{{variable}}}");
+            let known = design.text(Nets::Known(&connectivity));
+            assert_eq!(known.resolve_symbol_text(symbol, &text), value, "{variable}");
+        }
+
+        let pending = design.text(Nets::Pending);
+        assert_eq!(pending.resolve_symbol_text(first, "a${NET_NAME(1)}${OP}b"), "ab");
+        assert_eq!(design.resolve_symbol_text(first, "${NET_NAME(1)}"), "${NET_NAME(1)}");
     }
 
     /// Items recorded without UUIDs each get their own.

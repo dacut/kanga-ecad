@@ -70,7 +70,7 @@ impl Drawing<'_> {
                 _ => SchematicLayer::SheetField,
             };
             let text = match child {
-                Some(child) => self.design.shown_sheet_field(child, &field.name),
+                Some(child) => self.text().shown_sheet_field(child, &field.name),
                 None => unescape(&field.value),
             };
             let text = with_name(field, text);
@@ -88,7 +88,7 @@ impl Drawing<'_> {
     }
 
     fn child_text(&self, child: Option<usize>, text: &str) -> String {
-        self.design.resolve_sheet_text(child.unwrap_or(self.sheet), text)
+        self.text().resolve_sheet_text(child.unwrap_or(self.sheet), text)
     }
 }
 

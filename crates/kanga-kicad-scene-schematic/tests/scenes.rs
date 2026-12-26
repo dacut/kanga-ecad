@@ -240,6 +240,32 @@ fn thinnest_lines() {
     }
 }
 
+/// A border whose width is negative is not shown, but lines inside of the table are.
+#[test]
+fn table_lines_without_width() {
+    let cells: String = [(0, 0), (10, 0), (0, 5), (10, 5)]
+        .map(|(x, y)| {
+            format!(
+                "(table_cell \"\" (at {x} {y} 0) (size 10 5) (margins 1 1 1 1) (span 1 1)
+                    (fill (type none)) (effects (font (size 1.27 1.27))))"
+            )
+        })
+        .concat();
+    let lines = |width: &str| {
+        let stroke = format!("(stroke (width {width}) (type solid))");
+        let table = format!(
+            "(table (column_count 2) (border (external yes) (header no) {stroke})
+                (separators (rows yes) (cols yes) {stroke}) (column_widths 10 10)
+                (row_heights 5 5) (uuid \"U12\") (cells {cells}))"
+        );
+        let root = ROOT.replace("(junction ", &format!("{table} (junction "));
+        let scene = draw_files(&root, CHILD, 0, &SheetOptions::default());
+        let table = scene.items.into_iter().find(|item| item.id == id(12)).unwrap();
+        table.shapes.len()
+    };
+    assert_eq!([lines("0.1"), lines("-0.0001")], [8, 4]);
+}
+
 /// Everything can be told apart, and found in the nets, even if the file has no UUIDs for it.
 #[test]
 fn missing_uuids() {

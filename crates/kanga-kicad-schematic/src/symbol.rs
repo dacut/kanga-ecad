@@ -575,31 +575,62 @@ impl PlacedSymbol {
     /// the definition.
     ///
     /// What is recorded for pins only has their number. Several can have the same, and are recorded
-    /// in this order.
+    /// in this order. If only some of those are, the first records are for pins of the unit in use.
+    /// All pins with a number have the alternate function that is selected for one of them.
     pub fn placed_pins<'a>(&'a self, definition: &'a Symbol) -> Vec<PlacedPin<'a>> {
-        let mut records: HashMap<&str, VecDeque<&SymbolPin>> = HashMap::new();
+        let mut records: HashMap<&str, VecDeque<Uuid>> = HashMap::new();
         for pin in &self.pins {
-            records.entry(&pin.number).or_default().push_back(pin);
+            records.entry(&pin.number).or_default().push_back(pin.uuid);
         }
 
+        let unit = u32::try_from(self.unit).unwrap_or(0);
         let body_style = u32::try_from(self.body_style).unwrap_or(0);
         let parts = definition.units.iter().filter(|part| part.is_part_of(0, body_style));
-        let pins =
-            parts.flat_map(|part| part.items.iter().filter_map(move |i| Some((part, i.as_pin()?))));
+        let pins: Vec<(&Unit, &Pin)> = parts
+            .flat_map(|part| part.items.iter().filter_map(move |i| Some((part, i.as_pin()?))))
+            .collect();
+
+        let mut unrecorded: HashMap<&str, usize> = HashMap::new();
+        for (_, pin) in &pins {
+            *unrecorded.entry(&pin.number).or_default() += 1;
+        }
+        unrecorded.retain(|number, count| {
+            *count = count.saturating_sub(records.get(number).map_or(0, VecDeque::len));
+            *count > 0
+        });
+
+        // Where there are enough records, the order is that of the definition.
+        let is_in_use = |part: &Unit| part.is_part_of(unit, body_style);
+        let mut uuids = vec![None; pins.len()];
+        for in_use in [true, false] {
+            for (uuid, (part, pin)) in uuids.iter_mut().zip(&pins) {
+                let number = pin.number.as_str();
+                let comes_now = !unrecorded.contains_key(number) || is_in_use(part) == in_use;
+                if uuid.is_none() && comes_now {
+                    *uuid = records.get_mut(number).and_then(VecDeque::pop_front);
+                }
+            }
+        }
 
         let mut seen: HashMap<&str, u32> = HashMap::new();
-        pins.map(|(part, pin)| {
-            let count = seen.entry(&pin.number).or_default();
-            *count += 1;
-            let record = records.get_mut(pin.number.as_str()).and_then(VecDeque::pop_front);
-            let uuid = record.map(|record| record.uuid).filter(|uuid| !uuid.is_nil());
-            let uuid = uuid.unwrap_or_else(|| {
-                self.uuid.derive(pin.number.bytes().chain([0]).chain(count.to_be_bytes()))
-            });
-            let alternate = record.and_then(|record| record.alternate.as_deref());
-            PlacedPin { part, pin, uuid, alternate: alternate.filter(|name| !name.is_empty()) }
-        })
-        .collect()
+        pins.into_iter()
+            .zip(uuids)
+            .map(|((part, pin), uuid)| {
+                let count = seen.entry(&pin.number).or_default();
+                *count += 1;
+                let uuid = uuid.filter(|uuid| !uuid.is_nil()).unwrap_or_else(|| {
+                    self.uuid.derive(pin.number.bytes().chain([0]).chain(count.to_be_bytes()))
+                });
+                PlacedPin { part, pin, uuid, alternate: self.alternate_of(&pin.number) }
+            })
+            .collect()
+    }
+
+    /// The name of the alternate function selected for the pins with a number, if any. KiCad uses
+    /// the last one recorded.
+    pub fn alternate_of(&self, number: &str) -> Option<&str> {
+        let pins = self.pins.iter().rev().filter(|pin| pin.number == number);
+        pins.filter_map(|pin| pin.alternate.as_deref()).find(|name| !name.is_empty())
     }
 }
 
@@ -659,6 +690,37 @@ mod tests {
         assert!(pins[2].uuid != pins[0].uuid && pins[2].uuid != pins[3].uuid);
         assert_eq!(pins[2].uuid.0[6] >> 4, 8);
         assert_eq!(symbol.placed_pins(&definition)[2].uuid, pins[2].uuid);
+    }
+
+    #[test]
+    fn pins_with_the_same_number() {
+        let mut definition = Symbol::new("Device:R");
+        for unit in [1, 2] {
+            let mut part = Unit::new(unit, 0);
+            part.items.push(DrawItem::Pin(Pin::new("", "2")));
+            definition.units.push(part);
+        }
+
+        // Only one is recorded, so it is the one of the unit in use.
+        let mut symbol = PlacedSymbol::from_sexpr(&parse(SRC).unwrap(), &CTX).unwrap();
+        let recorded = symbol.pins[1].uuid;
+        let found = |symbol: &PlacedSymbol| -> Vec<(Uuid, Option<String>)> {
+            let pins = symbol.placed_pins(&definition);
+            pins.iter().map(|pin| (pin.uuid, pin.alternate.map(str::to_owned))).collect()
+        };
+        for (unit, index) in [(1, 0), (2, 1)] {
+            symbol.unit = unit;
+            let pins = found(&symbol);
+            assert_eq!(pins[index].0, recorded);
+            assert_ne!(pins[1 - index].0, recorded);
+            assert!(pins.iter().all(|(_, alternate)| alternate.as_deref() == Some("ALT")));
+        }
+
+        // With one for each, they are in the order of the definition.
+        let other = SymbolPin { uuid: symbol.pins[0].uuid, ..symbol.pins[1].clone() };
+        symbol.pins.push(other);
+        let uuids: Vec<Uuid> = found(&symbol).into_iter().map(|(uuid, _)| uuid).collect();
+        assert_eq!(uuids, [recorded, symbol.pins[0].uuid]);
     }
 
     #[test]

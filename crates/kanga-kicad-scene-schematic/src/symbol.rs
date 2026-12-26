@@ -87,7 +87,7 @@ impl Drawing<'_> {
             if field.hidden && !self.options.hidden_fields {
                 continue;
             }
-            let text = design.shown_field(index, &field.name).unwrap_or_default();
+            let text = self.text().shown_field(index, &field.name).unwrap_or_default();
             let text = with_name(field, text);
             let mut shapes = self.symbol_field(placed, &placement, field, &text);
             if is_label && field.name == "Value" {
@@ -123,7 +123,7 @@ impl Drawing<'_> {
         // KiCad unescapes the result once more when it draws it, but not text without variables.
         let resolve = |text: &mut String| {
             if text.contains("${") || text.contains("@{") {
-                *text = self.design.resolve_symbol_text(index, &unescape(text));
+                *text = self.text().resolve_symbol_text(index, &unescape(text));
             }
         };
 

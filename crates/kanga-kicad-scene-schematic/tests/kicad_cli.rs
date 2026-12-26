@@ -260,6 +260,11 @@ fn kicad_projects_match() {
 /// Compares a made-up schematic. `settings` are the drawing settings of the project, and `items`
 /// what is in the file, in which `UUID` stands for one.
 fn compare_items(name: &str, settings: &str, items: &[String]) {
+    compare_sheets(name, settings, items, &["(lib_symbols)".to_owned()]);
+}
+
+/// Like [`compare_items`], with what is in the file `child.kicad_sch` too.
+fn compare_sheets(name: &str, settings: &str, items: &[String], child_items: &[String]) {
     let Some(cli) = kicad_cli(env!("CARGO_TARGET_TMPDIR")) else { return };
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("made-{name}"));
     let _ = fs::remove_dir_all(&dir);
@@ -267,12 +272,15 @@ fn compare_items(name: &str, settings: &str, items: &[String]) {
 
     // Everything gets a UUID of its own.
     let mut count = 0;
-    let mut items = items.concat();
-    while items.contains("UUID") {
-        count += 1;
-        let uuid = format!("(uuid \"00000000-0000-4000-8000-{count:012}\")");
-        items = items.replacen("UUID", &uuid, 1);
-    }
+    let [items, child_items] = [items, child_items].map(|items| {
+        let mut items = items.concat();
+        while items.contains("UUID") {
+            count += 1;
+            let uuid = format!("(uuid \"00000000-0000-4000-8000-{count:012}\")");
+            items = items.replacen("UUID", &uuid, 1);
+        }
+        items
+    });
     let root = "00000000-1111-4222-8333-444444444444";
     let path = r#"(sheet_instances (path "/" (page "1")))"#;
     let header = format!("(kicad_sch (version {SCHEMATIC_VERSION}) (generator \"eeschema\")");
@@ -280,7 +288,7 @@ fn compare_items(name: &str, settings: &str, items: &[String]) {
     let project = format!("{{\"schematic\": {{\"drawing\": {{{settings}}}}}}}");
     fs::write(dir.join(format!("{name}.kicad_sch")), schematic).unwrap();
     fs::write(dir.join(format!("{name}.kicad_pro")), project).unwrap();
-    let child = format!("{header} (uuid \"{root}\") (paper \"A4\") (lib_symbols))");
+    let child = format!("{header} (uuid \"{root}\") (paper \"A3\") {child_items})");
     fs::write(dir.join("child.kicad_sch"), child.replace("1111", "5555")).unwrap();
 
     let results = compare(&cli, &dir.join(format!("{name}.kicad_sch")), &dir.join("out"));
@@ -364,6 +372,132 @@ fn label_variables_match() {
         }
     }
     compare_items("label-variables", "", &items);
+}
+
+#[test]
+fn net_variables_match() {
+    let pin = |number: u32, name: &str, y: f64| {
+        format!(
+            "(pin passive line (at 0 {y} 0) (length 2.54) (name \"{name}\" (effects {FONT}))
+                (number \"{number}\" (effects {FONT})))"
+        )
+    };
+    let properties = format!(
+        "(property \"Reference\" \"U\" (at 0 0 0) (effects {FONT}))
+            (property \"Value\" \"U\" (at 0 0 0) (effects {FONT}))"
+    );
+    let library = format!(
+        "(lib_symbols
+            (symbol \"L:U\" {properties}
+                (symbol \"U_1_1\" {} {}
+                    (text \"T ${{NET_NAME(1)}} ${{SHORT_NET_NAME(2)}} ${{OP}}\" (at 0 10 0)
+                        (effects {FONT})))
+                (symbol \"U_2_1\" {} {}))
+            (symbol \"L:R\" {properties} (symbol \"R_1_1\" {} {})))",
+        pin(1, "A", 0.0),
+        pin(2, "B/C", 2.54),
+        pin(3, "X", 0.0),
+        pin(4, "Y", 2.54),
+        pin(1, "A", 0.0),
+        pin(2, "B", 2.54),
+    );
+    let variables = [
+        "NET_NAME(1)",
+        "SHORT_NET_NAME(1)",
+        "NET_CLASS(1)",
+        "NET_NAME(2)",
+        "SHORT_NET_NAME(2)",
+        "NET_NAME(3)",
+        "SHORT_NET_NAME(3)",
+        "NET_CLASS(3)",
+        "NET_NAME(9)",
+        "OP",
+        "OP:1",
+        "OP:2",
+        "OP:9",
+        "OP:a",
+        "OP:power",
+        "OP.2mV",
+        "U1:NET_NAME(1)",
+        "U1:SHORT_NET_NAME(3)",
+        "U1:OP",
+        "U7:NET_NAME(2)",
+        "R1:OP:1",
+    ];
+    let root = "/00000000-1111-4222-8333-444444444444";
+    let sheet = "00000000-0000-4000-9000-000000000001";
+    let symbol = |name: &str, reference: &str, unit: u32, x: i32, y: i32, path: &str| {
+        let fields: String = variables
+            .iter()
+            .enumerate()
+            .map(|(index, variable)| {
+                let y = y + 3 * index as i32;
+                format!(
+                    "(property \"F{index}\" \"f ${{{variable}}}\" (at {} {y} 0) (effects {FONT}))",
+                    x + 20
+                )
+            })
+            .collect();
+        format!(
+            "(symbol (lib_id \"L:{name}\") (at {x} {y} 0) (unit {unit}) (in_bom yes)
+                (on_board yes) (dnp no) UUID
+                (property \"Reference\" \"{reference}\" (at {x} {} 0) (effects {FONT}))
+                (property \"Value\" \"10k\" (at {x} {} 0) (effects {FONT})) {fields}
+                (instances (project \"net-variables\"
+                    (path \"{path}\" (reference \"{reference}\") (unit {unit})))))",
+            y - 10,
+            y - 13
+        )
+    };
+    let label = |kind: &str, text: &str, x: i32, y: i32| {
+        let shape = if kind == "label" { "" } else { "(shape input)" };
+        format!(
+            "({kind} \"{text}\" {shape} (at {x} {y} 0) (effects {FONT} (justify left)) UUID
+                (property \"Net\" \"${{NET_NAME}} ${{SHORT_NET_NAME}} ${{NET_CLASS}} ${{OP}}\"
+                    (at {x} {} 0) (effects {FONT})))",
+            y + 3
+        )
+    };
+
+    let items = [
+        library.clone(),
+        symbol("U", "U1", 1, 30, 30, root),
+        label("label", "A/B", 30, 30),
+        symbol("U", "U1", 2, 120, 30, root),
+        label("label", "/x/y", 120, 30),
+        symbol("R", "R1", 1, 210, 30, root),
+        label("global_label", "G/H~{Q}", 210, 30),
+        symbol("U", "U2", 1, 30, 120, root),
+        symbol("U", "U7", 2, 210, 120, root),
+        label("global_label", "GND", 210, 120),
+        // These show the net that they name without what they show.
+        label("label", "n${NET_NAME}", 30, 220),
+        label("global_label", "a/b${SHORT_NET_NAME}", 90, 220),
+        label("label", "${U1:NET_NAME(1)}x", 150, 220),
+        format!(
+            "(sheet (at 120 120) (size 20 20) (stroke (width 0) (type solid))
+                (fill (color 0 0 0 0)) (uuid \"{sheet}\")
+                (property \"Sheetname\" \"sub/one\" (at 120 119 0) (effects {FONT}))
+                (property \"Sheetfile\" \"child.kicad_sch\" (at 120 142 0) (effects {FONT}))
+                (property \"Net\" \"${{U1:NET_NAME(1)}}\" (at 120 146 0) (effects {FONT}))
+                (pin \"P\" input (at 120 125 180) UUID (effects {FONT}))
+                (instances (project \"net-variables\" (path \"{root}\" (page \"2\")))))"
+        ),
+        label("label", "TOP", 120, 125),
+    ];
+    let path = format!("{root}/{sheet}");
+    let child_items = [
+        library,
+        label("hierarchical_label", "P", 30, 30),
+        symbol("U", "U3", 1, 30, 30, &path),
+        label("label", "LOC", 120, 30),
+        symbol("U", "U4", 1, 120, 30, &path),
+        // Islands with the same name on a sheet are one net there.
+        label("label", "LOC", 210, 30),
+        label("global_label", "WIDE", 210, 30),
+        symbol("R", "R4", 1, 210, 30, &path),
+    ];
+    compare_sheets("net-variables", "", &items, &child_items);
 }
 
 #[test]

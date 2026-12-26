@@ -3,7 +3,7 @@
 use {
     crate::{Drawing, SchematicLayer, position, text::with_name, vector},
     kanga_kicad_common::{Angle, HorizontalAlign, Property, SchCoord, TextEffects, Uuid},
-    kanga_kicad_design::is_label_operating_point,
+    kanga_kicad_design::{ItemNets as _, is_label_operating_point},
     kanga_kicad_scene_shape::{Canvas, draw_text, paint, point, polyline, text_bounds, text_style},
     kanga_kicad_schematic::{
         INTERSHEET_REFS_FIELD, Item, Label, LabelKind, LabelShape, SheetPin, SheetSide,
@@ -197,8 +197,9 @@ impl<'a> Drawing<'a> {
             return text.to_owned();
         }
 
-        let net = || self.connectivity.net_of(sheet, label.uuid).map(|net| unescape(&net.name));
-        self.design.resolve_sheet_text_with(sheet, text, |name| match name {
+        // Names of nets stay escaped here.
+        let net = || self.connectivity.net_name(sheet, label.uuid);
+        self.text().resolve_sheet_text_with(sheet, text, |name| match name {
             "INTERSHEET_REFS" if label.kind == LabelKind::Global => Some(pages()),
             "CONNECTION_TYPE"
                 if matches!(label.kind, LabelKind::Global | LabelKind::Hierarchical) =>
@@ -207,12 +208,18 @@ impl<'a> Drawing<'a> {
             }
             // There are no results of a simulation to show.
             name if is_label_operating_point(name) => {
-                Some(if net().is_some() { "--" } else { "?" }.to_owned())
+                let result = match net() {
+                    // Nothing is shown for what all voltages are relative to.
+                    Some(name) if name.eq_ignore_ascii_case("GND") || name == "0" => "",
+                    Some(_) => "--",
+                    None => "?",
+                };
+                Some(result.to_owned())
             }
-            "NET_NAME" => Some(net().unwrap_or_default()),
+            "NET_NAME" => Some(net().unwrap_or_default().to_owned()),
             "SHORT_NET_NAME" => {
-                let name = net().unwrap_or_default();
-                Some(name.rsplit('/').next().unwrap_or_default().to_owned())
+                let name = self.connectivity.short_net_name(sheet, label.uuid);
+                Some(name.unwrap_or_default().to_owned())
             }
             "NET_CLASS" => Some(net().map_or_else(String::new, |_| "Default".to_owned())),
             _ => {

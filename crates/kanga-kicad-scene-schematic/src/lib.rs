@@ -42,6 +42,7 @@
 //! - Text in outline fonts is drawn with KiCad's own font.
 //! - What KiCad changes when it opens files from older versions, such as adding junctions.
 //! - Expressions in text (`@{...}`) are drawn as they are written.
+//! - Results of simulations (`${OP}`) are shown as missing.
 
 mod id;
 mod label;
@@ -60,7 +61,7 @@ use {
     kanga_image_header::Header,
     kanga_kicad_common::{Point as KicadPoint, SchCoord, Uuid},
     kanga_kicad_connectivity::{Connectivity, NetKind},
-    kanga_kicad_design::Design,
+    kanga_kicad_design::{Design, DesignText, Nets},
     kanga_kicad_scene_shape::{Canvas, FileShape, Vector, point},
     kanga_kicad_schematic::{Image, Item, RuleArea, Shape, ShapeKind},
     kanga_kicad_symbol::unescape,
@@ -195,7 +196,12 @@ impl Drawing<'_> {
 
     /// Text as it is shown, with the variables of the sheet.
     fn shown(&self, text: &str) -> String {
-        self.design.resolve_sheet_text(self.sheet, &unescape(text))
+        self.text().resolve_sheet_text(self.sheet, &unescape(text))
+    }
+
+    /// Resolves text variables.
+    fn text(&self) -> DesignText<'_> {
+        self.design.text(Nets::Known(self.connectivity))
     }
 
     fn is_on_bus(&self, id: Uuid) -> bool {
