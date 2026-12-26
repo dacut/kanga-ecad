@@ -94,6 +94,7 @@ async fn links() {
     symlink("../outside/none.kicad_pro", root.join("none.kicad_pro")).unwrap();
     symlink("../outside", root.join("out")).unwrap();
     symlink("..", root.join("a/loop")).unwrap();
+    symlink("../root", dir.join("outside/back")).unwrap();
     symlink("none", root.join("broken.kicad_pro")).unwrap();
 
     // The root itself can be a link.
@@ -115,6 +116,9 @@ async fn links() {
         "out/secret.kicad_pro/x",
         "a/loop/out/secret.kicad_pro",
         "a/loop/out/none",
+        // This would lead back.
+        "out/back/a/real.kicad_pro",
+        "out/none/a/real.kicad_pro",
     ] {
         let error = storage.read(path, 10).await.unwrap_err();
         assert_eq!(error.kind, FileErrorKind::PermissionDenied, "{path}");

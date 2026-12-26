@@ -103,35 +103,27 @@ fn find(root: &Path, path: &str) -> Result<Option<(PathBuf, Metadata)>, FileErro
 
 /// Follows the links in `path`. Gives `None` if nothing is there.
 ///
-/// Links that lead to nothing and those that lead outside are the same error, so that nobody can find
-/// out what there is outside.
+/// No step can lead outside, not even if a later one leads back. Links that lead to nothing and those
+/// that lead outside are the same error, so that nobody can find out what there is outside.
 fn resolve(root: &Path, path: &str) -> Result<Option<PathBuf>, FileError> {
     check_path(path)?;
-    let bad_link = || {
-        let message = "a link that does not lead to anything in this storage";
-        FileError::new(path, FileErrorKind::PermissionDenied, message)
-    };
-    let error = match fs::canonicalize(root.join(path)) {
-        Ok(real) if real.starts_with(root) => return Ok(Some(real)),
-        Ok(_) => return Err(bad_link()),
-        Err(error) => error,
-    };
-
-    // Find out where it went wrong.
     let mut at = root.to_owned();
     for step in path.split('/') {
         at.push(step);
         match fs::symlink_metadata(&at) {
             Ok(metadata) if metadata.is_symlink() => {
                 let real = fs::canonicalize(&at).ok().filter(|real| real.starts_with(root));
-                at = real.ok_or_else(bad_link)?;
+                at = real.ok_or_else(|| {
+                    let message = "a link that does not lead to anything in this storage";
+                    FileError::new(path, FileErrorKind::PermissionDenied, message)
+                })?;
             }
             Ok(_) => {}
             Err(error) if is_missing(&error) => return Ok(None),
             Err(error) => return Err(FileError::from_io(path, &error)),
         }
     }
-    if is_missing(&error) { Ok(None) } else { Err(FileError::from_io(path, &error)) }
+    Ok(Some(at))
 }
 
 fn is_missing(error: &io::Error) -> bool {

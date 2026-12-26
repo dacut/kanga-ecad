@@ -27,7 +27,8 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// A place where designs are kept.
 pub trait Storage: Send + Sync {
     /// The paths of the project files (`.kicad_pro`), sorted. A storage can leave out those that are
-    /// hidden and those it is not allowed to read. If it cannot look for others, that is an error.
+    /// hidden, those it is not allowed to read, and those whose paths are not [allowed](check_path).
+    /// If it cannot look for others, that is an error.
     fn projects(&self) -> BoxFuture<'_, Result<Vec<String>, FileError>>;
 
     /// Reads the file at `path`, or gives `Ok(None)` if there is no such file.
@@ -73,13 +74,16 @@ impl fmt::Display for Version {
     }
 }
 
-/// Checks that `path` is a path in a storage: one or more names with `/` between them. It cannot be
-/// absolute or have the steps `.` and `..`. It also cannot have characters that separate steps, or
+/// The most bytes a path can have. This is the limit of S3, and that of macOS.
+pub const MAX_PATH_BYTES: usize = 1024;
+
+/// Checks that `path` is a path in a storage: one or more names with `/` between them, of at most
+/// [`MAX_PATH_BYTES`] in all. It cannot be absolute or have the steps `.` and `..`. It also cannot have characters that separate steps, or
 /// name drives or streams, on some platforms only (`\` and `:`), or that end names (NUL).
 pub fn check_path(path: &str) -> Result<(), FileError> {
     let is_name =
         |step: &str| !matches!(step, "" | "." | "..") && !step.contains(['\\', ':', '\0']);
-    if path.split('/').all(is_name) {
+    if path.len() <= MAX_PATH_BYTES && path.split('/').all(is_name) {
         Ok(())
     } else {
         Err(FileError::new(path, FileErrorKind::InvalidPath, "not a path in this storage"))
@@ -120,6 +124,13 @@ mod tests {
             let error = check_path(path).unwrap_err();
             assert_eq!((error.path.as_str(), error.kind), (path, FileErrorKind::InvalidPath));
         }
+    }
+
+    #[test]
+    fn long_paths() {
+        assert_eq!(check_path(&"a".repeat(MAX_PATH_BYTES)), Ok(()));
+        assert!(check_path(&"a/".repeat(MAX_PATH_BYTES / 2 + 1)[1..]).is_err());
+        assert!(check_path(&"a".repeat(MAX_PATH_BYTES + 1)).is_err());
     }
 
     #[test]
