@@ -2,7 +2,7 @@
 
 use {
     crate::{Attributes, DesignSheet, Field, UnitNaming},
-    kanga_kicad_common::{Point, Property},
+    kanga_kicad_common::{Budget, OverBudget, Point, Property},
     kanga_kicad_project::{Project, strip_virtual_root},
     kanga_kicad_schematic::{InstancePath, PlacedSymbol, Schematic, SymbolInstance, Variant},
     kanga_kicad_symbol::{PinType, Symbol},
@@ -117,21 +117,32 @@ pub(crate) fn resolve_symbols<'a>(
     sheets: &[DesignSheet<'a>],
     variant: Option<&str>,
     naming: &UnitNaming,
+    budget: &Budget,
 ) -> Vec<DesignSymbol<'a>> {
     let mut symbols = Vec::new();
 
-    for (index, sheet) in sheets.iter().enumerate() {
+    'sheets: for (index, sheet) in sheets.iter().enumerate() {
         let Some(schematic) = sheet.schematic else { continue };
 
         for symbol in schematic.symbols() {
-            symbols.push(resolve_symbol(project, schematic, index, sheet, symbol, variant));
+            match resolve_symbol(project, schematic, index, sheet, symbol, variant, budget) {
+                Ok(symbol) => symbols.push(symbol),
+                Err(OverBudget { .. }) => break 'sheets,
+            }
         }
     }
 
     let package_suffixes = package_suffixes(sheets, &symbols);
 
     for (index, symbol) in symbols.iter_mut().enumerate() {
-        compose_references(symbol, &sheets[symbol.sheet], package_suffixes.get(&index), naming);
+        let suffix = package_suffixes.get(&index).copied();
+        compose_references(symbol, &sheets[symbol.sheet], suffix, naming);
+
+        // The suffixes of sheets and the names of units can be long.
+        let bytes = symbol.reference.len() + symbol.unit_reference.len();
+        if budget.spend(bytes).is_err() {
+            break;
+        }
     }
 
     symbols
@@ -144,7 +155,8 @@ fn resolve_symbol<'a>(
     sheet: &DesignSheet<'a>,
     symbol: &'a PlacedSymbol,
     variant: Option<&str>,
-) -> DesignSymbol<'a> {
+    budget: &Budget,
+) -> Result<DesignSymbol<'a>, OverBudget> {
     let instance = find_symbol_instance(project, symbol, &sheet.path.path);
     let lib_name = symbol.lib_name.as_deref().filter(|name| !name.is_empty());
     let lib_symbol = schematic.lib_symbol(lib_name.unwrap_or(&symbol.lib_id));
@@ -153,20 +165,24 @@ fn resolve_symbol<'a>(
     let variant_lib_symbol = variant_lib_symbol(schematic, symbol, lib_symbol, variant_data);
     let base_reference = base_reference(symbol, instance, lib_symbol);
     let own_attributes = symbol_attributes(symbol, variant_data);
-    let fields = symbol
-        .properties
-        .iter()
-        .map(|property| Field {
-            name: property.name.clone(),
-            value: field_text(property, &base_reference, variant_data, variant_lib_symbol),
-            private: property.private,
-        })
-        .collect();
+
+    // Definitions give some of the text, and can be used by many symbols.
+    budget.spend(
+        size_of::<DesignSymbol<'_>>()
+            + size_of_val(sheet.path.path.0.as_slice())
+            + 3 * base_reference.len(),
+    )?;
+    let fields = symbol.properties.iter().map(|property| {
+        let value = field_text(property, &base_reference, variant_data, variant_lib_symbol);
+        budget.spend(size_of::<Field>() + property.name.len() + value.len())?;
+        Ok(Field { name: property.name.clone(), value, private: property.private })
+    });
+    let fields = fields.collect::<Result<_, _>>()?;
 
     let mut path = sheet.path.path.clone();
     path.0.push(symbol.uuid);
 
-    DesignSymbol {
+    Ok(DesignSymbol {
         sheet: index,
         symbol,
         instance,
@@ -180,7 +196,7 @@ fn resolve_symbol<'a>(
         own_attributes,
         attributes: own_attributes.or(sheet.attributes),
         fields,
-    }
+    })
 }
 
 /// The definition `variant` replaces `symbol`'s with, if it names one in `schematic`'s
@@ -295,10 +311,10 @@ fn prefix(reference: &str) -> String {
 /// For each symbol with several units whose package is spread over sheet uses with different
 /// suffixes, the lowest of those suffixes, where it is not the symbol's own (KiCad's
 /// `SCHEMATIC::updatePackageSuffixes`). Packages with a unit used twice are left alone.
-fn package_suffixes(
-    sheets: &[DesignSheet<'_>],
+fn package_suffixes<'s>(
+    sheets: &'s [DesignSheet<'_>],
     symbols: &[DesignSymbol<'_>],
-) -> HashMap<usize, String> {
+) -> HashMap<usize, &'s str> {
     let mut groups: BTreeMap<(&str, &str), Vec<usize>> = BTreeMap::new();
     let mut units: BTreeMap<(&str, &str), BTreeSet<i32>> = BTreeMap::new();
     let mut repeated: BTreeSet<(&str, &str)> = BTreeSet::new();
@@ -334,7 +350,7 @@ fn package_suffixes(
 
         for member in members {
             if suffix(member) != lowest {
-                out.insert(*member, lowest.to_owned());
+                out.insert(*member, lowest);
             }
         }
     }
@@ -346,7 +362,7 @@ fn package_suffixes(
 fn compose_references(
     symbol: &mut DesignSymbol<'_>,
     sheet: &DesignSheet<'_>,
-    package_suffix: Option<&String>,
+    package_suffix: Option<&str>,
     naming: &UnitNaming,
 ) {
     let on_path = symbol.instance.is_some();
@@ -355,7 +371,7 @@ fn compose_references(
     let own_suffix = if compose { sheet.ref_suffix.as_str() } else { "" };
 
     symbol.reference = if multi_unit && compose {
-        format!("{}{}", symbol.base_reference, package_suffix.map_or(own_suffix, String::as_str))
+        format!("{}{}", symbol.base_reference, package_suffix.unwrap_or(own_suffix))
     } else {
         format!("{}{own_suffix}", symbol.base_reference)
     };

@@ -1,4 +1,5 @@
 use {
+    kanga_kicad_common::OverBudget,
     kanga_kicad_connectivity::Connectivity,
     kanga_kicad_design::{Design, DesignOptions, Nets},
     kanga_kicad_project::Project,
@@ -50,10 +51,12 @@ pub struct SheetInfo {
 }
 
 impl View {
-    /// Draws all sheets of a project.
-    pub fn new(project: &Project, options: &DesignOptions) -> Self {
+    /// Draws all sheets of a project. This fails if it takes more memory than
+    /// [allowed](DesignOptions::max_bytes).
+    pub fn new(project: &Project, options: &DesignOptions) -> Result<Self, OverBudget> {
         let design = Design::new(project, options);
         let connectivity = Connectivity::new(&design);
+        design.budget().check()?;
         let sheet_options = SheetOptions::from_project_file(&project.file);
         let text = design.text(Nets::Known(&connectivity));
 
@@ -77,9 +80,12 @@ impl View {
                 parent: sheet.parent.map(|parent| ids[parent].clone()),
                 size_mm: sheet.schematic.map(|schematic| schematic.paper.size_mm()),
             };
-            (info, scenes.scene(index).encode().into())
+            let scene = scenes.scene(index);
+            design.budget().check()?;
+            Ok((info, scene.encode().into()))
         });
-        Self { name: project.name.clone(), problems: problems(project), sheets: sheets.collect() }
+        let sheets = sheets.collect::<Result<_, _>>()?;
+        Ok(Self { name: project.name.clone(), problems: problems(project), sheets })
     }
 }
 

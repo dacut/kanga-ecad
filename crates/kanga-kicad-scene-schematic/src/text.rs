@@ -17,7 +17,7 @@ const TEXT_RISE: f64 = 2500.0;
 
 impl Drawing<'_> {
     pub(crate) fn free_text(&mut self, text: &Text) {
-        let mut canvas = Canvas::default();
+        let mut canvas = self.canvas();
         let [x, y] = at(text.position);
         // Text is never upside down, even if the file says so.
         let angle = Angle(text.angle.degrees().rem_euclid(180.0));
@@ -31,7 +31,7 @@ impl Drawing<'_> {
     }
 
     pub(crate) fn text_box(&mut self, text_box: &TextBox) {
-        let mut canvas = Canvas::default();
+        let mut canvas = self.canvas();
         self.draw_box(&mut canvas, text_box, text_box.stroke);
         self.push(text_box.uuid, canvas.shapes);
     }
@@ -53,14 +53,14 @@ impl Drawing<'_> {
     pub(crate) fn table(&mut self, table: &Table) {
         let columns = usize::try_from(table.column_count).unwrap_or(0).max(1);
         let rows = table.cells.len() / columns;
-        let mut canvas = Canvas::default();
+        let mut canvas = self.canvas();
         self.borders(&mut canvas, table, rows, columns);
         self.push(table.uuid, canvas.shapes);
 
         for cell in &table.cells {
             // Those that others span have no size.
             if cell.column_span >= 1 && cell.row_span >= 1 {
-                let mut canvas = Canvas::default();
+                let mut canvas = self.canvas();
                 let stroke = KicadStroke { width: SchCoord(-1), ..KicadStroke::default() };
                 self.draw_box(&mut canvas, &cell.content, stroke);
                 let id = ItemId(cell.content.uuid.0);
@@ -166,7 +166,7 @@ impl Drawing<'_> {
         let [x, y] = position(field.position);
         let position = vector([x + offset[0], y + offset[1]]);
         let style = self.field_style(field, field.angle);
-        let mut canvas = Canvas::default();
+        let mut canvas = self.canvas();
         draw_text(&mut canvas, layer, paint(field.effects.font.color), text, position, &style);
         let id = SheetPart::Field(index as u32).id(parent);
         self.push_part(id, Some(parent), faded, canvas.shapes);

@@ -1,6 +1,6 @@
 //! Text variable references (`${NAME}`), expanded as KiCad's `ExpandTextVars` does.
 
-use std::cell::Cell;
+use {kanga_kicad_common::Budget, std::cell::Cell};
 
 /// How deeply references inside references are expanded (KiCad's default
 /// `ResolveTextRecursionDepth`).
@@ -9,6 +9,34 @@ pub(crate) const MAX_DEPTH: usize = 6;
 /// How much text resolving one piece of text may produce, in bytes. KiCad has no limit, so a
 /// value referring to itself many times grows exponentially with [`MAX_DEPTH`].
 pub(crate) const MAX_EXPANSION: usize = 64 * 1024;
+
+/// How much text can still be found for the variables in one piece of text.
+pub(crate) struct TextBudget<'a> {
+    /// The rest of [`MAX_EXPANSION`].
+    left: Cell<usize>,
+
+    /// That of the design.
+    all: &'a Budget,
+}
+
+impl<'a> TextBudget<'a> {
+    pub(crate) fn new(all: &'a Budget) -> Self {
+        Self { left: Cell::new(if all.is_exceeded() { 0 } else { MAX_EXPANSION }), all }
+    }
+
+    pub(crate) fn is_used_up(&self) -> bool {
+        self.left.get() == 0
+    }
+
+    /// `text`, if the budget covers its length, which is then taken from it; otherwise `None`, with
+    /// the budget used up.
+    pub(crate) fn charge(&self, text: String) -> Option<String> {
+        let left = self.left.get().checked_sub(text.len()).filter(|_| !self.is_used_up());
+        let left = left.filter(|_| self.all.spend(text.len()).is_ok());
+        self.left.set(left.unwrap_or(0));
+        left.map(|_| text)
+    }
+}
 
 /// Expands each `${token}` in `source` with `resolve`, leaving a token it cannot resolve as
 /// `${token}`, as KiCad's `ExpandTextVars` does in its ERC context.
@@ -110,13 +138,13 @@ fn closing_brace(chars: &[char], start: usize) -> Option<usize> {
 pub(crate) fn resolve_text_vars(
     source: &str,
     depth: usize,
-    budget: &Cell<usize>,
+    budget: &TextBudget<'_>,
     resolve: &dyn Fn(&str, usize) -> Option<String>,
 ) -> String {
     let mut text = source.to_owned();
     let mut depth = depth;
 
-    while (text.contains("${") || text.contains("@{")) && budget.get() > 0 {
+    while (text.contains("${") || text.contains("@{")) && !budget.is_used_up() {
         depth += 1;
 
         if depth > MAX_DEPTH {
@@ -125,7 +153,7 @@ pub(crate) fn resolve_text_vars(
 
         let pass = depth;
         let expanded = expand_text_vars(&text, 0, &|token| {
-            resolve(token, pass).and_then(|value| charge(budget, value))
+            if budget.is_used_up() { None } else { budget.charge(resolve(token, pass)?) }
         });
 
         if expanded == text {
@@ -145,21 +173,6 @@ pub(crate) fn finalize(text: String) -> String {
         text.replace("\\${", "${").replace("\\@{", "@{")
     } else {
         text
-    }
-}
-
-/// `text`, if `budget` covers its length, which is then taken from it; otherwise `None`, with
-/// the budget used up.
-pub(crate) fn charge(budget: &Cell<usize>, text: String) -> Option<String> {
-    match budget.get().checked_sub(text.len()) {
-        Some(left) if budget.get() > 0 => {
-            budget.set(left);
-            Some(text)
-        }
-        _ => {
-            budget.set(0);
-            None
-        }
     }
 }
 
@@ -192,7 +205,8 @@ mod tests {
 
     #[test]
     fn passes() {
-        let budget = Cell::new(MAX_EXPANSION);
+        let all = Budget::unlimited();
+        let budget = TextBudget::new(&all);
         let resolve = |token: &str, depth: usize| match token {
             "A" => Some("${B}".to_owned()),
             "B" => Some(format!("b{depth}")),
@@ -205,7 +219,8 @@ mod tests {
         assert_eq!(finalize(resolve_text_vars(r"\${A}", 0, &budget, &resolve)), "${A}");
 
         // A value that grows each pass stops at the depth limit, within the budget.
-        let budget = Cell::new(MAX_EXPANSION);
+        let all = Budget::unlimited();
+        let budget = TextBudget::new(&all);
         let grown = resolve_text_vars("${SELF}", 0, &budget, &resolve);
         assert_eq!(grown.len(), "${SELF}".len() * 64);
     }

@@ -8,7 +8,7 @@ use {
         geometry::{Kind, SheetIslands, sheet_islands},
         names::{PinNameFact, PinNameReference, pin_net_name, uuid_hash},
     },
-    kanga_kicad_common::{Uuid, sort_leniently, str_num_cmp},
+    kanga_kicad_common::{Budget, Uuid, sort_leniently, str_num_cmp},
     kanga_kicad_design::{Design, Nets, is_label_operating_point},
     kanga_kicad_net_class::{ClassNames, ClassNamesMerger},
     kanga_kicad_net_name::escape_net_name,
@@ -310,6 +310,7 @@ struct Source {
 }
 
 /// The design's nets and buses.
+#[derive(Default)]
 pub(crate) struct Graph {
     pub components: Vec<Component>,
 
@@ -336,8 +337,9 @@ pub(crate) struct PinInfo {
     pub position: crate::geometry::Position,
 }
 
-/// Works out the nets and buses of `design`.
+/// Works out the nets and buses of `design`. There are none if its budget is not enough.
 pub(crate) fn build(design: &Design<'_>, aliases: &BusAliases) -> Graph {
+    let budget = design.budget();
     let sheets = design.sheets.len();
     let mut ranked: Vec<usize> = (0..sheets).collect();
     ranked.sort_by(|a, b| design.sheets[*a].path.path.cmp(&design.sheets[*b].path.path));
@@ -387,7 +389,11 @@ pub(crate) fn build(design: &Design<'_>, aliases: &BusAliases) -> Graph {
             sheet_sources(design, sheet, &islands, &paths, &children, aliases, &mut schemas);
 
         for island in &islands.islands {
-            records.push(record(sheet, island, &sources, &order));
+            records.push(record(sheet, island, &sources, &order, budget));
+        }
+
+        if budget.is_exceeded() {
+            return Graph::default();
         }
     }
 
@@ -411,9 +417,13 @@ pub(crate) fn build(design: &Design<'_>, aliases: &BusAliases) -> Graph {
     for partition in partition(&bundle_nodes, &order) {
         let parent = components.len();
         let (component, mut bound) =
-            bind_bundle(&partition, &records, &record_index, parent, &order);
+            bind_bundle(&partition, &records, &record_index, parent, &order, budget);
         components.push(component);
         slots.append(&mut bound);
+
+        if budget.is_exceeded() {
+            return Graph::default();
+        }
     }
 
     // Then nets: their records and the bus members, joined by name.
@@ -446,15 +456,20 @@ pub(crate) fn build(design: &Design<'_>, aliases: &BusAliases) -> Graph {
 
     for partition in partition(&signal_nodes, &order) {
         let mut component =
-            derive_signal(&partition, &records, &record_index, &slots, &slot_index, &order);
+            derive_signal(&partition, &records, &record_index, &slots, &slot_index, &order, budget);
 
         for slot in &component.slots {
             if let Some(&slot) = slot_index.get(slot) {
-                merger.merge(&mut component.classes, &components[slots[slot].parent].classes);
+                let classes = &components[slots[slot].parent].classes;
+                merger.merge(&mut component.classes, classes, budget);
             }
         }
 
         components.push(component);
+
+        if budget.is_exceeded() {
+            return Graph::default();
+        }
     }
 
     name_components(&mut components, &slots, &slot_index, &order);
@@ -557,17 +572,20 @@ fn sheet_path_text(design: &Design<'_>, sheet: usize) -> String {
     for (position, &index) in chain.iter().enumerate() {
         let use_ = &design.sheets[index];
 
-        if position == 0 {
-            if design.project.top_level.len() > 1 {
-                text.push_str(&escape_net_name(&use_.path.name));
-                text.push('/');
-            }
-
+        let name = if position > 0 {
+            design.text(Nets::Pending).resolve_sheet_text(index, &unescape(&use_.path.name))
+        } else if design.project.top_level.len() > 1 {
+            use_.path.name.clone()
+        } else {
             continue;
+        };
+        let name = escape_net_name(&name);
+
+        if design.budget().spend(name.len()).is_err() {
+            break;
         }
 
-        let name = design.text(Nets::Pending).resolve_sheet_text(index, &unescape(&use_.path.name));
-        text.push_str(&escape_net_name(&name));
+        text.push_str(&name);
         text.push('/');
     }
 
@@ -595,6 +613,10 @@ fn shown_pin_names<'d>(design: &Design<'d>, index: usize) -> HashMap<String, BTr
             && crate::geometry::effective_type(pin, alternate) != PinType::NoConnect
         {
             let shown = alternate.map_or_else(|| pin.name.clone(), str::to_owned);
+            let bytes = size_of::<(String, BTreeSet<&str>)>() + shown.len();
+            if design.budget().spend(bytes).is_err() {
+                break;
+            }
             by_name.entry(shown).or_default().insert(&pin.number);
         }
     }
@@ -614,13 +636,14 @@ fn sheet_sources(
     aliases: &BusAliases,
     schemas: &mut HashMap<String, Option<Rc<BusSchema>>>,
 ) -> HashMap<Uuid, Source> {
+    let budget = design.budget();
     let mut sources = HashMap::new();
     let path = &paths[sheet];
     let depth = design.sheets[sheet].path.path.0.len();
     let mut parse = |name: &str| {
         schemas
             .entry(name.to_owned())
-            .or_insert_with(|| BusSchema::parse(name, aliases).map(Rc::new))
+            .or_insert_with(|| BusSchema::parse(name, aliases, budget).map(Rc::new))
             .clone()
     };
 
@@ -628,6 +651,11 @@ fn sheet_sources(
         let unscoped =
             matches!(priority, Priority::Global | Priority::GlobalPowerPin | Priority::Pin);
         let path = if unscoped { String::new() } else { path.clone() };
+
+        // The names are also in what joins the items, and in the nets. The loop below stops if this
+        // is too much.
+        let text = 4 * path.len() + 8 * name.len() + 2 * nc_name.len();
+        let _ = budget.spend(2 * size_of::<Claim>() + text);
 
         Claim {
             priority,
@@ -650,6 +678,10 @@ fn sheet_sources(
     let mut names_of: HashMap<usize, HashMap<String, BTreeSet<&str>>> = HashMap::new();
 
     for item in &islands.items {
+        if budget.is_exceeded() {
+            return HashMap::new();
+        }
+
         match item.kind {
             Kind::Pin => {
                 let Some(index) = item.symbol else { continue };
@@ -672,6 +704,10 @@ fn sheet_sources(
                 let local_parent = lib.power == Some(Power::Local);
 
                 for pin in &item.pins {
+                    if budget.is_exceeded() {
+                        return HashMap::new();
+                    }
+
                     let power_in = pin.pin_type == PinType::PowerIn;
                     let global = power_in && (global_parent || (!local_parent && pin.hidden));
                     let local = power_in && local_parent;
@@ -784,7 +820,7 @@ fn sheet_sources(
         let mut classes = ClassNames::default();
 
         for directive in area.directives.iter().filter_map(|id| sources.get(id)) {
-            classes.merge(&directive.classes);
+            classes.merge(&directive.classes, budget);
         }
 
         if !classes.is_empty() {
@@ -796,7 +832,10 @@ fn sheet_sources(
 
     for (id, classes) in added {
         if let Some(source) = sources.get_mut(&id) {
-            merger.merge(&mut source.classes, &classes);
+            if budget.is_exceeded() {
+                break;
+            }
+            merger.merge(&mut source.classes, &classes, budget);
         }
     }
 
@@ -834,6 +873,7 @@ fn record(
     island: &crate::geometry::Island,
     sources: &HashMap<Uuid, Source>,
     order: &Order,
+    budget: &Budget,
 ) -> Record {
     let mut claims: Vec<Claim> = Vec::new();
     let mut witnesses: Vec<Uuid> = Vec::new();
@@ -842,7 +882,7 @@ fn record(
 
     for id in &island.ids {
         let Some(source) = sources.get(id) else { continue };
-        classes.merge(&source.classes);
+        classes.merge(&source.classes, budget);
 
         if let Some(claim) = &source.claim {
             claims.push(claim.clone());
@@ -1003,6 +1043,7 @@ fn bind_bundle(
     record_index: &HashMap<(usize, Uuid), usize>,
     parent: usize,
     order: &Order,
+    budget: &Budget,
 ) -> (Component, Vec<Slot>) {
     let mut items = Vec::new();
     let mut own_records = Vec::new();
@@ -1015,10 +1056,22 @@ fn bind_bundle(
         let record = &records[index];
         items.extend(record.items.iter().map(|&uuid| ItemKey { uuid, sheet: *sheet }));
         own_records.push(index);
-        classes.merge(&record.classes);
+        classes.merge(&record.classes, budget);
 
         for (position, claim) in record.claims.iter().enumerate() {
             if let Some(schema) = &claim.schema {
+                // Many labels can be for the same large bus. This is for the names here, and for
+                // the slot and what joins it to others.
+                let bytes = schema.leaves.iter().map(|leaf| {
+                    let groups = leaf.group_path.iter().map(|group| group.len() + 1).sum::<usize>();
+                    let text = 2 * claim.path.len() + 6 * leaf.name.len();
+                    let local = 2 * (groups + leaf.local_name.len());
+                    size_of::<Slot>() + size_of::<NameKey>() + text + local
+                });
+                if budget.spend(bytes.sum()).is_err() {
+                    break;
+                }
+
                 let leaves = schema
                     .leaves
                     .iter()
@@ -1221,6 +1274,7 @@ fn derive_signal(
     slots: &[Slot],
     slot_index: &HashMap<SlotKey, usize>,
     order: &Order,
+    budget: &Budget,
 ) -> Component {
     let mut summary = Summary::default();
     let mut items = Vec::new();
@@ -1237,7 +1291,7 @@ fn derive_signal(
                 let record = &records[index];
                 items.extend(record.items.iter().map(|&uuid| ItemKey { uuid, sheet: *sheet }));
                 own_records.push(index);
-                classes.merge(&record.classes);
+                classes.merge(&record.classes, budget);
                 no_connect_marker |= record.no_connect.is_some();
                 let witnesses: Vec<ItemKey> =
                     record.witnesses.iter().map(|&uuid| ItemKey { uuid, sheet: *sheet }).collect();

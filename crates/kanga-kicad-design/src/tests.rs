@@ -3,7 +3,7 @@
 use {
     super::*,
     crate::text::MAX_EXPANSION,
-    kanga_kicad_common::Uuid,
+    kanga_kicad_common::{OverBudget, Uuid},
     kanga_kicad_project::{LoadOptions, MemoryFiles},
     kanga_kicad_schematic::InstancePath,
 };
@@ -794,4 +794,35 @@ fn runaway_title_block() {
     let design = Design::new(&project, &DesignOptions::default());
     let value = design.shown_field(0, "Value").unwrap();
     assert!(value.len() <= 2 * text::MAX_EXPANSION, "{}", value.len());
+}
+
+/// What there is no memory for is left out, and the design says so.
+#[test]
+fn memory() {
+    let project = project(&[
+        ("demo.kicad_pro", format!(r#"{{"text_variables": {{"LONG": "{}"}}}}"#, "x".repeat(1_000))),
+        (
+            "demo.kicad_sch",
+            schematic(1, &(symbol(10, "Device:R", &[("Value", "1k")], "", &[]) + root_pages())),
+        ),
+    ]);
+    let design = |bytes| Design::new(&project, &DesignOptions::default().max_bytes(bytes));
+
+    let full = design(u64::MAX);
+    let needed = full.budget().spent();
+    assert_eq!(full.symbols.len(), 1);
+    let exact = design(needed);
+    assert_eq!((exact.symbols.len(), exact.budget().check()), (1, Ok(())));
+    let less = design(needed - 1);
+    assert_eq!(less.budget().check(), Err(OverBudget { limit: needed - 1 }));
+    assert!(design(1).symbols.is_empty());
+
+    // Text is resolved until there is no memory left for it.
+    let design = design(needed + 1_500);
+    assert_eq!(design.resolve_sheet_text(0, "${LONG}").len(), 1_000);
+    assert!(!design.budget().is_exceeded());
+    assert_eq!(design.resolve_sheet_text(0, "${LONG}"), "${LONG}");
+    assert!(design.budget().is_exceeded());
+    // Even short text is not resolved then, as all would look right otherwise.
+    assert_eq!(design.resolve_sheet_text(0, "${PROJECTNAME}"), "${PROJECTNAME}");
 }

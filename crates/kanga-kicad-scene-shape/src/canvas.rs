@@ -2,7 +2,7 @@
 
 use {
     crate::curve::Vector,
-    kanga_kicad_common::Color as KicadColor,
+    kanga_kicad_common::{Budget, Color as KicadColor},
     kanga_scene::{Color, Geometry, Paint, Point, Shape, Stroke},
 };
 
@@ -27,14 +27,21 @@ pub fn polyline(points: &[Vector], closed: bool) -> Geometry {
     Geometry::Polyline { points: points.iter().copied().map(point).collect(), closed }
 }
 
-/// Collects shapes.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Canvas {
+/// Collects shapes, as long as there is memory for them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Canvas<'a> {
     /// The shapes drawn so far.
     pub shapes: Vec<Shape>,
+
+    budget: &'a Budget,
 }
 
-impl Canvas {
+impl<'a> Canvas<'a> {
+    /// An empty canvas. Shapes that `budget` is not enough for are left out.
+    pub fn new(budget: &'a Budget) -> Self {
+        Self { shapes: Vec::new(), budget }
+    }
+
     /// Draws lines with a solid pen.
     pub fn stroke(&mut self, layer: impl Into<u32>, width: u32, paint: Paint, geometry: Geometry) {
         let stroke = Stroke { width, paint, dashes: Vec::new() };
@@ -54,6 +61,39 @@ impl Canvas {
         fill: Option<Paint>,
         geometry: Geometry,
     ) {
-        self.shapes.push(Shape { layer: layer.into(), stroke, fill, geometry });
+        let points = match &geometry {
+            Geometry::Polyline { points, .. } => size_of_val(points.as_slice()),
+            Geometry::Lines(lines) => lines.iter().map(|line| line_bytes(line.len())).sum(),
+            Geometry::Circle { .. } | Geometry::Arc { .. } | Geometry::Image { .. } => 0,
+        };
+        if self.budget.spend(points).is_ok() {
+            self.push(Shape { layer: layer.into(), stroke, fill, geometry });
+        }
     }
+
+    /// Makes room for a line with some number of points, and tells whether there is any. Shapes can
+    /// have very many lines, so this is for [`lines`](Self::lines) that are still being made.
+    pub(crate) fn has_room(&self, points: usize) -> bool {
+        self.budget.spend(line_bytes(points)).is_ok()
+    }
+
+    /// Draws lines that [there was room for](Self::has_room), if there are any.
+    pub(crate) fn lines(&mut self, layer: u32, width: u32, paint: Paint, lines: Vec<Vec<Point>>) {
+        if !lines.is_empty() {
+            let stroke = Some(Stroke { width, paint, dashes: Vec::new() });
+            self.push(Shape { layer, stroke, fill: None, geometry: Geometry::Lines(lines) });
+        }
+    }
+
+    fn push(&mut self, shape: Shape) {
+        let dashes = shape.stroke.iter().map(|stroke| size_of_val(stroke.dashes.as_slice()));
+        if self.budget.spend(size_of::<Shape>() + dashes.sum::<usize>()).is_ok() {
+            self.shapes.push(shape);
+        }
+    }
+}
+
+/// What one of the lines in [`Geometry::Lines`] takes.
+fn line_bytes(points: usize) -> usize {
+    size_of::<Vec<Point>>() + points * size_of::<Point>()
 }

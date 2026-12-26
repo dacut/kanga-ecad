@@ -7,14 +7,13 @@ use {
         Attributes, Design,
         sheet::sheet_attributes,
         symbol::{field_text, symbol_attributes, unit_name, variant_lib_symbol},
-        text::{MAX_EXPANSION, charge, expand_text_vars, finalize, resolve_text_vars},
+        text::{TextBudget, expand_text_vars, finalize, resolve_text_vars},
     },
     kanga_kicad_common::{TitleBlock, Uuid},
     kanga_kicad_schematic::{
         PlacedPin, SHEET_FILE_FIELD, SHEET_NAME_FIELD, SHEET_REF_SUFFIX_FIELD, Variant,
     },
     kanga_kicad_symbol::{Pin, Symbol, unescape},
-    std::cell::Cell,
 };
 
 /// Field names that simulation models use; a symbol without them reads them as empty.
@@ -91,7 +90,7 @@ impl DesignText<'_> {
     pub fn shown_field(&self, symbol: usize, name: &str) -> Option<String> {
         let use_ = self.design.symbols.get(symbol)?;
         let index = use_.symbol.properties.iter().position(|p| p.name == name)?;
-        let run = Run::new(self.nets);
+        let run = Run::new(self.design, self.nets);
         let variant = self.design.variant();
         Some(finalize(self.design.symbol_field_shown(&run, symbol, index, variant, 0)))
     }
@@ -103,7 +102,7 @@ impl DesignText<'_> {
             return text.to_owned();
         }
 
-        let run = Run::new(self.nets);
+        let run = Run::new(self.design, self.nets);
         let variant = self.design.variant();
         finalize(resolve_text_vars(text, 0, &run.budget, &|token, depth| {
             self.design.symbol_var(&run, symbol, variant, token, depth + 1)
@@ -129,7 +128,7 @@ impl DesignText<'_> {
             return text.to_owned();
         }
 
-        let run = Run::new(self.nets);
+        let run = Run::new(self.design, self.nets);
         finalize(resolve_text_vars(text, 0, &run.budget, &|token, depth| {
             variables(token).or_else(|| self.design.sheet_var(&run, sheet, token, depth + 1))
         }))
@@ -141,7 +140,7 @@ impl DesignText<'_> {
         if sheet >= self.design.sheets.len() {
             return String::new();
         }
-        finalize(self.design.sheet_field_shown(&Run::new(self.nets), sheet, name, 0))
+        finalize(self.design.sheet_field_shown(&Run::new(self.design, self.nets), sheet, name, 0))
     }
 }
 
@@ -171,9 +170,9 @@ impl Design<'_> {
     /// variables, `${PROJECTNAME}`, and the current date and time when the
     /// [options](crate::DesignOptions) give them. Other variables are left as written.
     pub fn resolve_project_text(&self, text: &str) -> String {
-        let budget = Cell::new(MAX_EXPANSION);
+        let budget = TextBudget::new(&self.budget);
         expand_text_vars(text, 0, &|token| {
-            self.project_var(token).and_then(|value| charge(&budget, value))
+            self.project_var(token).and_then(|value| budget.charge(value))
         })
     }
 
@@ -755,7 +754,7 @@ impl Design<'_> {
         };
 
         let value = expand_text_vars(&value, 0, &|token| {
-            self.project_var(token).and_then(|value| charge(&run.budget, value))
+            self.project_var(token).and_then(|value| run.budget.charge(value))
         });
         (value != format!("${{{token}}}")).then_some(value)
     }
@@ -918,13 +917,13 @@ fn is_result_format(rest: &str) -> bool {
 
 /// What everything that one resolution does shares.
 struct Run<'a> {
-    budget: Cell<usize>,
+    budget: TextBudget<'a>,
     nets: Nets<'a>,
 }
 
 impl<'a> Run<'a> {
-    fn new(nets: Nets<'a>) -> Self {
-        Self { budget: Cell::new(MAX_EXPANSION), nets }
+    fn new(design: &'a Design<'_>, nets: Nets<'a>) -> Self {
+        Self { budget: TextBudget::new(&design.budget), nets }
     }
 }
 

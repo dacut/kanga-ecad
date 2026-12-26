@@ -4,7 +4,7 @@ use {
     crate::{Drawing, SchematicLayer, line::net_paint, position, text::with_name, vector},
     kanga_kicad_common::{Angle, HorizontalAlign, Property, SchCoord, TextEffects, Uuid},
     kanga_kicad_design::{ItemNets as _, is_label_operating_point},
-    kanga_kicad_scene_shape::{Canvas, draw_text, paint, point, polyline, text_bounds, text_style},
+    kanga_kicad_scene_shape::{draw_text, paint, point, polyline, text_bounds, text_style},
     kanga_kicad_schematic::{
         INTERSHEET_REFS_FIELD, Item, Label, LabelKind, LabelShape, NET_CLASS_FIELD, SheetPin,
         SheetSide,
@@ -270,7 +270,15 @@ impl<'a> Drawing<'a> {
                 if let Item::Label(label) = item
                     && label.kind == LabelKind::Global
                 {
-                    pages.entry(self.matched_text(index, label)).or_default().insert(page.clone());
+                    let text = self.matched_text(index, label);
+                    let bytes = size_of::<(String, BTreeSet<(usize, String)>)>()
+                        + size_of_val(&page)
+                        + page.1.len()
+                        + text.len();
+                    if self.design.budget().spend(bytes).is_err() {
+                        return pages;
+                    }
+                    pages.entry(text).or_default().insert(page.clone());
                 }
             }
         }
@@ -339,7 +347,7 @@ impl<'a> Drawing<'a> {
     }
 
     fn flag(&self, flag: &Flag<'_>) -> Vec<Shape> {
-        let mut canvas = Canvas::default();
+        let mut canvas = self.canvas();
         let style = self.options.text_style(flag.effects, flag.side.angle());
         let own_width = text_style(flag.effects, Angle::ZERO, SchCoord(0)).stroke_width;
 

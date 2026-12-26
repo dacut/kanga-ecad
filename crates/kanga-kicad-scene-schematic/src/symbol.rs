@@ -34,6 +34,12 @@ impl Drawing<'_> {
         if let Some(definition) = use_.variant_lib_symbol.or(use_.lib_symbol) {
             let unit = u32::try_from(use_.unit).unwrap_or(0);
             let body_style = u32::try_from(placed.body_style).unwrap_or(0);
+
+            // This copy is soon gone, but a large symbol can be used very often.
+            let items = definition.units.iter().map(|part| size_of_val(part.items.as_slice()));
+            if design.budget().spend(items.sum()).is_err() {
+                return;
+            }
             let mut symbol = definition.clone();
             let pins = self.resolve(&mut symbol, index, unit, body_style);
 
@@ -46,7 +52,8 @@ impl Drawing<'_> {
                 hidden_pins: self.options.hidden_pins,
                 hidden_fields: self.options.hidden_fields,
             };
-            let parts = placed_symbol(&symbol, unit, body_style, &placement, &options);
+            let parts =
+                placed_symbol(&symbol, unit, body_style, &placement, &options, design.budget());
 
             let mut body = Vec::new();
             let mut pin_parts = Vec::new();
@@ -93,7 +100,7 @@ impl Drawing<'_> {
             if is_label && field.name == "Value" {
                 let area = placed_field_bounds(placed, &placement, field, &text);
                 let upright = is_vertical(field.angle) == placement.swaps_axes();
-                shapes.extend(label_icon(area, upright));
+                shapes.extend(label_icon(self.canvas(), area, upright));
             }
             let id = SheetPart::Field(field_index as u32).id(placed.uuid);
             self.push_part(id, Some(placed.uuid), not_fitted, shapes);
@@ -194,7 +201,7 @@ impl Drawing<'_> {
         style.justify.horizontal = HorizontalAlign::Center;
         style.justify.vertical = VerticalAlign::Center;
 
-        let mut canvas = Canvas::default();
+        let mut canvas = self.canvas();
         let paint = paint(field.effects.font.color);
         draw_text(&mut canvas, layer, paint, text, vector(center), &style);
         canvas.shapes
@@ -233,7 +240,7 @@ fn is_like_label(symbol: &Symbol) -> bool {
 }
 
 /// The icon in front of a name that is only for its own sheet: a pin as on maps.
-fn label_icon(area: Bounds, upright: bool) -> Vec<Shape> {
+fn label_icon(mut canvas: Canvas<'_>, area: Bounds, upright: bool) -> Vec<Shape> {
     let [left, right, bottom] = [area.left, area.right, area.bottom].map(|v| v as f64);
     let [width, height] = [area.width(), area.height()].map(|v| v as f64);
     let (origin, size) = if upright {
@@ -256,7 +263,6 @@ fn label_icon(area: Bounds, upright: bool) -> Vec<Shape> {
         [[across, shoulder], [across, -0.4], [across / 2.0, -0.25], [across / 2.0, 0.0]],
     ];
 
-    let mut canvas = Canvas::default();
     let layer = SchematicLayer::Value;
     let width = (size / 10.0) as u32;
     for curve in curves {

@@ -6,7 +6,7 @@ use {
         curve::Vector,
     },
     kanga_kicad_common::{Angle, HorizontalAlign, Margins, SchCoord, TextEffects, VerticalAlign},
-    kanga_scene::{Bounds, Geometry, Paint},
+    kanga_scene::{Bounds, Paint},
     kanga_stroke_font::{TextStyle, text_box, wrap_text},
 };
 
@@ -22,13 +22,13 @@ pub fn draw_text(
     let position = point(position);
     let mut lines = Vec::new();
     kanga_stroke_font::draw_text(text, (position.x, position.y), style, |stroke| {
-        lines.push(stroke.iter().copied().map(point).collect());
+        if canvas.has_room(stroke.len()) {
+            lines.push(stroke.iter().copied().map(point).collect());
+        }
     });
 
-    if !lines.is_empty() {
-        let width = u32::try_from(style.stroke_width).unwrap_or(0);
-        canvas.stroke(layer, width, paint, Geometry::Lines(lines));
-    }
+    let width = u32::try_from(style.stroke_width).unwrap_or(0);
+    canvas.lines(layer.into(), width, paint, lines);
 }
 
 /// The style of text with some effects at an angle. `width` is that of the lines of text that does

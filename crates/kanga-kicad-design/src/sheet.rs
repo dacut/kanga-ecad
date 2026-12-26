@@ -3,16 +3,16 @@
 use {
     crate::{
         Attributes, Field,
-        text::{MAX_DEPTH, MAX_EXPANSION, charge, expand_text_vars},
+        text::{MAX_DEPTH, TextBudget, expand_text_vars},
     },
-    kanga_kicad_common::Property,
+    kanga_kicad_common::{Budget, Property},
     kanga_kicad_project::{Project, SheetPath, strip_virtual_root},
     kanga_kicad_schematic::{
         InstancePath, SHEET_FILE_FIELD, SHEET_NAME_FIELD, SHEET_REF_SUFFIX_FIELD, Schematic, Sheet,
         SheetInstance,
     },
     kanga_kicad_symbol::unescape,
-    std::{cell::Cell, collections::HashMap},
+    std::collections::HashMap,
 };
 
 /// One use of a sheet in the hierarchy, with what that use resolves to.
@@ -66,6 +66,7 @@ impl DesignSheet<'_> {
 pub(crate) fn resolve_sheets<'a>(
     project: &'a Project,
     variant: Option<&str>,
+    budget: &Budget,
 ) -> Vec<DesignSheet<'a>> {
     let mut index: HashMap<&InstancePath, Vec<usize>> = HashMap::new();
     for (i, path) in project.hierarchy.iter().enumerate() {
@@ -134,7 +135,11 @@ pub(crate) fn resolve_sheets<'a>(
                 .filter_map(|&above| sheets[above].sheet)
                 .map(|sheet| sheet.properties.as_slice())
                 .collect();
-            suffix.push_str(&sheet_ref_suffix(sheet, &above));
+            let own = sheet_ref_suffix(sheet, &above, budget);
+            if budget.spend(own.len()).is_err() {
+                return sheets;
+            }
+            suffix.push_str(&own);
         }
 
         sheets[i].ref_suffix = suffix;
@@ -229,7 +234,7 @@ fn sheet_fields(
 
 /// The sheet's own reference suffix, with references to user fields of the sheet or, failing
 /// that, of the sheets above it (nearest first) expanded (KiCad's `SCH_SHEET::GetRefSuffix`).
-fn sheet_ref_suffix(sheet: &Sheet, above: &[&[Property]]) -> String {
+fn sheet_ref_suffix(sheet: &Sheet, above: &[&[Property]], budget: &Budget) -> String {
     let Some(text) = sheet.properties.iter().find(|p| p.name == SHEET_REF_SUFFIX_FIELD) else {
         return String::new();
     };
@@ -240,13 +245,13 @@ fn sheet_ref_suffix(sheet: &Sheet, above: &[&[Property]]) -> String {
 
     let mut scopes = vec![sheet.properties.as_slice()];
     scopes.extend_from_slice(above);
-    let budget = Cell::new(MAX_EXPANSION);
+    let budget = TextBudget::new(budget);
     let expanded = expand_text_vars(&unescape(&text.value), 0, &|token| {
         suffix_field(&scopes, token, 0, &budget)
     });
 
     // A suffix that outgrew the budget is not a usable suffix.
-    if budget.get() == 0 { String::new() } else { expanded }
+    if budget.is_used_up() { String::new() } else { expanded }
 }
 
 /// The value of the first user field named `token` in `scopes`, with its own references
@@ -259,7 +264,7 @@ fn suffix_field(
     scopes: &[&[Property]],
     token: &str,
     depth: usize,
-    budget: &Cell<usize>,
+    budget: &TextBudget<'_>,
 ) -> Option<String> {
     let property = scopes.iter().find_map(|fields| fields.iter().find(|p| p.name == token))?;
 
@@ -267,13 +272,13 @@ fn suffix_field(
         return None;
     }
 
-    let value = charge(budget, unescape(&property.value))?;
+    let value = budget.charge(unescape(&property.value))?;
 
     if value.contains("${") && depth < MAX_DEPTH {
         let depth = depth + 1;
         let expanded =
             expand_text_vars(&value, depth, &|token| suffix_field(scopes, token, depth, budget));
-        charge(budget, expanded)
+        budget.charge(expanded)
     } else {
         Some(value)
     }

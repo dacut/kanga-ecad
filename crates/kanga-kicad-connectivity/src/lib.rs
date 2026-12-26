@@ -177,6 +177,8 @@ impl Connectivity {
     /// Bus aliases are the project's ([`Project::bus_aliases`]), and so are net classes, to which
     /// labels and rule areas in the schematics add nets.
     ///
+    /// There are no nets if the design's [budget](Design::budget) is not enough.
+    ///
     /// [`Project::bus_aliases`]: kanga_kicad_project::Project::bus_aliases
     pub fn new(design: &Design<'_>) -> Self {
         let aliases = design.project.bus_aliases();
@@ -206,7 +208,7 @@ impl Connectivity {
                 .collect(),
             ..Connectivity::default()
         };
-        let mut classes = net_classes.resolver(&assignments);
+        let mut classes = net_classes.resolver(&assignments, design.budget());
 
         for (position, (name, index)) in named.into_iter().enumerate() {
             let component = &graph.components[index];

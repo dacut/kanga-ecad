@@ -6,6 +6,7 @@ use {
         names::ClassNames,
         pattern::{MAX_REGEX_BYTES, Pattern, is_literal},
     },
+    kanga_kicad_common::Budget,
     kanga_kicad_json::Json,
     kanga_kicad_net_name::{MAX_MEMBER_BYTES, MAX_MEMBERS, expand_bus},
     kanga_kicad_project::ProjectFile,
@@ -198,12 +199,18 @@ impl NetClasses {
     /// The class to use for the net or bus with the name `net`, as [`Resolver::effective`] gives it.
     /// For more than one net, use a [`resolver`](Self::resolver).
     pub fn effective(&self, net: &str, assignments: &Assignments) -> Arc<EffectiveClass> {
-        self.resolver(assignments).effective(net)
+        self.resolver(assignments, &Budget::unlimited()).effective(net)
     }
 
-    /// Finds the classes of nets, given the classes that schematics put them in.
-    pub fn resolver<'a>(&'a self, assignments: &'a Assignments) -> Resolver<'a> {
-        Resolver { classes: self, assignments, combined: HashMap::new(), assigned: HashMap::new() }
+    /// Finds the classes of nets, given the classes that schematics put them in. If `budget` is not
+    /// enough for one, the net gets the default class.
+    pub fn resolver<'a>(
+        &'a self,
+        assignments: &'a Assignments,
+        budget: &'a Budget,
+    ) -> Resolver<'a> {
+        let (combined, assigned) = (HashMap::new(), HashMap::new());
+        Resolver { classes: self, assignments, budget, combined, assigned }
     }
 
     /// Makes one class of those with the given names, of which there is at least one.
@@ -240,6 +247,7 @@ impl NetClasses {
 pub struct Resolver<'a> {
     classes: &'a NetClasses,
     assignments: &'a Assignments,
+    budget: &'a Budget,
 
     /// Those so far, by the names of the classes in them.
     combined: HashMap<BTreeSet<&'a str>, Arc<EffectiveClass>>,
@@ -274,8 +282,20 @@ impl<'a> Resolver<'a> {
         if names.is_empty() {
             return self.class_of_members(net);
         }
-        let entry = self.combined.entry(names);
-        let class = entry.or_insert_with_key(|names| Arc::new(classes.combine(names))).clone();
+        let class = match self.combined.get(&names) {
+            Some(class) => class.clone(),
+            None => {
+                // The names are in a list and joined. Each net can be in other classes.
+                let bytes = names.iter().map(|name| size_of::<String>() + 2 * name.len());
+                let bytes = size_of::<EffectiveClass>() + bytes.sum::<usize>();
+                if self.budget.spend(bytes).is_err() {
+                    return classes.default_effective.clone();
+                }
+                let class = Arc::new(classes.combine(&names));
+                self.combined.insert(names, class.clone());
+                class
+            }
+        };
         if let Some(address) = address {
             self.assigned.insert(address, class.clone());
         }
@@ -469,7 +489,8 @@ mod tests {
         let classes = &shared.named[&format!("0{long}1")];
         assert!(Arc::ptr_eq(&classes[0], &shared.named[&format!("0{long}2")][0]));
         let none = Assignments::new();
-        let mut resolver = shared.resolver(&none);
+        let unlimited = Budget::unlimited();
+        let mut resolver = shared.resolver(&none, &unlimited);
         let first = resolver.effective(&format!("0{long}1"));
         assert!(Arc::ptr_eq(&first, &resolver.effective(&format!("1{long}2"))));
     }
@@ -525,5 +546,18 @@ mod tests {
         ] {
             assert_eq!(update_overbars(old), new, "{old}");
         }
+    }
+
+    #[test]
+    fn memory() {
+        let classes = NetClasses::default();
+        let assigned = assignments(&[("A", &["First"]), ("B", &["Second"])]);
+        let budget = Budget::new(size_of::<EffectiveClass>() as u64 + 100);
+        let mut resolver = classes.resolver(&assigned, &budget);
+        assert_eq!(resolver.effective("A").name, "First,Default");
+        assert_eq!(resolver.effective("B").name, "Default");
+        assert!(budget.is_exceeded());
+        // This one is there already.
+        assert_eq!(resolver.effective("A").name, "First,Default");
     }
 }

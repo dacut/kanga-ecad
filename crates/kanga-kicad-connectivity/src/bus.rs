@@ -2,6 +2,7 @@
 //! (`I2C{SDA SCL}`), and aliases.
 
 use {
+    kanga_kicad_common::Budget,
     kanga_kicad_net_name::{
         GroupBus, MAX_MEMBER_BYTES, MAX_MEMBERS, escape_net_name, parse_group, parse_vector,
     },
@@ -59,13 +60,15 @@ pub(crate) struct BusSchema {
 
 impl BusSchema {
     /// Parses bus text (escaped for nets), or `None` for a name that is not a bus, text that is
-    /// malformed, or an alias that refers to itself.
-    pub fn parse(text: &str, aliases: &BusAliases) -> Option<Self> {
+    /// malformed, or an alias that refers to itself. Its members are charged to `budget`, without
+    /// which there is no bus either.
+    pub fn parse(text: &str, aliases: &BusAliases, budget: &Budget) -> Option<Self> {
         let mut parser = Parser {
             aliases: aliases.iter().map(|(k, v)| (k.trim().to_owned(), v)).collect(),
             active: BTreeSet::new(),
             steps: 0,
             bytes: 0,
+            budget,
             schema: BusSchema {
                 shape: Shape::Group,
                 prefix: String::new(),
@@ -134,6 +137,7 @@ struct Parser<'a> {
     /// The length of all the names of members so far, with those of their groups.
     bytes: usize,
 
+    budget: &'a Budget,
     schema: BusSchema,
 }
 
@@ -216,11 +220,13 @@ impl Parser<'_> {
 
     /// Adds a member, or returns `false` if the bus would have too many.
     fn add_leaf(&mut self, local: &str, prefix: &str, path: &[String]) -> bool {
-        self.bytes += prefix.len() + 2 * local.len() + path.iter().map(String::len).sum::<usize>();
+        let bytes = prefix.len() + 2 * local.len() + path.iter().map(String::len).sum::<usize>();
+        self.bytes += bytes;
 
         if self.schema.leaves.len() >= MAX_MEMBERS
             || self.bytes > 4 * MAX_MEMBER_BYTES
             || !self.step()
+            || self.budget.spend(size_of::<Leaf>() + size_of_val(path) + bytes).is_err()
         {
             return false;
         }
@@ -264,6 +270,10 @@ fn find_prefix_end(escaped: &str, plain: &str, plain_end: usize) -> Option<usize
 mod tests {
     use super::*;
 
+    fn parse(text: &str, aliases: &BusAliases) -> Option<BusSchema> {
+        BusSchema::parse(text, aliases, &Budget::unlimited())
+    }
+
     fn names(schema: &BusSchema) -> Vec<&str> {
         schema.leaves.iter().map(|l| l.name.as_str()).collect()
     }
@@ -271,17 +281,17 @@ mod tests {
     #[test]
     fn vectors() {
         let none = BusAliases::new();
-        let d = BusSchema::parse("D[0..3]", &none).unwrap();
+        let d = parse("D[0..3]", &none).unwrap();
         assert_eq!(d.shape, Shape::Vector);
         assert_eq!(d.prefix, "D");
         assert_eq!(names(&d), ["D0", "D1", "D2", "D3"]);
 
-        assert_eq!(names(&BusSchema::parse("A[3..1]", &none).unwrap()), ["A1", "A2", "A3"]);
-        assert_eq!(names(&BusSchema::parse("A[08..10]", &none).unwrap()), ["A08", "A09", "A10"]);
-        assert_eq!(names(&BusSchema::parse("LVDS[0..1]+", &none).unwrap()), ["LVDS0+", "LVDS1+"]);
-        assert!(BusSchema::parse("D[0..0]", &none).is_none());
-        assert!(BusSchema::parse("D0", &none).is_none());
-        assert!(BusSchema::parse("D[0..2000000000]", &none).is_none());
+        assert_eq!(names(&parse("A[3..1]", &none).unwrap()), ["A1", "A2", "A3"]);
+        assert_eq!(names(&parse("A[08..10]", &none).unwrap()), ["A08", "A09", "A10"]);
+        assert_eq!(names(&parse("LVDS[0..1]+", &none).unwrap()), ["LVDS0+", "LVDS1+"]);
+        assert!(parse("D[0..0]", &none).is_none());
+        assert!(parse("D0", &none).is_none());
+        assert!(parse("D[0..2000000000]", &none).is_none());
     }
 
     #[test]
@@ -290,28 +300,28 @@ mod tests {
         aliases.insert("SPI".to_owned(), vec!["MOSI".to_owned(), "MISO".to_owned()]);
         aliases.insert("LOOP".to_owned(), vec!["LOOP".to_owned()]);
 
-        let group = BusSchema::parse("I2C{SDA SCL}", &aliases).unwrap();
+        let group = parse("I2C{SDA SCL}", &aliases).unwrap();
         assert_eq!(group.shape, Shape::Group);
         assert_eq!((group.prefix.as_str(), group.prefix_end), ("I2C", 3));
         assert_eq!(names(&group), ["I2C.SDA", "I2C.SCL"]);
         assert_eq!(group.leaves[0].local_name, "SDA");
 
         // Aliases and vectors inside a group; a brace inside a member is not allowed.
-        let nested = BusSchema::parse("{SPI D[0..1]}", &aliases).unwrap();
+        let nested = parse("{SPI D[0..1]}", &aliases).unwrap();
         assert_eq!(names(&nested), ["MOSI", "MISO", "D0", "D1"]);
-        assert!(BusSchema::parse("{SPI CTRL{A}}", &aliases).is_none());
+        assert!(parse("{SPI CTRL{A}}", &aliases).is_none());
 
         // An alias whose member is a named group nests it.
         aliases.insert("CTRL".to_owned(), vec!["CTRL{A}".to_owned()]);
-        let nested = BusSchema::parse("BUS{CTRL}", &aliases).unwrap();
+        let nested = parse("BUS{CTRL}", &aliases).unwrap();
         assert_eq!(names(&nested), ["BUS.CTRL.A"]);
         assert_eq!(nested.leaves[0].group_path, ["CTRL"]);
 
-        assert!(BusSchema::parse("{LOOP}", &aliases).is_none());
-        assert!(BusSchema::parse("X{", &aliases).is_none());
+        assert!(parse("{LOOP}", &aliases).is_none());
+        assert!(parse("X{", &aliases).is_none());
 
-        let a = BusSchema::parse("{A B C}", &aliases).unwrap();
-        let ab = BusSchema::parse("{B A}", &aliases).unwrap();
+        let a = parse("{A B C}", &aliases).unwrap();
+        let ab = parse("{B A}", &aliases).unwrap();
         assert!(a.strictly_contains(&ab) && !ab.strictly_contains(&a));
         assert_eq!(align(&ab, &a), (vec![(0, 1), (1, 0)], vec![]));
     }
@@ -321,16 +331,13 @@ mod tests {
         let mut aliases = BusAliases::new();
 
         // Too many members in all, though each vector is within the limit.
-        assert!(BusSchema::parse("{A[0..40000] B[0..40000]}", &aliases).is_none());
+        assert!(parse("{A[0..40000] B[0..40000]}", &aliases).is_none());
 
         // A vector too long to expand makes a group invalid, rather than a plain member.
-        assert!(BusSchema::parse("{D[0..65536]}", &aliases).is_none());
+        assert!(parse("{D[0..65536]}", &aliases).is_none());
         let prefix = "G".repeat(100_000);
-        assert!(BusSchema::parse(&format!("{prefix}{{D[0..65535]}}"), &aliases).is_none());
-        assert_eq!(
-            BusSchema::parse("{D[0..65535]}", &aliases).map(|s| s.leaves.len()),
-            Some(65536)
-        );
+        assert!(parse(&format!("{prefix}{{D[0..65535]}}"), &aliases).is_none());
+        assert_eq!(parse("{D[0..65535]}", &aliases).map(|s| s.leaves.len()), Some(65536));
 
         // Aliases that each repeat the one before.
         aliases.insert("E0".to_owned(), vec!["X".to_owned(), "X".to_owned()]);
@@ -340,8 +347,8 @@ mod tests {
             aliases.insert(format!("E{level}"), vec![before.clone(), before]);
         }
 
-        assert!(BusSchema::parse("{E39}", &aliases).is_none());
-        assert_eq!(BusSchema::parse("{E3}", &aliases).map(|s| s.leaves.len()), Some(16));
+        assert!(parse("{E39}", &aliases).is_none());
+        assert_eq!(parse("{E3}", &aliases).map(|s| s.leaves.len()), Some(16));
 
         // Aliases nested too deeply.
         aliases.clear();
@@ -350,7 +357,7 @@ mod tests {
             aliases.insert(format!("N{level}"), vec![format!("N{}", level + 1)]);
         }
 
-        assert!(BusSchema::parse("{N0}", &aliases).is_none());
-        assert!(BusSchema::parse("{N50}", &aliases).is_some());
+        assert!(parse("{N0}", &aliases).is_none());
+        assert!(parse("{N50}", &aliases).is_some());
     }
 }

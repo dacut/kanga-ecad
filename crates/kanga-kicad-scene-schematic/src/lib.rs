@@ -116,7 +116,8 @@ impl<'a> SheetScenes<'a> {
     }
 
     /// Draws one use of a sheet: the one at the index `sheet` in [`Design::sheets`]. The scene is
-    /// empty if there is none, or if its file could not be read.
+    /// empty if there is none, or if its file could not be read, and incomplete if the design's
+    /// [budget](Design::budget) is not enough.
     pub fn scene(&self, sheet: usize) -> Scene {
         let mut drawing = Drawing {
             design: self.design,
@@ -179,6 +180,10 @@ impl Drawing<'_> {
         let mut symbols = symbols.filter(|(_, symbol)| symbol.sheet == sheet).peekable();
 
         for item in items {
+            if design.budget().is_exceeded() {
+                return;
+            }
+
             match item {
                 Item::Symbol(symbol) => {
                     if let Some((index, _)) =
@@ -202,6 +207,11 @@ impl Drawing<'_> {
                 Item::Group(_) | Item::Invalid(_) => {}
             }
         }
+    }
+
+    /// Where to draw an item.
+    fn canvas(&self) -> Canvas<'_> {
+        Canvas::new(self.design.budget())
     }
 
     /// Adds an item, if there is anything to see.
@@ -242,7 +252,7 @@ impl Drawing<'_> {
     }
 
     fn shape(&mut self, shape: &Shape) {
-        let mut canvas = Canvas::default();
+        let mut canvas = self.canvas();
         let file_shape = match &shape.kind {
             ShapeKind::Arc(arc) => FileShape::Arc(arc),
             ShapeKind::Bezier(bezier) => FileShape::Bezier(bezier),
@@ -262,7 +272,7 @@ impl Drawing<'_> {
             outline.points.extend(outline.points.first().copied());
         }
 
-        let mut canvas = Canvas::default();
+        let mut canvas = self.canvas();
         let shape = FileShape::Polyline(&outline);
         shape.draw(&mut canvas, RULE_AREA_LAYERS, at, &self.options.lines);
         self.push(area.uuid, canvas.shapes);
@@ -293,7 +303,7 @@ impl Drawing<'_> {
             corners,
             opacity: (image.opacity.clamp(0.0, 1.0) * 255.0).round() as u8,
         };
-        let mut canvas = Canvas::default();
+        let mut canvas = self.canvas();
         canvas.shape(SchematicLayer::Image, None, None, geometry);
         self.push(image.uuid, canvas.shapes);
     }

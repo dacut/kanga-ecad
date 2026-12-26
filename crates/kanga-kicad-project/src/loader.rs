@@ -3,7 +3,7 @@
 use {
     crate::{
         DesignLimits, FileError, LoadError, LoadOptions, Problem, Project, ProjectFile,
-        TopLevelSheet, files, repair::OverBudget,
+        TopLevelSheet, files,
     },
     kanga_kicad_common::Uuid,
     kanga_kicad_schematic::{Schematic, Sheet},
@@ -360,7 +360,7 @@ impl ProjectLoader {
         project.top_level = top_level;
 
         match (project.repair_within(bytes_left), self.options.limits) {
-            (Err(OverBudget), Some(limits)) => Err(LoadError::TooLarge(limits)),
+            (Err(_), Some(limits)) => Err(LoadError::TooLarge(limits)),
             _ => Ok(project),
         }
     }

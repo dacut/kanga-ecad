@@ -47,7 +47,7 @@ use {
         pin::{draw_pin, pin_ends, pin_lines},
         text::{draw_field, draw_free_text, draw_text_box, placed_text_bounds},
     },
-    kanga_kicad_common::{Point as KicadPoint, Property, SchCoord},
+    kanga_kicad_common::{Budget, Point as KicadPoint, Property, SchCoord},
     kanga_kicad_scene_shape::{Canvas, FileShape},
     kanga_kicad_symbol::{DrawItem, Placement, Symbol},
     kanga_scene::{Bounds, Geometry, Item, ItemId, Point, Scene, Shape},
@@ -144,9 +144,11 @@ pub fn symbol_scene(
     body_style: u32,
     options: &DrawOptions,
 ) -> Scene {
-    let mut parts = placed_symbol(symbol, unit, body_style, &Placement::default(), options);
+    let budget = Budget::unlimited();
+    let mut parts =
+        placed_symbol(symbol, unit, body_style, &Placement::default(), options, &budget);
     for (index, field) in (0..).zip(fields) {
-        let mut canvas = Canvas::default();
+        let mut canvas = Canvas::new(&budget);
         draw_field(&mut canvas, field, symbol, unit, options);
         parts.push((SymbolItem::Field(index), canvas.shapes));
     }
@@ -170,13 +172,14 @@ pub fn symbol_scene(
 /// for all of them.
 ///
 /// The parts are in the order of the symbol's definition, including those without shapes. The
-/// layers are [`SymbolLayer`]s.
+/// layers are [`SymbolLayer`]s. What `budget` is not enough for is left out.
 pub fn placed_symbol(
     symbol: &Symbol,
     unit: u32,
     body_style: u32,
     placement: &Placement,
     options: &DrawOptions,
+    budget: &Budget,
 ) -> Vec<(SymbolItem, Vec<Shape>)> {
     let mut parts = Vec::new();
 
@@ -186,7 +189,10 @@ pub fn placed_symbol(
         }
 
         for (index, item) in (0..).zip(&part.items) {
-            let shapes = draw_item(item, symbol, placement, options);
+            if budget.is_exceeded() {
+                return parts;
+            }
+            let shapes = draw_item(item, symbol, placement, options, budget);
             parts.push((SymbolItem::Drawing(unit_index, index), shapes));
         }
     }
@@ -211,6 +217,8 @@ impl SymbolBounds {
     pub fn new(symbol: &Symbol, unit: u32, body_style: u32, placement: &Placement) -> Option<Self> {
         let at = |[x, y]: [i64; 2]| Bounds { left: x, top: y, right: x, bottom: y };
         let mut bounds: Option<Self> = None;
+        // Only one item is drawn at a time.
+        let budget = Budget::unlimited();
         let mut add = |body: Bounds, with_pins: Bounds| {
             let new = Self { body, with_pins };
             bounds = Some(bounds.map_or(new, |old| Self {
@@ -240,7 +248,7 @@ impl SymbolBounds {
                     DrawItem::Pin(pin) if pin.hidden => {}
                     DrawItem::Pin(pin) => {
                         let [end, root] = pin_ends(pin, placement).map(at);
-                        let lines = pin_lines(pin, placement, &options);
+                        let lines = pin_lines(pin, placement, &options, &budget);
                         let lines = lines.iter().filter_map(Shape::bounds).reduce(Bounds::union);
                         let whole = lines.map_or(end, |lines| lines.union(end)).union(root);
 
@@ -253,7 +261,7 @@ impl SymbolBounds {
                         add(area, area);
                     }
                     item => {
-                        let shapes = draw_item(item, symbol, placement, &options);
+                        let shapes = draw_item(item, symbol, placement, &options, &budget);
                         if let Some(area) =
                             shapes.iter().filter_map(Shape::bounds).reduce(Bounds::union)
                         {
@@ -272,8 +280,9 @@ fn draw_item(
     symbol: &Symbol,
     placement: &Placement,
     options: &DrawOptions,
+    budget: &Budget,
 ) -> Vec<Shape> {
-    let mut canvas = Canvas::default();
+    let mut canvas = Canvas::new(budget);
     let shape = match item {
         DrawItem::Arc(arc) => FileShape::Arc(arc),
         DrawItem::Bezier(bezier) => FileShape::Bezier(bezier),

@@ -453,24 +453,20 @@ fn hatch(
     // Lines that only touch a corner have no length.
     let lines = slopes.iter().flat_map(|&slope| hatch_lines(polygon, slope, spacing));
     let lines = lines.map(|line| line.map(point)).filter(|[start, end]| start != end);
-    let lines: Vec<_> = lines.map(|line| line.to_vec()).collect();
-
-    if !lines.is_empty() {
-        let paint = paint(style.fill.color);
-        canvas.stroke(layer, width as u32, paint, Geometry::Lines(lines));
-    }
+    let lines = lines.take_while(|line| canvas.has_room(line.len())).map(|line| line.to_vec());
+    let lines = lines.collect();
+    canvas.lines(layer, width as u32, paint(style.fill.color), lines);
 }
 
 /// The parts inside a polygon of evenly spaced lines, which also line up between shapes.
-fn hatch_lines(polygon: &[Vector], slope: f64, spacing: f64) -> Vec<[Vector; 2]> {
+fn hatch_lines(polygon: &[Vector], slope: f64, spacing: f64) -> impl Iterator<Item = [Vector; 2]> {
     // Where the line with this slope through a point crosses the vertical axis.
-    let height = |[x, y]: Vector| y - slope * x;
+    let height = move |[x, y]: Vector| y - slope * x;
     let heights = || polygon.iter().copied().map(height);
     let first = (heights().fold(f64::MAX, f64::min) / spacing).ceil() as i64;
     let last = (heights().fold(f64::MIN, f64::max) / spacing).floor() as i64;
-    let mut lines = Vec::new();
 
-    for index in first..=last {
+    (first..=last).flat_map(move |index| {
         let level = index as f64 * spacing;
         let edges = polygon.iter().zip(polygon.iter().cycle().skip(1));
         let mut crossings: Vec<Vector> = edges
@@ -480,9 +476,8 @@ fn hatch_lines(polygon: &[Vector], slope: f64, spacing: f64) -> Vec<[Vector; 2]>
             })
             .collect();
         crossings.sort_by(|a, b| a[0].total_cmp(&b[0]));
-        lines.extend(crossings.as_chunks().0);
-    }
-    lines
+        crossings.as_chunks().0.to_vec()
+    })
 }
 
 /// The decoration at one end of a line.

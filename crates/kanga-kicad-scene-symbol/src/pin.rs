@@ -2,7 +2,7 @@
 
 use {
     crate::{DrawOptions, SymbolLayer},
-    kanga_kicad_common::{Angle, HorizontalAlign, Justify, SchCoord, VerticalAlign},
+    kanga_kicad_common::{Angle, Budget, HorizontalAlign, Justify, SchCoord, VerticalAlign},
     kanga_kicad_scene_shape::{Canvas, Vector, draw_text, point, polyline},
     kanga_kicad_symbol::{
         Pin, PinNumberDisplay, PinOrientation, PinShape, PinType, Placement, StackedSummary,
@@ -98,8 +98,13 @@ pub(crate) fn draw_pin(
 }
 
 /// The lines of a pin without its text.
-pub(crate) fn pin_lines(pin: &Pin, placement: &Placement, options: &DrawOptions) -> Vec<Shape> {
-    let mut canvas = Canvas::default();
+pub(crate) fn pin_lines(
+    pin: &Pin,
+    placement: &Placement,
+    options: &DrawOptions,
+    budget: &Budget,
+) -> Vec<Shape> {
+    let mut canvas = Canvas::new(budget);
     draw_line(&mut canvas, pin, &Place::new(pin, placement, options), options);
     canvas.shapes
 }

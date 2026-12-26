@@ -2,7 +2,7 @@
 
 use {
     crate::{Project, SheetPath, hierarchy::strip_virtual_root},
-    kanga_kicad_common::Uuid,
+    kanga_kicad_common::{Budget, OverBudget, Uuid},
     kanga_kicad_schematic::{
         InstancePath, Item, LegacySymbolInstance, PageInstance, PlacedSymbol, ProjectInstances,
         SheetInstance, SymbolInstance,
@@ -46,17 +46,17 @@ impl Project {
     /// Does what [`repair`](Self::repair) does, but stops if what it copies to the uses of sheets
     /// is more than `max_bytes`. This leaves out what a sheet had for each of its uses before.
     pub(crate) fn repair_within(&mut self, max_bytes: u64) -> Result<(), OverBudget> {
-        let mut budget = Budget(max_bytes);
+        let budget = Budget::new(max_bytes);
 
         for schematic in self.schematics.values_mut() {
             schematic.make_uuids_unique();
         }
 
-        self.migrate_legacy_instances(&mut budget)?;
+        self.migrate_legacy_instances(&budget)?;
         self.rebuild_hierarchy();
-        self.add_missing_symbol_instances(&mut budget)?;
+        self.add_missing_symbol_instances(&budget)?;
         self.prune_project_instances();
-        self.repair_page_numbers(&mut budget)?;
+        self.repair_page_numbers(&budget)?;
         self.rebuild_hierarchy();
         Ok(())
     }
@@ -67,7 +67,7 @@ impl Project {
     /// KiCad migrates only the first top-level sheet's lists, and matches them by the file's
     /// UUID rather than the sheet's, so a later root's, or one the project file gives another
     /// UUID, would lose its references, units, and page numbers.
-    fn migrate_legacy_instances(&mut self, budget: &mut Budget) -> Result<(), OverBudget> {
+    fn migrate_legacy_instances(&mut self, budget: &Budget) -> Result<(), OverBudget> {
         let recorded = self.file.top_level_sheets();
         let roots: Vec<(String, Uuid)> = (0..self.top_level.len())
             .filter_map(|i| self.top_level_sheet(i, &recorded))
@@ -178,7 +178,7 @@ impl Project {
     }
 
     /// `SCH_SHEET_LIST::CheckForMissingSymbolInstances`.
-    fn add_missing_symbol_instances(&mut self, budget: &mut Budget) -> Result<(), OverBudget> {
+    fn add_missing_symbol_instances(&mut self, budget: &Budget) -> Result<(), OverBudget> {
         for (file, paths) in paths_by_file(&self.hierarchy) {
             let Some(schematic) = self.schematics.get_mut(file) else { continue };
 
@@ -220,7 +220,7 @@ impl Project {
     /// Top-level sheets using the same file keep their page in that file, so they share one
     /// page number: only the first in page order is numbered. (KiCad numbers each, but writes
     /// the file once, so the numbers change each time the project is opened and saved.)
-    fn repair_page_numbers(&mut self, budget: &mut Budget) -> Result<(), OverBudget> {
+    fn repair_page_numbers(&mut self, budget: &Budget) -> Result<(), OverBudget> {
         let mut root_files = BTreeSet::new();
         let hierarchy: Vec<SheetPath> = self
             .hierarchy
@@ -269,7 +269,7 @@ impl Project {
         &mut self,
         sheet_path: &SheetPath,
         page: String,
-        budget: &mut Budget,
+        budget: &Budget,
     ) -> Result<(), OverBudget> {
         let Some((&uuid, parent)) = sheet_path.path.0.split_last() else { return Ok(()) };
 
@@ -316,20 +316,6 @@ impl Project {
     }
 }
 
-/// How many bytes can still be copied to uses of sheets.
-struct Budget(u64);
-
-/// More would be copied than allowed.
-#[derive(Debug)]
-pub(crate) struct OverBudget;
-
-impl Budget {
-    fn spend(&mut self, bytes: usize) -> Result<(), OverBudget> {
-        self.0 = self.0.checked_sub(bytes as u64).ok_or(OverBudget)?;
-        Ok(())
-    }
-}
-
 /// The paths of the uses of each file, in the order of the hierarchy.
 fn paths_by_file(hierarchy: &[SheetPath]) -> BTreeMap<&str, Vec<&InstancePath>> {
     let mut paths: BTreeMap<&str, Vec<&InstancePath>> = BTreeMap::new();
@@ -347,7 +333,7 @@ fn add_legacy_instances(
     paths: &[&InstancePath],
     legacy: &BTreeMap<InstancePath, LegacySymbolInstance>,
     name: &str,
-    budget: &mut Budget,
+    budget: &Budget,
 ) -> Result<(), OverBudget> {
     let entries: Vec<(&InstancePath, &LegacySymbolInstance)> = paths
         .iter()
@@ -405,7 +391,7 @@ fn add_missing_instances(
     symbol: &mut PlacedSymbol,
     paths: &[&InstancePath],
     name: &str,
-    budget: &mut Budget,
+    budget: &Budget,
 ) -> Result<(), OverBudget> {
     let instances = symbol.instances.iter().flat_map(|project| &project.paths);
     let mut present: BTreeSet<Vec<Uuid>> =
@@ -457,7 +443,7 @@ impl AddedInstances {
         projects: &mut Vec<ProjectInstances<SymbolInstance>>,
         instance: SymbolInstance,
         name: &str,
-        budget: &mut Budget,
+        budget: &Budget,
     ) -> Result<(), OverBudget> {
         if self.0.insert(instance.path.clone()) {
             budget.spend(size_of_val(instance.path.0.as_slice()))?;

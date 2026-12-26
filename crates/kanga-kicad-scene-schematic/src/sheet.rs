@@ -6,7 +6,7 @@ use {
         text::{measured_style, with_name},
     },
     kanga_kicad_common::{Property, SchCoord},
-    kanga_kicad_scene_shape::{Canvas, corners, is_vertical, paint, polyline, text_bounds},
+    kanga_kicad_scene_shape::{corners, is_vertical, paint, polyline, text_bounds},
     kanga_kicad_schematic::{SHEET_FILE_FIELD, SHEET_NAME_FIELD, Sheet, SheetSide},
     kanga_kicad_symbol::unescape,
     kanga_scene::{Bounds, Geometry, ItemId, Paint, Shape, Stroke},
@@ -31,7 +31,7 @@ impl Drawing<'_> {
         let outline = [[left, top], [right, top], [right, bottom], [left, bottom]];
         let outline = polyline(&outline, true);
 
-        let mut canvas = Canvas::default();
+        let mut canvas = self.canvas();
         if let Paint::Color(color) = paint(sheet.background_color)
             && color.a > 0
         {
