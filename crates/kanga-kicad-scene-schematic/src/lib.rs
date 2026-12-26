@@ -248,7 +248,7 @@ impl Drawing<'_> {
     fn with_name<'t>(&self, field: &Property, text: Cow<'t, str>) -> Cow<'t, str> {
         let names = [field.name.len(), 2, text.len()];
         if field.show_name && self.design.budget().spend_all(names).is_ok() {
-            format!("{}: {text}", field.name).into()
+            [&field.name, ": ", &text].concat().into()
         } else {
             text
         }

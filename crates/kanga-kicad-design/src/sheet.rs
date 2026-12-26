@@ -151,6 +151,7 @@ pub(crate) fn resolve_sheets<'a>(
             suffix.push_str(&own);
         }
 
+        suffix.shrink_to_fit();
         sheets[i].ref_suffix = suffix;
     }
 
@@ -235,7 +236,8 @@ fn sheet_fields(
         .map(|property| {
             let value = variant.and_then(|variant| variant.fields.get(&property.name));
             let value = value.unwrap_or(&property.value);
-            budget.spend_all([size_of::<Field>(), property.name.len(), value.len()])?;
+            // The list can have room for twice as many.
+            budget.spend_all([2 * size_of::<Field>(), property.name.len(), value.len()])?;
             Ok(Field {
                 name: property.name.clone(),
                 value: value.clone(),

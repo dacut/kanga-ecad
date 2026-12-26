@@ -268,7 +268,7 @@ impl<'a> Drawing<'a> {
             [first, .., last] if options.short && pages.len() > 2 => format!("{first}..{last}"),
             pages => pages.join(","),
         };
-        format!("{}{list}{}", options.prefix, options.suffix)
+        [&*options.prefix, &list, &options.suffix].concat()
     }
 
     /// Finds the pages of all global labels in the design.

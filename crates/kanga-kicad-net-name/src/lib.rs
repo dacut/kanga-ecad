@@ -25,7 +25,10 @@
 
 use {
     kanga_kicad_common::Budget,
-    std::{error::Error, fmt},
+    std::{
+        error::Error,
+        fmt::{self, Write as _},
+    },
 };
 
 /// The most members a bus may have. KiCad has no limit, but a range such as `D[0..2000000000]`
@@ -66,7 +69,12 @@ impl VectorBus {
     /// The names of the members, in order, with the prefix.
     pub fn members(&self) -> impl Iterator<Item = String> {
         let Self { prefix, suffix, range: [first, last], width, .. } = self;
-        (*first..=*last).map(move |index| format!("{prefix}{index:0>width$}{suffix}"))
+        (*first..=*last).map(move |index| {
+            // Without this, there would be room for up to twice as much.
+            let mut member = String::with_capacity(self.longest);
+            let _ = write!(member, "{prefix}{index:0>width$}{suffix}");
+            member
+        })
     }
 }
 
@@ -98,9 +106,10 @@ impl fmt::Display for TooManyMembers {
 impl Error for TooManyMembers {}
 
 /// Escapes `text` for a net name, as KiCad's `EscapeString(…, CTX_NETNAME)` does: `/` becomes
-/// `{slash}` (as `/` separates sheets in names), and line breaks are dropped.
+/// `{slash}` (as `/` separates sheets in names), and line breaks are dropped. The result has room
+/// for [`escaped_len`] bytes.
 pub fn escape_net_name(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
+    let mut out = String::with_capacity(escaped_len(text));
 
     for c in text.chars() {
         match c {
@@ -145,23 +154,24 @@ fn add_members(
     bytes: &mut usize,
     budget: &Budget,
 ) -> Result<(), TooManyMembers> {
-    let reserve = |count: usize, bytes: usize| {
-        budget.spend_each(count, size_of::<String>() + bytes).map_err(|_| TooManyMembers)
-    };
+    let over_budget = |_| TooManyMembers;
 
     if let Some(vector) = parse_vector(name, budget) {
         let vector = vector?;
-        reserve(vector.count(), vector.longest)?;
-        members.extend(vector.members().inspect(|member| *bytes += member.len()));
+        budget.spend_each(vector.count(), vector.longest).map_err(over_budget)?;
+        for member in vector.members() {
+            *bytes += member.len();
+            budget.push(members, member).map_err(over_budget)?;
+        }
     } else if let Some(group) = parse_group(name, budget) {
         for member in &group.members {
             // Each is shorter than the name it is in, and groups cannot be nested as written.
             add_members(member, members, bytes, budget)?;
         }
     } else {
-        reserve(1, name.len())?;
+        budget.spend(name.len()).map_err(over_budget)?;
         *bytes += name.len();
-        members.push(name.to_owned());
+        budget.push(members, name.to_owned()).map_err(over_budget)?;
     }
     let is_too_many = members.len() > MAX_MEMBERS || *bytes > MAX_MEMBER_BYTES;
     if is_too_many { Err(TooManyMembers) } else { Ok(()) }
@@ -333,7 +343,9 @@ pub fn parse_vector(bus: &str, budget: &Budget) -> Option<Result<VectorBus, TooM
         return Some(Err(TooManyMembers));
     }
 
-    let prefix: String = prefix.into_iter().collect();
+    let mut prefix: String = prefix.into_iter().collect();
+    prefix.shrink_to_fit();
+    suffix.shrink_to_fit();
     let longest = prefix.len() + width + suffix.len();
 
     if usize::try_from(end - begin).map_or(true, |count| {
@@ -358,10 +370,10 @@ pub fn parse_group(group: &str, budget: &Budget) -> Option<GroupBus> {
     let mut nesting: i32 = 0;
     let mut quoted = false;
     let escaped = |member: &str| {
-        // This is copied once to escape the spaces, and there can be room for twice as many members
-        // as there are.
+        // This is copied once to escape the spaces, with room for up to twice as much.
         let bytes = escaped_len(member).saturating_add(member.matches(' ').count());
-        budget.spend_all([2 * size_of::<String>(), bytes, bytes]).ok()?;
+        budget.spend(bytes).ok()?;
+        let _copy = budget.lend(bytes.saturating_mul(2)).ok()?;
         Some(escape_net_name(&member.replace(' ', "\\ ")))
     };
 
@@ -415,6 +427,7 @@ pub fn parse_group(group: &str, budget: &Budget) -> Option<GroupBus> {
         return None;
     }
 
+    prefix.shrink_to_fit();
     let prefix_end = i;
     i += 1;
 
@@ -457,7 +470,7 @@ pub fn parse_group(group: &str, budget: &Budget) -> Option<GroupBus> {
             }
             '}' => {
                 if !member.is_empty() {
-                    members.push(escaped(&member)?);
+                    budget.push(&mut members, escaped(&member)?).ok()?;
                 }
 
                 return Some(GroupBus { prefix, members, prefix_end });
@@ -468,7 +481,7 @@ pub fn parse_group(group: &str, budget: &Budget) -> Option<GroupBus> {
             }
             ' ' | ',' => {
                 if !member.is_empty() {
-                    members.push(escaped(&member)?);
+                    budget.push(&mut members, escaped(&member)?).ok()?;
                 }
 
                 member.clear();
@@ -565,6 +578,28 @@ mod tests {
         assert_eq!(expand_bus("D[0..99999]", &budget), ["D[0..99999]"]);
         assert!(!budget.is_exceeded());
     }
+
+    /// Names have no room for more than what is charged.
+    #[test]
+    fn capacity() {
+        let long = "ä/".repeat(100);
+        assert_eq!(escape_net_name(&long).capacity(), escaped_len(&long));
+        for name in [format!("{long}[0..99]"), format!("{long}{{{long}[0..9] {long} A}}")] {
+            let budget = Budget::unlimited();
+            let members = expand_bus(&name, &budget);
+            let names = members.iter().map(String::capacity).sum::<usize>();
+            let list = members.capacity() * size_of::<String>();
+            assert!((names + list) as u64 <= budget.spent(), "{names} {list} {}", budget.spent());
+            assert!(members.iter().all(|member| member.capacity() <= member.len() + 1));
+
+            let prefix = match read_vector(&name) {
+                Some(vector) => vector.unwrap().prefix,
+                None => read_group(&name).unwrap().prefix,
+            };
+            assert_eq!(prefix.capacity(), prefix.len());
+        }
+    }
+
     #[test]
     fn memory_for_reading() {
         let long = "A ".repeat(1_000);

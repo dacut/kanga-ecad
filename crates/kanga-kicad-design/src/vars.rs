@@ -101,7 +101,7 @@ impl<'a> DesignText<'a> {
     /// its fields.
     pub fn resolve_symbol_text(&self, symbol: usize, text: &str) -> String {
         if symbol >= self.design.symbols.len() {
-            return text.to_owned();
+            return self.keep(text.into());
         }
 
         let run = self.run();
@@ -130,7 +130,7 @@ impl<'a> DesignText<'a> {
         'a: 'v,
     {
         if sheet >= self.design.sheets.len() {
-            return text.to_owned();
+            return self.keep(text.into());
         }
 
         let run = self.run();
@@ -149,9 +149,12 @@ impl<'a> DesignText<'a> {
     }
 
     /// Text as it is shown, or nothing if there is not enough memory for it. Whoever gets it keeps
-    /// it for as long as they like, so it is charged.
+    /// it for as long as they like, so it is charged. It has no room for more than that.
     fn finish(&self, text: Cow<'_, str>) -> String {
-        let text = finalize(text, self.budget);
+        self.keep(finalize(text, self.budget))
+    }
+
+    fn keep(&self, text: Cow<'_, str>) -> String {
         if self.budget.spend(text.len()).is_ok() { text.into_owned() } else { String::new() }
     }
 
@@ -744,8 +747,14 @@ impl Design<'_> {
             if position > 0 {
                 // KiCad shows the name (`FOR_GUI`), removing escapes, so an escaped reference in a
                 // sheet name is expanded by the next pass over the text using the path.
+                let budget = run.budget.all();
                 let name = self.sheet_field_shown(run, index, SHEET_NAME_FIELD, depth);
-                names.push(finalize(name, run.budget.all()));
+                let name = finalize(name, budget);
+                // These are kept until all are known.
+                if budget.spend(name.len()).is_err() {
+                    return String::new();
+                }
+                names.push(name);
             } else if self.project.top_level.len() > 1 {
                 names.push(self.sheets[index].path.name.as_str().into());
             }

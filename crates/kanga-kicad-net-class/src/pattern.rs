@@ -73,7 +73,12 @@ impl Pattern {
         if budget.spend_each(pattern.len(), 2 * size_of::<Token>()).is_err() {
             return Self { wildcard: Vec::new(), expression: Expression::Invalid };
         }
-        let wildcard = pattern.chars().map(|c| match c {
+        let tokens = |token: fn(char) -> Token| {
+            let mut tokens = Vec::with_capacity(pattern.len());
+            tokens.extend(pattern.chars().map(token));
+            tokens
+        };
+        let wildcard = tokens(|c| match c {
             '?' => Token::AnyChar,
             '*' => Token::AnyText,
             c => Token::Char(c),
@@ -82,13 +87,12 @@ impl Pattern {
         let expression = if pattern.contains(|c| SPECIAL.contains(c) && c != '.') {
             regex(pattern, regex_bytes, budget).map_or(Expression::Invalid, Expression::Regex)
         } else {
-            let tokens = pattern.chars().map(|c| match c {
+            Expression::Simple(tokens(|c| match c {
                 '.' => Token::AnyChar,
                 c => Token::Char(c),
-            });
-            Expression::Simple(tokens.collect())
+            }))
         };
-        Self { wildcard: wildcard.collect(), expression }
+        Self { wildcard, expression }
     }
 
     pub fn matches(&self, name: &str) -> bool {

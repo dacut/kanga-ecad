@@ -204,7 +204,7 @@ impl Parser<'_> {
             let prefix = if group_prefix.is_empty() {
                 prefix.to_owned()
             } else {
-                format!("{prefix}{group_prefix}.")
+                [prefix, &group_prefix, "."].concat()
             };
 
             for member in members {

@@ -73,6 +73,7 @@ impl<'a> TextBudget<'a> {
 /// - An unterminated reference takes the rest of the text, and an empty one (`${}`) is dropped.
 ///
 /// The caller reserves the memory for `source`'s own text, and `resolve` that for what it gives.
+/// The result has no room for more than its text, which can be much shorter than `source`.
 pub(crate) fn expand_text_vars<'v>(
     source: &str,
     depth: usize,
@@ -130,6 +131,7 @@ pub(crate) fn expand_text_vars<'v>(
     }
 
     out.push_str(rest);
+    out.shrink_to_fit();
     out
 }
 
@@ -192,8 +194,8 @@ pub(crate) fn resolve_text_vars<'t, 'v>(
 }
 
 /// Turns escaped references (`\${...}`, `\@{...}`) into the text they stand for, as KiCad does
-/// for text it shows (`FinalizeTextVarExpansion`). A copy is charged to `budget`, and there is no text
-/// if that is not enough for it.
+/// for text it shows (`FinalizeTextVarExpansion`). A copy is charged to `budget`, and has no room
+/// for more than its text. There is no text if the budget is not enough for it.
 pub(crate) fn finalize<'t>(text: Cow<'t, str>, budget: &Budget) -> Cow<'t, str> {
     if !text.contains("\\${") && !text.contains("\\@{") {
         return text;
@@ -202,7 +204,9 @@ pub(crate) fn finalize<'t>(text: Cow<'t, str>, budget: &Budget) -> Cow<'t, str> 
     // There are two copies for a moment.
     match budget.lend(text.len()) {
         Ok(_loan) if budget.spend(text.len()).is_ok() => {
-            text.replace("\\${", "${").replace("\\@{", "@{").into()
+            let mut text = text.replace("\\${", "${").replace("\\@{", "@{");
+            text.shrink_to_fit();
+            text.into()
         }
         _ => "".into(),
     }

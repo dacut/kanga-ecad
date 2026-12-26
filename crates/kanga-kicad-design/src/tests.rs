@@ -858,6 +858,14 @@ fn memory_of_long_values() {
     let texts = [(); 3].map(|()| design.text(Nets::Unknown).resolve_sheet_text(0, &long));
     assert!(texts.iter().all(|text| *text == long));
     assert_eq!(design.budget().spent() - before, 300_000);
+
+    // What is much shorter than it was written has no room for more.
+    let empty = "${}".repeat(10_000);
+    for (written, shown) in [("A", "A"), ("${#}", "1"), (r"\${A}", "${A}")] {
+        let text = design.text(Nets::Unknown);
+        let text = text.resolve_sheet_text(0, &format!("{written}{empty}"));
+        assert_eq!((text.as_str(), text.capacity()), (shown, shown.len()));
+    }
 }
 
 /// A symbol's drawings do not count as pins, and what its pins take is only lent.
