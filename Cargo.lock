@@ -495,6 +495,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "kanga-live"
+version = "0.1.0"
+dependencies = [
+ "kanga-kicad-cli",
+ "kanga-kicad-common",
+ "kanga-kicad-connectivity",
+ "kanga-kicad-design",
+ "kanga-kicad-project",
+ "kanga-kicad-scene-schematic",
+ "kanga-kicad-schematic",
+ "kanga-kicad-sexpr",
+ "kanga-scene",
+]
+
+[[package]]
 name = "kanga-scene"
 version = "0.1.0"
 

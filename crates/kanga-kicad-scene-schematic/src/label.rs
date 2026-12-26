@@ -91,7 +91,7 @@ struct Flag<'a> {
 
 /// The pages that global labels are on, by their text: their numbers in the order of the design, and
 /// what they are called.
-pub(crate) type LabelPages<'a> = HashMap<String, BTreeSet<(usize, &'a str)>>;
+pub(crate) type LabelPages = HashMap<String, BTreeSet<(usize, String)>>;
 
 impl<'a> Drawing<'a> {
     pub(crate) fn label(&mut self, label: &Label) {
@@ -253,7 +253,7 @@ impl<'a> Drawing<'a> {
         let pages = pages.get(&self.matched_text(self.sheet, label)).into_iter().flatten();
         let pages = pages.filter(|(page, _)| options.own_page || *page != own_page);
 
-        let pages: Vec<&str> = pages.map(|&(_, page)| page).collect();
+        let pages: Vec<&str> = pages.map(|(_, page)| page.as_str()).collect();
         let list = match pages.as_slice() {
             [first, .., last] if options.short && pages.len() > 2 => format!("{first}..{last}"),
             pages => pages.join(","),
@@ -262,15 +262,15 @@ impl<'a> Drawing<'a> {
     }
 
     /// Finds the pages of all global labels in the design.
-    fn label_pages(&self) -> LabelPages<'a> {
+    fn label_pages(&self) -> LabelPages {
         let mut pages = LabelPages::new();
         for (index, sheet) in self.design.sheets.iter().enumerate() {
-            let page = (sheet.path.virtual_page, sheet.path.page.as_str());
+            let page = (sheet.path.virtual_page, sheet.path.page.clone());
             for item in sheet.schematic.into_iter().flat_map(|schematic| &schematic.items) {
                 if let Item::Label(label) = item
                     && label.kind == LabelKind::Global
                 {
-                    pages.entry(self.matched_text(index, label)).or_default().insert(page);
+                    pages.entry(self.matched_text(index, label)).or_default().insert(page.clone());
                 }
             }
         }

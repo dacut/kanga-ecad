@@ -108,6 +108,26 @@ impl PaperSize {
         }
     }
 
+    /// The width and height in millimeters, in landscape.
+    pub const fn size_mm(self) -> [f64; 2] {
+        const INCH: f64 = 25.4;
+        match self {
+            Self::A5 => [210.0, 148.0],
+            Self::A4 => [297.0, 210.0],
+            Self::A3 => [420.0, 297.0],
+            Self::A2 => [594.0, 420.0],
+            Self::A1 => [841.0, 594.0],
+            Self::A0 => [1189.0, 841.0],
+            Self::A | Self::UsLetter => [11.0 * INCH, 8.5 * INCH],
+            Self::B | Self::UsLedger => [17.0 * INCH, 11.0 * INCH],
+            Self::C => [22.0 * INCH, 17.0 * INCH],
+            Self::D => [34.0 * INCH, 22.0 * INCH],
+            Self::E => [44.0 * INCH, 34.0 * INCH],
+            Self::Gerber => [32.0 * INCH, 32.0 * INCH],
+            Self::UsLegal => [14.0 * INCH, 8.5 * INCH],
+        }
+    }
+
     /// The size with `name`, ignoring ASCII case, as KiCad does.
     pub fn from_name(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|size| size.name().eq_ignore_ascii_case(name))
@@ -147,6 +167,19 @@ impl Paper {
     /// A custom size from millimeters.
     pub fn user_mm(width: f64, height: f64) -> Self {
         Self::User { width_mils: width * MILS_PER_MM, height_mils: height * MILS_PER_MM }
+    }
+
+    /// The width and height in millimeters.
+    pub fn size_mm(self) -> [f64; 2] {
+        match self {
+            Self::Standard { size, portrait } => {
+                let [width, height] = size.size_mm();
+                if portrait { [height, width] } else { [width, height] }
+            }
+            Self::User { width_mils, height_mils } => {
+                [width_mils, height_mils].map(|mils| mils / MILS_PER_MM)
+            }
+        }
     }
 }
 
@@ -268,6 +301,18 @@ mod tests {
             encode(decode("(paper \"User\" 200 300 portrait)").unwrap()),
             "(paper \"User\" 200 300)"
         );
+    }
+
+    #[test]
+    fn sizes() {
+        assert_eq!(decode("(paper \"A4\")").unwrap().size_mm(), [297.0, 210.0]);
+        assert_eq!(decode("(paper \"A4\" portrait)").unwrap().size_mm(), [210.0, 297.0]);
+        let [width, height] = decode("(paper \"User\" 431.8 279.4)").unwrap().size_mm();
+        assert!((width - 431.8).abs() < 1e-9 && (height - 279.4).abs() < 1e-9);
+        for size in PaperSize::ALL {
+            let [width, height] = size.size_mm();
+            assert!(width >= height, "{size:?}");
+        }
     }
 
     #[test]

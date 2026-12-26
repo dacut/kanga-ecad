@@ -150,6 +150,41 @@ fn two_uses(child: &str, extra_a: &str, extra_b: &str, variants: (&str, &str)) -
     project(&[("demo.kicad_sch", schematic(1, &root)), ("child.kicad_sch", schematic(2, child))])
 }
 
+/// Two top-level sheets can have the same UUID, as copies of a file do. What is in each stays in
+/// it.
+#[test]
+fn top_level_sheets_with_the_same_uuid() {
+    let root = |name: &str| {
+        let top = format!("/{}", u(1));
+        // The pages are not in the order of the hierarchy.
+        let instances: &[_] = &[(top.as_str(), if name == "x" { "9" } else { "3" }, "")];
+        let boxes = sheet(0xa, 10, name, "child.kicad_sch", "", instances);
+        schematic(1, &format!("{boxes}{}", root_pages()))
+    };
+    let entry = |name: &str| {
+        format!(r#"{{"uuid": "{}", "name": "{name}", "filename": "{name}.kicad_sch"}}"#, u(1))
+    };
+    let file =
+        format!(r#"{{"schematic": {{"top_level_sheets": [{}, {}]}}}}"#, entry("x"), entry("y"));
+    let project = project(&[
+        ("demo.kicad_pro", file),
+        ("x.kicad_sch", root("x")),
+        ("y.kicad_sch", root("y")),
+        ("child.kicad_sch", schematic(2, "")),
+    ]);
+
+    let design = Design::new(&project, &DesignOptions::default());
+    let children: Vec<_> = design
+        .sheets
+        .iter()
+        .filter_map(|sheet| {
+            let parent = &design.sheets[sheet.parent?];
+            Some((parent.path.file.as_str(), sheet.field("Sheetname")?, sheet.path.page.as_str()))
+        })
+        .collect();
+    assert_eq!(children, [("y.kicad_sch", "y", "3"), ("x.kicad_sch", "x", "9")]);
+}
+
 fn a() -> String {
     format!("/{}/{}", u(1), u(0xa))
 }

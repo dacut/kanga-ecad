@@ -67,19 +67,27 @@ pub(crate) fn resolve_sheets<'a>(
     project: &'a Project,
     variant: Option<&str>,
 ) -> Vec<DesignSheet<'a>> {
-    let index: HashMap<&InstancePath, usize> =
-        project.hierarchy.iter().enumerate().map(|(i, path)| (&path.path, i)).collect();
+    let mut index: HashMap<&InstancePath, Vec<usize>> = HashMap::new();
+    for (i, path) in project.hierarchy.iter().enumerate() {
+        index.entry(&path.path).or_default().push(i);
+    }
+
+    // Top-level sheets can have the same UUID, and what is in them then has the same paths. In
+    // depth-first order, a sheet comes after the one it is in and before the next with that path.
+    let find_parent = |path: &InstancePath, position: usize| {
+        let before = |&&i: &&usize| project.hierarchy[i].virtual_page < position;
+        let uses = index.get(path)?;
+        uses.iter().filter(before).max_by_key(|&&i| project.hierarchy[i].virtual_page).copied()
+    };
 
     let mut sheets: Vec<DesignSheet<'a>> = project
         .hierarchy
         .iter()
         .map(|path| {
-            let parent = path
-                .path
-                .0
-                .split_last()
-                .filter(|(_, rest)| !rest.is_empty())
-                .and_then(|(_, rest)| index.get(&InstancePath(rest.to_vec())).copied());
+            let parent =
+                path.path.0.split_last().filter(|(_, rest)| !rest.is_empty()).and_then(
+                    |(_, rest)| find_parent(&InstancePath(rest.to_vec()), path.virtual_page),
+                );
 
             let sheet = parent.and_then(|parent| {
                 let uuid = path.path.0.last()?;

@@ -68,7 +68,7 @@ use {
     kanga_scene::{
         Geometry, Image as SceneImage, Item as SceneItem, ItemId, Scene, Shape as SceneShape,
     },
-    std::cell::OnceCell,
+    std::sync::OnceLock,
 };
 
 pub use {
@@ -77,38 +77,66 @@ pub use {
     options::{SheetOptions, SheetReferences},
 };
 
-/// Draws one use of a sheet: the one at the index `sheet` in [`Design::sheets`]. The scene is empty
-/// if there is none, or if its file could not be read.
-///
-/// Items have their UUIDs as IDs. The pins of symbols and sheets, the cells of tables, fields,
-/// and crosses over what is not to be fitted are items of their own, with the item they are part of
-/// as their parent. Fields and crosses have IDs made by [`SheetPart::id`]. Other items that have no
-/// UUID in the file get one when the project is loaded, or, if they are the pins of symbols, from
-/// [`PlacedSymbol::placed_pins`](kanga_kicad_schematic::PlacedSymbol::placed_pins).
+/// Draws one use of a sheet, as [`SheetScenes::scene`] does. To draw several sheets of a design,
+/// use that instead.
 pub fn sheet_scene(
     design: &Design<'_>,
     connectivity: &Connectivity,
     sheet: usize,
     options: &SheetOptions,
 ) -> Scene {
-    let mut drawing = Drawing {
-        design,
-        connectivity,
-        sheet,
-        options,
-        label_pages: OnceCell::new(),
-        items: Vec::new(),
-        images: Vec::new(),
-    };
-    if let Some(schematic) = design.sheets.get(sheet).and_then(|sheet| sheet.schematic) {
-        drawing.draw(&schematic.items);
+    SheetScenes::new(design, connectivity, options).scene(sheet)
+}
+
+/// Draws the sheets of a design. What they have in common is only worked out once.
+///
+/// Items have their UUIDs as IDs. The pins of symbols and sheets, the cells of tables, fields,
+/// and crosses over what is not to be fitted are items of their own, with the item they are part of
+/// as their parent. Fields and crosses have IDs made by [`SheetPart::id`]. Other items that have no
+/// UUID in the file get one when the project is loaded, or, if they are the pins of symbols, from
+/// [`PlacedSymbol::placed_pins`](kanga_kicad_schematic::PlacedSymbol::placed_pins).
+#[derive(Debug)]
+pub struct SheetScenes<'a> {
+    design: &'a Design<'a>,
+    connectivity: &'a Connectivity,
+    options: &'a SheetOptions,
+
+    /// Found when a label first needs it.
+    label_pages: OnceLock<LabelPages>,
+}
+
+impl<'a> SheetScenes<'a> {
+    /// Prepares to draw the sheets of `design`.
+    pub fn new(
+        design: &'a Design<'a>,
+        connectivity: &'a Connectivity,
+        options: &'a SheetOptions,
+    ) -> Self {
+        Self { design, connectivity, options, label_pages: OnceLock::new() }
     }
 
-    Scene {
-        units_per_mm: SchCoord::IU_PER_MM as u32,
-        layers: SchematicLayer::ALL.map(SchematicLayer::layer).into(),
-        images: drawing.images,
-        items: drawing.items,
+    /// Draws one use of a sheet: the one at the index `sheet` in [`Design::sheets`]. The scene is
+    /// empty if there is none, or if its file could not be read.
+    pub fn scene(&self, sheet: usize) -> Scene {
+        let mut drawing = Drawing {
+            design: self.design,
+            connectivity: self.connectivity,
+            sheet,
+            options: self.options,
+            label_pages: &self.label_pages,
+            items: Vec::new(),
+            images: Vec::new(),
+        };
+        if let Some(schematic) = self.design.sheets.get(sheet).and_then(|sheet| sheet.schematic) {
+            drawing.draw(&schematic.items);
+        }
+
+        Scene {
+            units_per_mm: SchCoord::IU_PER_MM as u32,
+            layers: SchematicLayer::ALL.map(SchematicLayer::layer).into(),
+            images: drawing.images,
+            items: drawing.items,
+        }
     }
 }
 
@@ -122,8 +150,8 @@ struct Drawing<'a> {
 
     options: &'a SheetOptions,
 
-    /// Found when a label first needs it.
-    label_pages: OnceCell<LabelPages<'a>>,
+    /// See [`SheetScenes`].
+    label_pages: &'a OnceLock<LabelPages>,
 
     items: Vec<SceneItem>,
     images: Vec<SceneImage>,
