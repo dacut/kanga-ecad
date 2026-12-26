@@ -16,4 +16,4 @@ kanga-kicad-common.workspace = true
 kanga-kicad-json.workspace = true
 kanga-kicad-net-name.workspace = true
 kanga-kicad-project.workspace = true
-regex.workspace = true
+regex-automata.workspace = true

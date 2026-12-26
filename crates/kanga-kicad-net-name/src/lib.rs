@@ -125,12 +125,17 @@ pub fn escaped_len(text: &str) -> usize {
 ///
 /// Names are taken as they are written, so the `{slash}` of an escaped name makes a group. A bus with
 /// more than [`MAX_MEMBERS`] members in all, or more than [`MAX_MEMBER_BYTES`] in their names, is not
-/// expanded, and neither is one that `budget` is not enough for.
+/// expanded. If `budget` is not enough, there are none, not even the name.
 pub fn expand_bus(name: &str, budget: &Budget) -> Vec<String> {
     let mut members = Vec::new();
     match add_members(name, &mut members, &mut 0, budget) {
         Ok(()) => members,
-        Err(TooManyMembers) => vec![name.to_owned()],
+        // What there was too much of is not needed anymore, but still counts.
+        Err(TooManyMembers) => {
+            drop(members);
+            let has_room = budget.spend_all([size_of::<String>(), name.len()]).is_ok();
+            if has_room { vec![name.to_owned()] } else { Vec::new() }
+        }
     }
 }
 
@@ -547,8 +552,18 @@ mod tests {
         let budget = Budget::new(1_000);
         assert_eq!(expand_bus("D[0..1]", &budget), ["D0", "D1"]);
         assert!(!budget.is_exceeded());
-        assert_eq!(expand_bus("{A D[0..999]}", &budget), ["{A D[0..999]}"]);
+        assert_eq!(expand_bus("{A D[0..999]}", &budget), [""; 0]);
         assert!(budget.is_exceeded());
+
+        // Neither is the name copied.
+        let long = "x".repeat(10_000);
+        let budget = Budget::new(1);
+        assert_eq!(expand_bus(&long, &budget), [""; 0]);
+
+        // If there are only too many, there is still room for it.
+        let budget = Budget::new(10_000);
+        assert_eq!(expand_bus("D[0..99999]", &budget), ["D[0..99999]"]);
+        assert!(!budget.is_exceeded());
     }
     #[test]
     fn memory_for_reading() {

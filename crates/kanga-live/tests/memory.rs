@@ -433,12 +433,43 @@ fn large_projects() -> Vec<Files> {
         (
             "regular expressions in the patterns of net classes",
             patterns(
-                (0..500)
+                (0..5_000)
                     .map(|i| format!(r#"{{"netclass": "A", "pattern": "/(A|B{i})+"}}"#))
                     .collect::<Vec<_>>()
                     .join(","),
             ),
             schematic("", &repeat(100, |index| label("label", index, &format!("N{index}")))),
+            none(),
+        ),
+        (
+            "a regular expression with many classes of characters",
+            patterns(format!(r#"{{"netclass": "A", "pattern": "{}"}}"#, r"\\h".repeat(150_000))),
+            schematic("", &label("label", 1, "N")),
+            none(),
+        ),
+        (
+            "a regular expression with many properties of characters",
+            patterns(format!(r#"{{"netclass": "A", "pattern": "(?i){}"}}"#, r"\\PL".repeat(2_000))),
+            schematic("", &label("label", 1, "N")),
+            none(),
+        ),
+        (
+            "long regular expressions",
+            patterns(
+                [".", "|", "()", "[ab]", "(?:)", "a*"]
+                    .map(|part| {
+                        let pattern = part.repeat(10_000);
+                        format!(r#"{{"netclass": "A", "pattern": "a*{pattern}"}}"#)
+                    })
+                    .join(","),
+            ),
+            schematic("", &label("label", 1, "N")),
+            none(),
+        ),
+        (
+            "a regular expression that is large once compiled",
+            patterns(r#"{"netclass": "A", "pattern": "([a-z]\\p{L}{40}){30}"}"#.to_owned()),
+            schematic("", &label("label", 1, "N")),
             none(),
         ),
         (

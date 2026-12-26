@@ -368,7 +368,7 @@ dependencies = [
  "kanga-kicad-json",
  "kanga-kicad-net-name",
  "kanga-kicad-project",
- "regex",
+ "regex-automata",
 ]
 
 [[package]]
