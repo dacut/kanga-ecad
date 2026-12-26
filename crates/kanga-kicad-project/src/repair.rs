@@ -56,7 +56,7 @@ impl Project {
         self.rebuild_hierarchy();
         self.add_missing_symbol_instances(&mut budget)?;
         self.prune_project_instances();
-        self.repair_page_numbers();
+        self.repair_page_numbers(&mut budget)?;
         self.rebuild_hierarchy();
         Ok(())
     }
@@ -153,10 +153,25 @@ impl Project {
             }
         }
 
+        // Top-level sheets with the same file share its page: how many there are, and how long the
+        // longest page is that was spent for them.
+        let mut root_files: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
+
+        for root in hierarchy.iter().filter(|path| path.path.0.len() == 1) {
+            root_files.entry(&root.file).or_default().0 += 1;
+        }
+
         for sheet_path in &hierarchy {
-            if let Some(page) = legacy_pages.get(&sheet_path.path) {
-                self.set_page(sheet_path, page.clone());
+            let Some(page) = legacy_pages.get(&sheet_path.path) else { continue };
+
+            if sheet_path.path.0.len() > 1 {
+                budget.spend(page.len())?;
+            } else if let Some((uses, longest)) = root_files.get_mut(sheet_path.file.as_str()) {
+                budget.spend(page.len().saturating_sub(*longest).saturating_mul(*uses))?;
+                *longest = page.len().max(*longest);
             }
+
+            self.set_page(sheet_path, page.clone(), budget)?;
         }
 
         Ok(())
@@ -205,7 +220,7 @@ impl Project {
     /// Top-level sheets using the same file keep their page in that file, so they share one
     /// page number: only the first in page order is numbered. (KiCad numbers each, but writes
     /// the file once, so the numbers change each time the project is opened and saved.)
-    fn repair_page_numbers(&mut self) {
+    fn repair_page_numbers(&mut self, budget: &mut Budget) -> Result<(), OverBudget> {
         let mut root_files = BTreeSet::new();
         let hierarchy: Vec<SheetPath> = self
             .hierarchy
@@ -216,10 +231,10 @@ impl Project {
 
         if hierarchy.iter().all(|path| path.page.is_empty()) {
             for (i, path) in hierarchy.iter().enumerate() {
-                self.set_page(path, (i + 1).to_string());
+                self.set_page(path, (i + 1).to_string(), budget)?;
             }
 
-            return;
+            return Ok(());
         }
 
         let reserved: BTreeSet<&str> =
@@ -240,19 +255,26 @@ impl Project {
 
             let page = next.to_string();
             assigned.insert(page.clone());
-            self.set_page(path, page);
+            self.set_page(path, page, budget)?;
             next += 1;
         }
+
+        Ok(())
     }
 
     /// Sets the page number of a use of a sheet (`SCH_SHEET_PATH::SetPageNumber`): on a
     /// top-level sheet, in its schematic's `sheet_instances`; otherwise on the sheet in the
     /// parent schematic, adding an instance for the parent's path if there is none.
-    fn set_page(&mut self, sheet_path: &SheetPath, page: String) {
-        let Some((&uuid, parent)) = sheet_path.path.0.split_last() else { return };
+    fn set_page(
+        &mut self,
+        sheet_path: &SheetPath,
+        page: String,
+        budget: &mut Budget,
+    ) -> Result<(), OverBudget> {
+        let Some((&uuid, parent)) = sheet_path.path.0.split_last() else { return Ok(()) };
 
         if parent.is_empty() {
-            let Some(schematic) = self.schematics.get_mut(&sheet_path.file) else { return };
+            let Some(schematic) = self.schematics.get_mut(&sheet_path.file) else { return Ok(()) };
             let instances = schematic.sheet_instances.get_or_insert_with(Vec::new);
 
             match instances.iter_mut().find(|instance| instance.path.is_empty()) {
@@ -260,32 +282,37 @@ impl Project {
                 None => instances.push(PageInstance { path: InstancePath::default(), page }),
             }
 
-            return;
+            return Ok(());
         }
 
         let parent = InstancePath(parent.to_vec());
         let Some(parent_file) =
             self.hierarchy.iter().find(|p| p.path == parent).map(|p| p.file.clone())
         else {
-            return;
+            return Ok(());
         };
-        let Some(schematic) = self.schematics.get_mut(&parent_file) else { return };
+        let Some(schematic) = self.schematics.get_mut(&parent_file) else { return Ok(()) };
         let Some(sheet) = schematic.items.iter_mut().find_map(|item| match item {
             Item::Sheet(sheet) if sheet.uuid == uuid => Some(sheet),
             _ => None,
         }) else {
-            return;
+            return Ok(());
         };
 
         let mut instances = sheet.instances.iter_mut().flat_map(|p| &mut p.paths);
 
         match instances.find(|i| strip_virtual_root(&i.path) == parent.0) {
             Some(instance) => instance.page = page,
-            None => sheet.instances.push(ProjectInstances {
-                name: self.name.clone(),
-                paths: vec![SheetInstance { path: parent, page, variants: BTreeMap::new() }],
-            }),
+            None => {
+                budget.spend(size_of_val(parent.0.as_slice()) + self.name.len())?;
+                sheet.instances.push(ProjectInstances {
+                    name: self.name.clone(),
+                    paths: vec![SheetInstance { path: parent, page, variants: BTreeMap::new() }],
+                });
+            }
         }
+
+        Ok(())
     }
 }
 

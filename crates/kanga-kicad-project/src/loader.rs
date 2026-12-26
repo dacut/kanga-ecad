@@ -437,10 +437,10 @@ impl ProjectLoader {
         files::resolve(files::parent(&self.file_path), path)
     }
 
-    /// Wants a file, unless it was wanted before. `parent` is the index of the one with the sheet
-    /// that uses it.
+    /// Wants a file, unless it was wanted before or the design is too large. `parent` is the index
+    /// of the one with the sheet that uses it.
     fn want(&mut self, path: String, parent: Option<usize>) {
-        if self.seen.contains_key(&path) {
+        if self.is_exceeded() || self.seen.contains_key(&path) {
             return;
         }
 
