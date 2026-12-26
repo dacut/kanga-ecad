@@ -1,13 +1,22 @@
 //! Patterns for the names of nets, matched as KiCad's `EDA_COMBINED_MATCHER` does for net classes: as
 //! regular expressions and as wildcards, of which either has to match the whole name.
 
-use regex::bytes::{Regex, RegexBuilder};
+use regex::{
+    Error,
+    bytes::{Regex, RegexBuilder},
+};
 
 /// The characters that mean something in a pattern. One with none of them matches only itself.
 const SPECIAL: &str = ".*+?^${}()|[]\\";
 
 /// The largest size of a regular expression once compiled, in bytes.
 const MAX_REGEX_SIZE: usize = 1 << 22;
+
+/// The largest size of all those of a project.
+pub(crate) const MAX_REGEX_BYTES: usize = 1 << 26;
+
+/// How much memory a regular expression may use to be faster.
+const REGEX_CACHE_SIZE: usize = 1 << 16;
 
 /// Whether a pattern only matches the name that is the same.
 pub(crate) fn is_literal(pattern: &str) -> bool {
@@ -41,7 +50,9 @@ enum Expression {
 }
 
 impl Pattern {
-    pub fn new(pattern: &str) -> Self {
+    /// Reads a pattern. `regex_bytes` is how large regular expressions may still get in all. Those that
+    /// are too large only match as wildcards.
+    pub fn new(pattern: &str, regex_bytes: &mut usize) -> Self {
         let wildcard = pattern.chars().map(|c| match c {
             '?' => Token::AnyChar,
             '*' => Token::AnyText,
@@ -50,9 +61,7 @@ impl Pattern {
 
         let expression = if pattern.contains(|c| SPECIAL.contains(c) && c != '.') {
             regex_source(pattern)
-                .and_then(|source| {
-                    RegexBuilder::new(&source).size_limit(MAX_REGEX_SIZE).build().ok()
-                })
+                .and_then(|source| compile(&source, regex_bytes))
                 .map_or(Expression::Invalid, Expression::Regex)
         } else {
             let tokens = pattern.chars().map(|c| match c {
@@ -76,6 +85,24 @@ impl Pattern {
                 }
             }
     }
+}
+
+/// Compiles a regular expression, and takes what it needs, or up to four times that, from `bytes`.
+fn compile(source: &str, bytes: &mut usize) -> Option<Regex> {
+    // The size is only known to be below the limit, so this tries larger and larger ones.
+    let mut size = 1 << 10;
+    while size <= MAX_REGEX_SIZE.min(*bytes) {
+        let mut builder = RegexBuilder::new(source);
+        match builder.size_limit(size).dfa_size_limit(REGEX_CACHE_SIZE).build() {
+            Ok(regex) => {
+                *bytes -= size;
+                return Some(regex);
+            }
+            Err(Error::CompiledTooBig(_)) => size *= 4,
+            Err(_) => return None,
+        }
+    }
+    None
 }
 
 fn matches(tokens: &[Token], name: &str) -> bool {
@@ -339,7 +366,7 @@ mod tests {
     use super::*;
 
     fn check(pattern: &str, matching: &[&str], others: &[&str]) {
-        let compiled = Pattern::new(pattern);
+        let compiled = Pattern::new(pattern, &mut MAX_REGEX_BYTES.clone());
         for name in matching {
             assert!(compiled.matches(name), "{pattern} does not match {name}: {compiled:?}");
         }
@@ -405,6 +432,19 @@ mod tests {
         check("(A*", &["(A", "(Ab"], &["A"]);
         check(r"A*\", &[r"A\", r"Ab\"], &["A"]);
         check("(a{1000}){1000}*", &["(a{1000}){1000}"], &["aaa"]);
+    }
+
+    /// Regular expressions share a limit.
+    #[test]
+    fn sizes() {
+        let mut left = MAX_REGEX_BYTES;
+        Pattern::new(r"/D\d[0-7]", &mut left);
+        assert!(MAX_REGEX_BYTES - left <= 1 << 14, "{left}");
+        let is_regex = |pattern: &Pattern| matches!(pattern.expression, Expression::Regex(_));
+        let large: Vec<Pattern> =
+            (0..100).map(|_| Pattern::new("[A-Z]{10000}", &mut left)).collect();
+        let count = large.iter().filter(|pattern| is_regex(pattern)).count();
+        assert!((1..100).contains(&count), "{count}");
     }
 
     #[test]

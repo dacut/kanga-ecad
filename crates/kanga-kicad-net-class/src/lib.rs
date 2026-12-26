@@ -8,7 +8,7 @@
 //! ```
 //! use {
 //!     kanga_kicad_common::SchCoord,
-//!     kanga_kicad_net_class::{Assignments, NetClasses},
+//!     kanga_kicad_net_class::{Assignments, ClassNames, NetClasses},
 //!     kanga_kicad_project::ProjectFile,
 //! };
 //!
@@ -27,7 +27,7 @@
 //!
 //! // What a label in the schematic says of a net.
 //! let mut assignments = Assignments::new();
-//! assignments.entry("/CLK".to_owned()).or_default().insert("Fast".into());
+//! assignments.insert("/CLK".to_owned(), ClassNames::from_iter(["Fast"]));
 //!
 //! let mut classes = classes.resolver(&assignments);
 //! let power = classes.effective("+5V");
@@ -47,10 +47,12 @@
 //!   wildcards.
 
 mod class;
+mod names;
 mod pattern;
 mod settings;
 
 pub use {
     class::{ClassSettings, DEFAULT_CLASS, EffectiveClass, NetClass},
+    names::{ClassNames, ClassNamesMerger},
     settings::{Assignments, NetClasses, Resolver},
 };

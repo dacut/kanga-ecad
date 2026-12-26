@@ -3,7 +3,8 @@
 use {
     crate::{
         class::{ClassSettings, DEFAULT_CLASS, EffectiveClass, NetClass},
-        pattern::{Pattern, is_literal},
+        names::ClassNames,
+        pattern::{MAX_REGEX_BYTES, Pattern, is_literal},
     },
     kanga_kicad_json::Json,
     kanga_kicad_net_name::{MAX_MEMBER_BYTES, MAX_MEMBERS, expand_bus},
@@ -15,7 +16,7 @@ use {
 };
 
 /// The classes that the labels and rule areas of schematics put nets in, by the names of the nets.
-pub type Assignments = BTreeMap<String, BTreeSet<Arc<str>>>;
+pub type Assignments = BTreeMap<String, ClassNames>;
 
 /// The priority of classes that are not in the project: only the default class comes after them.
 const UNLISTED_PRIORITY: i32 = i32::MAX - 1;
@@ -23,6 +24,10 @@ const UNLISTED_PRIORITY: i32 = i32::MAX - 1;
 /// The most patterns that those for buses may stand for, besides plain names. Each is compared with
 /// every net, so a short pattern such as `/D.[0..65535]` would take very long.
 const MAX_TO_MATCH: usize = 1 << 12;
+
+/// After how many members of buses in patterns no more buses are expanded, even if some of these were
+/// too many to use.
+const MAX_TRIED: usize = 16 * MAX_MEMBERS;
 
 /// The net classes of a project, and the patterns for the names of the nets in them.
 #[derive(Clone, Debug)]
@@ -136,16 +141,28 @@ impl NetClasses {
         let mut seen = HashSet::new();
         // What the buses so far have come to.
         let (mut count, mut bytes, mut to_match) = (0, 0, 0);
+        // How many members there were, with those that were too many.
+        let mut tried = 0;
+        let mut regex_bytes = MAX_REGEX_BYTES;
 
         for (pattern, class) in patterns {
-            let mut members = expand_bus(&pattern);
+            let mut members = if tried <= MAX_TRIED { expand_bus(&pattern) } else { Vec::new() };
+            tried += members.len();
             if members.len() > 1 {
-                count += members.len();
-                bytes += members.iter().map(String::len).sum::<usize>();
-                to_match += members.iter().filter(|member| !is_literal(member)).count();
-                if count > MAX_MEMBERS || bytes > MAX_MEMBER_BYTES || to_match > MAX_TO_MATCH {
-                    members = vec![pattern];
+                let new_count = count + members.len();
+                let new_bytes = bytes + members.iter().map(String::len).sum::<usize>();
+                let new_to_match = to_match + members.iter().filter(|m| !is_literal(m)).count();
+                if new_count > MAX_MEMBERS
+                    || new_bytes > MAX_MEMBER_BYTES
+                    || new_to_match > MAX_TO_MATCH
+                {
+                    members.clear();
+                } else {
+                    (count, bytes, to_match) = (new_count, new_bytes, new_to_match);
                 }
+            }
+            if members.is_empty() {
+                members.push(pattern);
             }
             // Classes with the same name share it, so its address is enough to compare them.
             let class_id = class.as_ptr() as usize;
@@ -156,7 +173,7 @@ impl NetClasses {
                 if is_literal(&member) {
                     self.named.entry(member).or_default().push(class.clone());
                 } else {
-                    self.patterns.push((Pattern::new(&member), class.clone()));
+                    self.patterns.push((Pattern::new(&member, &mut regex_bytes), class.clone()));
                 }
             }
         }
@@ -186,7 +203,7 @@ impl NetClasses {
 
     /// Finds the classes of nets, given the classes that schematics put them in.
     pub fn resolver<'a>(&'a self, assignments: &'a Assignments) -> Resolver<'a> {
-        Resolver { classes: self, assignments, combined: HashMap::new() }
+        Resolver { classes: self, assignments, combined: HashMap::new(), assigned: HashMap::new() }
     }
 
     /// Makes one class of those with the given names, of which there is at least one.
@@ -226,6 +243,9 @@ pub struct Resolver<'a> {
 
     /// Those so far, by the names of the classes in them.
     combined: HashMap<BTreeSet<&'a str>, Arc<EffectiveClass>>,
+
+    /// Those of nets that match no patterns, by the address of what they are assigned.
+    assigned: HashMap<usize, Arc<EffectiveClass>>,
 }
 
 impl<'a> Resolver<'a> {
@@ -240,19 +260,25 @@ impl<'a> Resolver<'a> {
         }
 
         let mut names: BTreeSet<&'a str> = BTreeSet::new();
-        names.extend(self.assignments.get(net).into_iter().flatten().map(|class| &**class));
         names.extend(classes.named.get(net).into_iter().flatten().map(|class| &**class));
         let matching = classes.patterns.iter().filter(|(pattern, _)| pattern.matches(net));
         names.extend(matching.map(|(_, class)| &**class));
 
+        let assigned = self.assignments.get(net);
+        let address = assigned.and_then(ClassNames::address).filter(|_| names.is_empty());
+        if let Some(class) = address.and_then(|address| self.assigned.get(&address)) {
+            return class.clone();
+        }
+
+        names.extend(assigned.into_iter().flat_map(ClassNames::iter));
         if names.is_empty() {
             return self.class_of_members(net);
         }
-        if let Some(class) = self.combined.get(&names) {
-            return class.clone();
+        let entry = self.combined.entry(names);
+        let class = entry.or_insert_with_key(|names| Arc::new(classes.combine(names))).clone();
+        if let Some(address) = address {
+            self.assigned.insert(address, class.clone());
         }
-        let class = Arc::new(classes.combine(&names));
-        self.combined.insert(names, class.clone());
         class
     }
 
@@ -325,7 +351,7 @@ mod tests {
     }
 
     fn assignments(nets: &[(&str, &[&str])]) -> Assignments {
-        let owned = |classes: &[&str]| classes.iter().map(|&class| class.into()).collect();
+        let owned = |classes: &[&str]| classes.iter().copied().collect();
         nets.iter().map(|&(net, classes)| (net.to_owned(), owned(classes))).collect()
     }
 
@@ -432,11 +458,12 @@ mod tests {
         assert_eq!((short.named.len(), short.patterns.len()), (3 * 16001, 1));
         let many = classes(
             r#"{ "netclass_patterns": [
-                { "pattern": "/A.[0..4095]", "netclass": "A" },
-                { "pattern": "/B.[0..1]", "netclass": "A" }
+                { "pattern": "/A.[0..4000]", "netclass": "A" },
+                { "pattern": "/B.[0..100]", "netclass": "A" },
+                { "pattern": "/C.[0..90]", "netclass": "A" }
             ] }"#,
         );
-        assert_eq!(many.patterns.len(), 4097);
+        assert_eq!(many.patterns.len(), 4001 + 1 + 91);
         // The members share the name of the class.
         let shared = classes(&settings(&"C".repeat(1_000_000)));
         let classes = &shared.named[&format!("0{long}1")];

@@ -10,6 +10,7 @@ use {
     },
     kanga_kicad_common::{Uuid, sort_leniently, str_num_cmp},
     kanga_kicad_design::{Design, Nets, is_label_operating_point},
+    kanga_kicad_net_class::{ClassNames, ClassNamesMerger},
     kanga_kicad_net_name::escape_net_name,
     kanga_kicad_schematic::LabelKind,
     kanga_kicad_symbol::{PinType, Power, unescape},
@@ -139,7 +140,7 @@ struct Record {
     no_connect: Option<Uuid>,
 
     /// The net classes that labels and rule areas put its items in.
-    classes: BTreeSet<Arc<str>>,
+    classes: ClassNames,
 }
 
 /// A bus member slot (KiCad's `SLOT_INPUT`).
@@ -173,7 +174,7 @@ pub(crate) struct Component {
     pub no_connect: bool,
 
     /// The net classes that labels and rule areas put its items in, or those of a bus it is in.
-    pub classes: BTreeSet<Arc<str>>,
+    pub classes: ClassNames,
 }
 
 /// Comparisons that need the order of sheet uses (KiCad's `SESSION_KEYS::Less`).
@@ -305,7 +306,7 @@ struct Source {
     pin_witness: bool,
 
     /// The net classes that a label or rule areas give it.
-    classes: BTreeSet<Arc<str>>,
+    classes: ClassNames,
 }
 
 /// The design's nets and buses.
@@ -441,13 +442,16 @@ pub(crate) fn build(design: &Design<'_>, aliases: &BusAliases) -> Graph {
         signal_nodes.push((Node::Slot(slot.key), edges));
     }
 
+    let mut merger = ClassNamesMerger::default();
+
     for partition in partition(&signal_nodes, &order) {
         let mut component =
             derive_signal(&partition, &records, &record_index, &slots, &slot_index, &order);
 
         for slot in &component.slots {
-            let parent = slot_index.get(slot).map(|&slot| &components[slots[slot].parent]);
-            component.classes.extend(parent.into_iter().flat_map(|bus| &bus.classes).cloned());
+            if let Some(&slot) = slot_index.get(slot) {
+                merger.merge(&mut component.classes, &components[slots[slot].parent].classes);
+            }
         }
 
         components.push(component);
@@ -750,7 +754,6 @@ fn sheet_sources(
                     .iter()
                     .map(|class| label_text(design, sheet, class, &item.fields))
                     .filter(|class| !class.is_empty())
-                    .map(Arc::from)
                     .collect();
                 let kind = Some(item.kind);
                 sources.insert(item.id, Source { kind, claim, classes, ..Source::default() });
@@ -775,21 +778,25 @@ fn sheet_sources(
     }
 
     // What rule areas get does not go to other rule areas.
-    let mut added: Vec<(Uuid, BTreeSet<Arc<str>>)> = Vec::new();
+    let mut added: Vec<(Uuid, ClassNames)> = Vec::new();
 
     for area in &islands.rule_areas {
-        let directives = area.directives.iter().filter_map(|id| sources.get(id));
-        let classes: BTreeSet<Arc<str>> =
-            directives.flat_map(|directive| &directive.classes).cloned().collect();
+        let mut classes = ClassNames::default();
+
+        for directive in area.directives.iter().filter_map(|id| sources.get(id)) {
+            classes.merge(&directive.classes);
+        }
 
         if !classes.is_empty() {
             added.extend(area.contained.iter().map(|&id| (id, classes.clone())));
         }
     }
 
+    let mut merger = ClassNamesMerger::default();
+
     for (id, classes) in added {
         if let Some(source) = sources.get_mut(&id) {
-            source.classes.extend(classes);
+            merger.merge(&mut source.classes, &classes);
         }
     }
 
@@ -831,11 +838,11 @@ fn record(
     let mut claims: Vec<Claim> = Vec::new();
     let mut witnesses: Vec<Uuid> = Vec::new();
     let mut no_connect: Option<Uuid> = None;
-    let mut classes = BTreeSet::new();
+    let mut classes = ClassNames::default();
 
     for id in &island.ids {
         let Some(source) = sources.get(id) else { continue };
-        classes.extend(source.classes.iter().cloned());
+        classes.merge(&source.classes);
 
         if let Some(claim) = &source.claim {
             claims.push(claim.clone());
@@ -898,7 +905,7 @@ fn record(
 
     // Without a name, there is no net to be in a class.
     if claims.is_empty() {
-        classes.clear();
+        classes = ClassNames::default();
     }
 
     Record {
@@ -1000,7 +1007,7 @@ fn bind_bundle(
     let mut items = Vec::new();
     let mut own_records = Vec::new();
     let mut claims: Vec<BundleClaim<'_>> = Vec::new();
-    let mut classes = BTreeSet::new();
+    let mut classes = ClassNames::default();
 
     for (node, _) in partition {
         let Node::Record(sheet, anchor, _) = node else { continue };
@@ -1008,7 +1015,7 @@ fn bind_bundle(
         let record = &records[index];
         items.extend(record.items.iter().map(|&uuid| ItemKey { uuid, sheet: *sheet }));
         own_records.push(index);
-        classes.extend(record.classes.iter().cloned());
+        classes.merge(&record.classes);
 
         for (position, claim) in record.claims.iter().enumerate() {
             if let Some(schema) = &claim.schema {
@@ -1221,7 +1228,7 @@ fn derive_signal(
     let mut component_slots = Vec::new();
     let mut name_slot: Option<SlotKey> = None;
     let mut no_connect_marker = false;
-    let mut classes = BTreeSet::new();
+    let mut classes = ClassNames::default();
 
     for (node, _) in partition {
         let (source_best, witnesses, no_connect, slot) = match node {
@@ -1230,7 +1237,7 @@ fn derive_signal(
                 let record = &records[index];
                 items.extend(record.items.iter().map(|&uuid| ItemKey { uuid, sheet: *sheet }));
                 own_records.push(index);
-                classes.extend(record.classes.iter().cloned());
+                classes.merge(&record.classes);
                 no_connect_marker |= record.no_connect.is_some();
                 let witnesses: Vec<ItemKey> =
                     record.witnesses.iter().map(|&uuid| ItemKey { uuid, sheet: *sheet }).collect();
