@@ -44,8 +44,22 @@ async fn projects() {
 
     assert!(DiskStorage::new(dir.join("none")).is_err());
     assert!(DiskStorage::new(root.join("z.kicad_pro")).is_err());
+
+    // Without the directory, nothing is known to be missing.
+    let check_unavailable = async || {
+        let path = "z.kicad_pro";
+        for error in [
+            storage.projects().await.unwrap_err(),
+            storage.read(path, 10).await.unwrap_err(),
+            storage.version(path).await.unwrap_err(),
+        ] {
+            assert_eq!(error.kind, FileErrorKind::Unavailable, "{error}");
+        }
+    };
     fs::remove_dir_all(&root).unwrap();
-    assert!(storage.projects().await.is_err());
+    check_unavailable().await;
+    fs::write(&root, "a file").unwrap();
+    check_unavailable().await;
 }
 
 #[tokio::test]

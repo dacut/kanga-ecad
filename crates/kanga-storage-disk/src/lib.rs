@@ -88,6 +88,25 @@ impl Storage for DiskStorage {
 
 /// Finds the file at `path`. Gives its real path, or `None` if there is none.
 fn find(root: &Path, path: &str) -> Result<Option<(PathBuf, Metadata)>, FileError> {
+    let found = find_in_root(root, path)?;
+    if found.is_none() {
+        check_root(root, path)?;
+    }
+    Ok(found)
+}
+
+/// Checks that the root is still there. If it is not, such as when a disk was removed, no file is known
+/// to be missing. `path` is what was looked for.
+fn check_root(root: &Path, path: &str) -> Result<(), FileError> {
+    let message = match fs::metadata(root) {
+        Ok(metadata) if metadata.is_dir() => return Ok(()),
+        Ok(_) => "the directory of this storage was replaced".to_owned(),
+        Err(error) => format!("the directory of this storage cannot be found: {error}"),
+    };
+    Err(FileError::new(path, FileErrorKind::Unavailable, message))
+}
+
+fn find_in_root(root: &Path, path: &str) -> Result<Option<(PathBuf, Metadata)>, FileError> {
     let Some(real) = resolve(root, path)? else { return Ok(None) };
     let metadata = match fs::metadata(&real) {
         Ok(metadata) => metadata,
@@ -189,6 +208,7 @@ fn version(metadata: &Metadata) -> Version {
 /// hidden directories, nor what cannot be read from this storage. On some disks, macOS puts a
 /// hidden file `._x.kicad_pro` beside `x.kicad_pro`, for one.
 fn find_projects(root: &Path, max_entries: usize) -> Result<Vec<String>, FileError> {
+    check_root(root, "")?;
     let mut projects = Vec::new();
     let mut entries = 0;
     // Links are not followed, so this ends.

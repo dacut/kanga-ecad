@@ -32,7 +32,8 @@ pub trait Storage: Send + Sync {
     /// [allowed](check_path). If it cannot look for others, that is an error.
     fn projects(&self) -> BoxFuture<'_, Result<Vec<String>, FileError>>;
 
-    /// Reads the file at `path`, or gives `Ok(None)` if there is no such file.
+    /// Reads the file at `path`, or gives `Ok(None)` if there is no such file. If the storage itself is
+    /// gone, that is an error ([`FileErrorKind::Unavailable`]), here and in the other methods.
     ///
     /// A file of more than `max_bytes` is an error ([`FileErrorKind::TooLarge`]), without reading
     /// all of it.
