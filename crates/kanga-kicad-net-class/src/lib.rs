@@ -27,14 +27,15 @@
 //!
 //! // What a label in the schematic says of a net.
 //! let mut assignments = Assignments::new();
-//! assignments.entry("/CLK".to_owned()).or_default().insert("Fast".to_owned());
+//! assignments.entry("/CLK".to_owned()).or_default().insert("Fast".into());
 //!
-//! let power = classes.effective("+5V", &assignments);
+//! let mut classes = classes.resolver(&assignments);
+//! let power = classes.effective("+5V");
 //! assert_eq!(power.name, "Power,Default");
 //! assert_eq!(power.wire_width(), SchCoord::from_mils(20));
 //! assert_eq!(power.bus_width(), SchCoord::from_mils(12));
-//! assert_eq!(classes.effective("/CLK", &assignments).name, "Fast,Default");
-//! assert_eq!(classes.effective("/D0", &assignments).name, "Default");
+//! assert_eq!(classes.effective("/CLK").name, "Fast,Default");
+//! assert_eq!(classes.effective("/D0").name, "Default");
 //! ```
 //!
 //! # Not yet handled
@@ -51,5 +52,5 @@ mod settings;
 
 pub use {
     class::{ClassSettings, DEFAULT_CLASS, EffectiveClass, NetClass},
-    settings::{Assignments, NetClasses},
+    settings::{Assignments, NetClasses, Resolver},
 };

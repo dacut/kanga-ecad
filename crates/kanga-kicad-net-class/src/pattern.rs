@@ -1,7 +1,7 @@
 //! Patterns for the names of nets, matched as KiCad's `EDA_COMBINED_MATCHER` does for net classes: as
 //! regular expressions and as wildcards, of which either has to match the whole name.
 
-use regex::{Regex, RegexBuilder};
+use regex::bytes::{Regex, RegexBuilder};
 
 /// The characters that mean something in a pattern. One with none of them matches only itself.
 const SPECIAL: &str = ".*+?^${}()|[]\\";
@@ -72,7 +72,7 @@ impl Pattern {
                 // An alternative (`a|b`) might not start or end with the name, and KiCad only looks
                 // at the start.
                 Expression::Regex(regex) => {
-                    regex.find(name).is_some_and(|found| found.start() == 0)
+                    regex.find(name.as_bytes()).is_some_and(|found| found.start() == 0)
                 }
             }
     }
@@ -120,7 +120,7 @@ fn matches(tokens: &[Token], name: &str) -> bool {
 fn regex_source(pattern: &str) -> Option<String> {
     let start = if pattern.starts_with('^') { "" } else { "^" };
     let end = if pattern.ends_with('$') { "" } else { "$" };
-    let chars: Vec<char> = format!("{start}{pattern}{end}").chars().collect();
+    let chars = escape_quoted(&format!("{start}{pattern}{end}"));
 
     let mut source = String::with_capacity(chars.len() + 8);
     let mut in_class = false;
@@ -142,6 +142,20 @@ fn regex_source(pattern: &str) -> Option<String> {
                 }
                 if let Some(kind) = kind {
                     source.push_str(kind);
+                    continue;
+                }
+                let assertion = match escaped {
+                    _ if in_class => None,
+                    'b' => Some(r"(?-u:\b)"),
+                    'B' => Some(r"(?-u:\B)"),
+                    'G' => Some(r"\A"),
+                    'Z' => Some(r"\z"),
+                    'N' => Some(r"[^\n]"),
+                    'R' => Some(r"(?:\r\n|[\n-\r\u{85}\u{2028}\u{2029}])"),
+                    _ => None,
+                };
+                if let Some(assertion) = assertion {
+                    source.push_str(assertion);
                     continue;
                 }
                 // What belongs to it, as in `\p{L}` and `\x41`.
@@ -253,7 +267,40 @@ impl Range {
     }
 }
 
-/// The characters that `\d` and the like stand for, which are only those of ASCII for KiCad.
+/// The characters of a pattern, with a backslash before each of those that `\Q` and `\E` quote, if they
+/// could mean something.
+fn escape_quoted(pattern: &str) -> Vec<char> {
+    let mut out = Vec::with_capacity(pattern.len());
+    let mut in_quotes = false;
+    let mut chars = pattern.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (c, chars.peek()) {
+            ('\\', Some('E')) => {
+                chars.next();
+                in_quotes = false;
+            }
+            (c, _) if in_quotes => {
+                if c.is_ascii_punctuation() {
+                    out.push('\\');
+                }
+                out.push(c);
+            }
+            ('\\', Some('Q')) => {
+                chars.next();
+                in_quotes = true;
+            }
+            ('\\', Some(_)) => {
+                out.push(c);
+                out.extend(chars.next());
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// The characters that `\d` and the like stand for. For KiCad, `\d`, `\w`, and `\s` are only those of
+/// ASCII.
 fn kind_of_characters(escaped: char) -> Option<&'static str> {
     Some(match escaped {
         'd' => "[0-9]",
@@ -262,6 +309,10 @@ fn kind_of_characters(escaped: char) -> Option<&'static str> {
         'W' => "[^0-9A-Za-z_]",
         's' => r"[ \t-\r]",
         'S' => r"[^ \t-\r]",
+        'h' => r"[ \t\u{A0}\u{1680}\u{180E}\u{2000}-\u{200A}\u{202F}\u{205F}\u{3000}]",
+        'H' => r"[^ \t\u{A0}\u{1680}\u{180E}\u{2000}-\u{200A}\u{202F}\u{205F}\u{3000}]",
+        'v' => r"[\n-\r\u{85}\u{2028}\u{2029}]",
+        'V' => r"[^\n-\r\u{85}\u{2028}\u{2029}]",
         _ => return None,
     })
 }
@@ -331,6 +382,16 @@ mod tests {
         check(r"D\w[^\w]\s", &["D1- ", "D_é\t"], &["Dé- ", "D1a ", "D1--"]);
         // Without two digits, this is the letter `x`.
         check(r"D[\x{4}]\x{3}\U", &["DxxxxU", "D{xxxU"], &["D\u{4}\u{3}U"]);
+        check(r"D\QA+B\E.*", &["DA+B", "DA+B7"], &["DAAB"]);
+        // The end of this is quoted too.
+        check(r"D\QA+B", &["DA+B$", "DA+B$x"], &["DA+B"]);
+        check(r"D[1\Q]-_\E]", &["D]", "D-", "D1"], &["D^", "DE"]);
+        check(r"D\E\QAB\E+", &["DABB"], &["DABAB"]);
+        check(r"D1\b.*", &["D1", "D1é", "D1-"], &["D1a", "D11"]);
+        check(r"D1\B.*", &["D1a"], &["D1", "D1é", "D1-"]);
+        check(r"D\h\H\V", &["D\u{A0}ab", "D ab"], &["D  b", "Dhab", "D a\u{B}"]);
+        check(r"D[1\h]\v?\N\R?", &["D\ta", "D1\u{B}a\n"], &["Dha", "D1"]);
+        check(r"\GD\Z", &["D"], &["Dx"]);
         // Kinds of characters cannot be next to the hyphen of a range.
         for pattern in [r"D[\d-z]", r"D[a-\d]", r"D[\p{L}-z]", "D[[:digit:]-z]", "D[a-[:digit:]]"] {
             check(pattern, &[pattern], &["D5", "D-", "Da", "Dz"]);

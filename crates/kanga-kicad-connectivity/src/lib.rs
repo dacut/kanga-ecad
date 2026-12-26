@@ -204,9 +204,9 @@ impl Connectivity {
             short_names: short_names
                 .map(|(key, name)| (NetItem { sheet: key.sheet, uuid: key.uuid }, name.clone()))
                 .collect(),
-            net_classes,
             ..Connectivity::default()
         };
+        let mut classes = net_classes.resolver(&assignments);
 
         for (position, (name, index)) in named.into_iter().enumerate() {
             let component = &graph.components[index];
@@ -243,7 +243,7 @@ impl Connectivity {
             }
 
             connectivity.nets.push(Net {
-                class: connectivity.net_classes.effective(&name, &assignments),
+                class: classes.effective(&name),
                 name,
                 kind: if component.kind == GraphKind::Bundle { NetKind::Bus } else { NetKind::Net },
                 code: position + 1,
@@ -253,6 +253,8 @@ impl Connectivity {
             });
         }
 
+        drop(classes);
+        connectivity.net_classes = net_classes;
         connectivity
     }
 

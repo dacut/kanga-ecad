@@ -139,7 +139,7 @@ struct Record {
     no_connect: Option<Uuid>,
 
     /// The net classes that labels and rule areas put its items in.
-    classes: BTreeSet<String>,
+    classes: BTreeSet<Arc<str>>,
 }
 
 /// A bus member slot (KiCad's `SLOT_INPUT`).
@@ -173,7 +173,7 @@ pub(crate) struct Component {
     pub no_connect: bool,
 
     /// The net classes that labels and rule areas put its items in, or those of a bus it is in.
-    pub classes: BTreeSet<String>,
+    pub classes: BTreeSet<Arc<str>>,
 }
 
 /// Comparisons that need the order of sheet uses (KiCad's `SESSION_KEYS::Less`).
@@ -305,7 +305,7 @@ struct Source {
     pin_witness: bool,
 
     /// The net classes that a label or rule areas give it.
-    classes: BTreeSet<String>,
+    classes: BTreeSet<Arc<str>>,
 }
 
 /// The design's nets and buses.
@@ -750,6 +750,7 @@ fn sheet_sources(
                     .iter()
                     .map(|class| label_text(design, sheet, class, &item.fields))
                     .filter(|class| !class.is_empty())
+                    .map(Arc::from)
                     .collect();
                 let kind = Some(item.kind);
                 sources.insert(item.id, Source { kind, claim, classes, ..Source::default() });
@@ -774,11 +775,11 @@ fn sheet_sources(
     }
 
     // What rule areas get does not go to other rule areas.
-    let mut added: Vec<(Uuid, BTreeSet<String>)> = Vec::new();
+    let mut added: Vec<(Uuid, BTreeSet<Arc<str>>)> = Vec::new();
 
     for area in &islands.rule_areas {
         let directives = area.directives.iter().filter_map(|id| sources.get(id));
-        let classes: BTreeSet<String> =
+        let classes: BTreeSet<Arc<str>> =
             directives.flat_map(|directive| &directive.classes).cloned().collect();
 
         if !classes.is_empty() {

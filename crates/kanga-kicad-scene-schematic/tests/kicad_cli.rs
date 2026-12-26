@@ -16,7 +16,7 @@ use {
     kanga_scene::{Color, Paint, Scene},
     std::{
         collections::{BTreeMap, BTreeSet},
-        env, fs,
+        fs,
         path::Path,
         process::Command,
         sync::{
@@ -448,7 +448,7 @@ fn net_classes_match() {
 #[test]
 fn net_class_patterns_match() {
     // Each pattern has a class with a color of its own.
-    let patterns: [(&str, &[&str]); 18] = [
+    let patterns: [(&str, &[&str]); 27] = [
         // The end is not an anchor, but KiCad does not add another.
         (r"/NET\\$", &["NET$", "NET$extra", "NET"]),
         // This is a group bus with the member `2`.
@@ -468,6 +468,15 @@ fn net_class_patterns_match() {
         (r"/H[\\d-z]", &["H5", "H-", "Hz", "Hy"]),
         ("/J[a-]", &["Ja", "J-", "Jb"]),
         ("/K[]-_]", &["K]", "K^", "K-"]),
+        (r"/L[1]\\QA+B\\E.*", &["L1A+B7", "L1AAB"]),
+        (r"/M[1]\\QA+B", &["M1A+B$", "M1A+B"]),
+        (r"/N[1\\Q]-_\\E]", &["N]", "N-", "N^", "N1"]),
+        (r"/O[1]\\b.*", &["O1é", "O1a"]),
+        (r"/Y[1]\\B.*", &["Y1é", "Y1a"]),
+        (r"/Z[1]\\h[A]", &["Z1 A", "Z1\u{A0}A", "Z1hA"]),
+        (r"/a[1]\\H\\V[A]", &["a1 bA", "a1hvA"]),
+        (r"/b[1\\h]\\N", &["b a", "b1a", "b1"]),
+        (r"^\\G/c[1]\\R*\\Z", &["c1", "c1a"]),
         // Only the bus, not its members.
         ("/Q*]", &["Q0", "Q1"]),
     ];

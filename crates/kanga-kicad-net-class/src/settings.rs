@@ -15,10 +15,14 @@ use {
 };
 
 /// The classes that the labels and rule areas of schematics put nets in, by the names of the nets.
-pub type Assignments = BTreeMap<String, BTreeSet<String>>;
+pub type Assignments = BTreeMap<String, BTreeSet<Arc<str>>>;
 
 /// The priority of classes that are not in the project: only the default class comes after them.
 const UNLISTED_PRIORITY: i32 = i32::MAX - 1;
+
+/// The most patterns that those for buses may stand for, besides plain names. Each is compared with
+/// every net, so a short pattern such as `/D.[0..65535]` would take very long.
+const MAX_TO_MATCH: usize = 1 << 12;
 
 /// The net classes of a project, and the patterns for the names of the nets in them.
 #[derive(Clone, Debug)]
@@ -54,6 +58,10 @@ impl NetClasses {
         let version = get("meta").and_then(|meta| meta.get("version")).and_then(Json::as_i64);
         let is_before = |other: i64| version.is_some_and(|version| version < other);
         let text = |entry: &Json, name: &str| Some(entry.get(name)?.as_str()?.to_owned());
+        let mut shared: HashMap<String, Arc<str>> = HashMap::new();
+        let mut share = |name: String| {
+            shared.entry(name).or_insert_with_key(|name| name.as_str().into()).clone()
+        };
 
         let built_in = ClassSettings::built_in();
         let mut default =
@@ -68,7 +76,7 @@ impl NetClasses {
 
             // Classes used to list their nets.
             if is_before(3) {
-                let class: Arc<str> = name.as_str().into();
+                let class = share(name.clone());
                 let nets = entry.get("nets").and_then(Json::as_array).into_iter().flatten();
                 patterns.extend(nets.filter_map(Json::as_str).map(|net| {
                     let net = if is_before(1) { update_overbars(net) } else { net.to_owned() };
@@ -104,7 +112,7 @@ impl NetClasses {
             let entries = array("netclass_patterns").into_iter().flatten();
             patterns = entries
                 .filter_map(|entry| {
-                    Some((text(entry, "pattern")?, text(entry, "netclass")?.into()))
+                    Some((text(entry, "pattern")?, share(text(entry, "netclass")?)))
                 })
                 .collect();
         }
@@ -122,20 +130,27 @@ impl NetClasses {
         classes
     }
 
-    /// Adds patterns with their classes. Those that are the names of buses stand for their members.
+    /// Adds patterns with their classes. Those that are the names of buses stand for their members,
+    /// unless there are too many of those.
     fn add_patterns(&mut self, patterns: Vec<(String, Arc<str>)>) {
         let mut seen = HashSet::new();
-        let mut bytes = 0;
+        // What the buses so far have come to.
+        let (mut count, mut bytes, mut to_match) = (0, 0, 0);
+
         for (pattern, class) in patterns {
             let mut members = expand_bus(&pattern);
-            let length: usize = members.iter().map(String::len).sum();
-            if seen.len() + members.len() > MAX_MEMBERS || bytes + length > MAX_MEMBER_BYTES {
-                members = vec![pattern];
-            } else {
-                bytes += length;
+            if members.len() > 1 {
+                count += members.len();
+                bytes += members.iter().map(String::len).sum::<usize>();
+                to_match += members.iter().filter(|member| !is_literal(member)).count();
+                if count > MAX_MEMBERS || bytes > MAX_MEMBER_BYTES || to_match > MAX_TO_MATCH {
+                    members = vec![pattern];
+                }
             }
+            // Classes with the same name share it, so its address is enough to compare them.
+            let class_id = class.as_ptr() as usize;
             for member in members {
-                if !seen.insert((member.clone(), class.clone())) {
+                if !seen.insert((member.clone(), class_id)) {
                     continue;
                 }
                 if is_literal(&member) {
@@ -163,50 +178,23 @@ impl NetClasses {
         self.others.values()
     }
 
-    /// The class to use for the net or bus with the name `net`, escaped as KiCad escapes the names of
-    /// nets. `assignments` are the classes that schematics put nets in.
-    ///
-    /// A bus that is in no class itself is in that of its members, if it is the same for all.
+    /// The class to use for the net or bus with the name `net`, as [`Resolver::effective`] gives it.
+    /// For more than one net, use a [`resolver`](Self::resolver).
     pub fn effective(&self, net: &str, assignments: &Assignments) -> Arc<EffectiveClass> {
-        if net.is_empty() {
-            return self.default_effective.clone();
-        }
-
-        let mut names: BTreeSet<&str> = BTreeSet::new();
-        names.extend(assignments.get(net).into_iter().flatten().map(String::as_str));
-        names.extend(self.named.get(net).into_iter().flatten().map(|class| &**class));
-        let matching = self.patterns.iter().filter(|(pattern, _)| pattern.matches(net));
-        names.extend(matching.map(|(_, class)| &**class));
-
-        if names.is_empty() {
-            return self.class_of_members(net, assignments);
-        }
-        self.combine(names)
+        self.resolver(assignments).effective(net)
     }
 
-    fn class_of_members(&self, bus: &str, assignments: &Assignments) -> Arc<EffectiveClass> {
-        let default = || self.default_effective.clone();
-        let mut shared: Option<Arc<EffectiveClass>> = None;
-
-        for member in expand_bus(bus) {
-            if member == bus {
-                return default();
-            }
-            let class = self.effective(&member, assignments);
-            if class.is_default() || shared.as_ref().is_some_and(|s| s.name != class.name) {
-                return default();
-            }
-            shared.get_or_insert(class);
-        }
-        shared.unwrap_or_else(default)
+    /// Finds the classes of nets, given the classes that schematics put them in.
+    pub fn resolver<'a>(&'a self, assignments: &'a Assignments) -> Resolver<'a> {
+        Resolver { classes: self, assignments, combined: HashMap::new() }
     }
 
     /// Makes one class of those with the given names, of which there is at least one.
-    fn combine(&self, names: BTreeSet<&str>) -> Arc<EffectiveClass> {
+    fn combine(&self, names: &BTreeSet<&str>) -> EffectiveClass {
         let none = ClassSettings::default();
         let mut classes: Vec<(i32, &str, &ClassSettings)> = names
-            .into_iter()
-            .map(|name| {
+            .iter()
+            .map(|&name| {
                 let listed = match name {
                     DEFAULT_CLASS => Some(&self.default),
                     name => self.others.get(name),
@@ -226,7 +214,63 @@ impl NetClasses {
         if settings.fill_shared(&self.default.settings) {
             names.push(self.default.name.clone());
         }
-        Arc::new(EffectiveClass::new(names, settings))
+        EffectiveClass::new(names, settings)
+    }
+}
+
+/// Finds the classes of nets. Nets that are in the same classes share the result.
+#[derive(Clone, Debug)]
+pub struct Resolver<'a> {
+    classes: &'a NetClasses,
+    assignments: &'a Assignments,
+
+    /// Those so far, by the names of the classes in them.
+    combined: HashMap<BTreeSet<&'a str>, Arc<EffectiveClass>>,
+}
+
+impl<'a> Resolver<'a> {
+    /// The class to use for the net or bus with the name `net`, escaped as KiCad escapes the names of
+    /// nets.
+    ///
+    /// A bus that is in no class itself is in that of its members, if it is the same for all.
+    pub fn effective(&mut self, net: &str) -> Arc<EffectiveClass> {
+        let classes = self.classes;
+        if net.is_empty() {
+            return classes.default_effective.clone();
+        }
+
+        let mut names: BTreeSet<&'a str> = BTreeSet::new();
+        names.extend(self.assignments.get(net).into_iter().flatten().map(|class| &**class));
+        names.extend(classes.named.get(net).into_iter().flatten().map(|class| &**class));
+        let matching = classes.patterns.iter().filter(|(pattern, _)| pattern.matches(net));
+        names.extend(matching.map(|(_, class)| &**class));
+
+        if names.is_empty() {
+            return self.class_of_members(net);
+        }
+        if let Some(class) = self.combined.get(&names) {
+            return class.clone();
+        }
+        let class = Arc::new(classes.combine(&names));
+        self.combined.insert(names, class.clone());
+        class
+    }
+
+    fn class_of_members(&mut self, bus: &str) -> Arc<EffectiveClass> {
+        let default = self.classes.default_effective.clone();
+        let mut shared: Option<Arc<EffectiveClass>> = None;
+
+        for member in expand_bus(bus) {
+            if member == bus {
+                return default;
+            }
+            let class = self.effective(&member);
+            if class.is_default() || shared.as_ref().is_some_and(|s| s.name != class.name) {
+                return default;
+            }
+            shared.get_or_insert(class);
+        }
+        shared.unwrap_or(default)
     }
 }
 
@@ -281,7 +325,7 @@ mod tests {
     }
 
     fn assignments(nets: &[(&str, &[&str])]) -> Assignments {
-        let owned = |classes: &[&str]| classes.iter().map(|&class| class.to_owned()).collect();
+        let owned = |classes: &[&str]| classes.iter().map(|&class| class.into()).collect();
         nets.iter().map(|&(net, classes)| (net.to_owned(), owned(classes))).collect()
     }
 
@@ -386,10 +430,21 @@ mod tests {
         };
         let short = classes(&settings("A"));
         assert_eq!((short.named.len(), short.patterns.len()), (3 * 16001, 1));
+        let many = classes(
+            r#"{ "netclass_patterns": [
+                { "pattern": "/A.[0..4095]", "netclass": "A" },
+                { "pattern": "/B.[0..1]", "netclass": "A" }
+            ] }"#,
+        );
+        assert_eq!(many.patterns.len(), 4097);
         // The members share the name of the class.
         let shared = classes(&settings(&"C".repeat(1_000_000)));
         let classes = &shared.named[&format!("0{long}1")];
         assert!(Arc::ptr_eq(&classes[0], &shared.named[&format!("0{long}2")][0]));
+        let none = Assignments::new();
+        let mut resolver = shared.resolver(&none);
+        let first = resolver.effective(&format!("0{long}1"));
+        assert!(Arc::ptr_eq(&first, &resolver.effective(&format!("1{long}2"))));
     }
 
     #[test]
