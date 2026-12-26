@@ -20,6 +20,3 @@
 
 # MacOS directory attributes
 .DS_Store
-
-# Claude directives
-CLAUDE.md
