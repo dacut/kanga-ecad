@@ -401,6 +401,14 @@ mod tests {
             symbol(11, 1, 10, "U1", root),
             symbol(12, 2, 30, "U1", root),
         );
+        // Unit 0 stands for all units.
+        let root_file = root_file.replace(
+            "(sheet_instances",
+            &format!(
+                "{} (label \"ALL\" (at 90 10 0)) (sheet_instances",
+                symbol(14, 0, 90, "U3", root)
+            ),
+        );
         let child_file = format!(
             r#"{header} (uuid "00000000-0000-0000-0000-000000000003") {library} {}
                 (hierarchical_label "P" (shape input) (at 10 10 0)))"#,
@@ -424,6 +432,7 @@ mod tests {
             design.symbols.iter().position(is_it).unwrap()
         };
         let (first, second, inner) = (find("U1", 1), find("U1", 2), find("U2", 1));
+        let whole = find("U3", 0);
         for (symbol, variable, value) in [
             (first, "NET_NAME(1)", "/A{slash}B"),
             (first, "SHORT_NET_NAME(1)", "A{slash}B"),
@@ -434,6 +443,9 @@ mod tests {
             (first, "NET_NAME(9)", "<Unresolved: pin 9>"),
             (first, "OP", "--"),
             (first, "OP:9", "?"),
+            (whole, "NET_NAME(1)", "/ALL"),
+            (whole, "NET_NAME(3)", "/ALL"),
+            (whole, "PIN_NAME(3)", "C"),
             (inner, "NET_NAME(1)", "/TOP"),
             (inner, "SHORT_NET_NAME(1)", "P"),
             (inner, "NET_NAME(3)", "<Unit B not placed>"),

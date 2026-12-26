@@ -530,11 +530,9 @@ impl Design<'_> {
         }
 
         // The pins of the unit and body style shown come first.
-        let shown = |unit: &kanga_kicad_symbol::Unit| {
-            (unit.unit == 0 || i64::from(unit.unit) == i64::from(use_.unit))
-                && (unit.body_style == 0
-                    || i64::from(unit.body_style) == i64::from(use_.symbol.body_style))
-        };
+        let own_unit = u32::try_from(use_.unit).unwrap_or(0);
+        let body_style = u32::try_from(use_.symbol.body_style).unwrap_or(0);
+        let shown = |unit: &kanga_kicad_symbol::Unit| unit.is_part_of(own_unit, body_style);
 
         if let Some((_, pin)) = all_pins().find(|(unit, pin)| shown(unit) && pin.number == number) {
             if is_net {

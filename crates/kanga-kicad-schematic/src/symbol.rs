@@ -575,7 +575,10 @@ impl PlacedSymbol {
     /// the definition.
     ///
     /// What is recorded for pins only has their number. Several can have the same, and are recorded
-    /// in this order. If only some of those are, the first records are for pins of the unit in use.
+    /// in this order. If only some of those are, the first records are for pins of the symbol's
+    /// [`unit`](Self::unit). That some uses of its sheet can have another unit does not matter: a
+    /// pin has the same UUID in all of them.
+    ///
     /// All pins with a number have the alternate function that is selected for one of them.
     pub fn placed_pins<'a>(&'a self, definition: &'a Symbol) -> Vec<PlacedPin<'a>> {
         let mut records: HashMap<&str, VecDeque<Uuid>> = HashMap::new();
