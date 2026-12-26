@@ -1,17 +1,13 @@
-//! Bus names, parsed as KiCad's `NET_SETTINGS::ParseBusVector`, `ParseBusGroup`, and
-//! `SCH_CONNECTIVITY::BUS_SCHEMA::Parse` do: vectors (`D[0..7]`), groups (`I2C{SDA SCL}`), and
-//! aliases.
+//! Buses, parsed as KiCad's `SCH_CONNECTIVITY::BUS_SCHEMA::Parse` does: vectors (`D[0..7]`), groups
+//! (`I2C{SDA SCL}`), and aliases.
 
 use {
-    crate::names::escape_net_name,
+    kanga_kicad_net_name::{
+        GroupBus, MAX_MEMBER_BYTES, MAX_MEMBERS, escape_net_name, parse_group, parse_vector,
+    },
     kanga_kicad_symbol::unescape,
     std::collections::{BTreeMap, BTreeSet},
 };
-
-/// The most members a bus may have, in all. KiCad has no limit, but a range such as
-/// `D[0..2000000000]`, or aliases that each repeat the one before, would exhaust memory; such
-/// text is not taken as a bus.
-pub(crate) const MAX_MEMBERS: usize = 1 << 16;
 
 /// The most aliases and members a bus's text may be expanded through, counting aliases that
 /// stand for nothing.
@@ -69,6 +65,7 @@ impl BusSchema {
             aliases: aliases.iter().map(|(k, v)| (k.trim().to_owned(), v)).collect(),
             active: BTreeSet::new(),
             steps: 0,
+            bytes: 0,
             schema: BusSchema {
                 shape: Shape::Group,
                 prefix: String::new(),
@@ -133,6 +130,10 @@ struct Parser<'a> {
     aliases: BTreeMap<String, &'a Vec<String>>,
     active: BTreeSet<String>,
     steps: usize,
+
+    /// The length of all the names of members so far, with those of their groups.
+    bytes: usize,
+
     schema: BusSchema,
 }
 
@@ -142,17 +143,18 @@ impl Parser<'_> {
 
         if let Some(vector) = parse_vector(&plain) {
             // A range too long to expand makes the whole bus invalid, rather than a plain member.
-            let Ok((vector_prefix, members)) = vector else { return false };
+            let Ok(vector) = vector else { return false };
 
             if root {
                 self.schema.shape = Shape::Vector;
-                self.schema.prefix = escape_net_name(&vector_prefix);
+                self.schema.prefix = escape_net_name(&vector.prefix);
             }
 
-            return members.iter().all(|member| self.add_leaf(member, prefix, path));
+            return vector.members.iter().all(|member| self.add_leaf(member, prefix, path));
         }
 
-        if let Some((group_prefix, members, prefix_end)) = parse_group(&plain) {
+        if let Some(group) = parse_group(&plain) {
+            let GroupBus { prefix: group_prefix, members, prefix_end } = group;
             let mut path = path.to_vec();
 
             if root {
@@ -214,7 +216,12 @@ impl Parser<'_> {
 
     /// Adds a member, or returns `false` if the bus would have too many.
     fn add_leaf(&mut self, local: &str, prefix: &str, path: &[String]) -> bool {
-        if self.schema.leaves.len() >= MAX_MEMBERS || !self.step() {
+        self.bytes += prefix.len() + 2 * local.len() + path.iter().map(String::len).sum::<usize>();
+
+        if self.schema.leaves.len() >= MAX_MEMBERS
+            || self.bytes > 4 * MAX_MEMBER_BYTES
+            || !self.step()
+        {
             return false;
         }
 
@@ -251,314 +258,6 @@ fn find_prefix_end(escaped: &str, plain: &str, plain_end: usize) -> Option<usize
     }
 
     (0..chars.len()).find(|&offset| matches(offset))
-}
-
-fn is_super_sub_overbar(c: char) -> bool {
-    matches!(c, '_' | '^' | '~')
-}
-
-/// Whether the character at `at` follows an odd number of backslashes.
-fn is_escaped(chars: &[char], at: usize) -> bool {
-    chars[..at].iter().rev().take_while(|c| **c == '\\').count() % 2 == 1
-}
-
-/// A vector bus whose range has more than [`MAX_MEMBERS`] members.
-#[derive(Debug, Eq, PartialEq)]
-pub(crate) struct TooManyMembers;
-
-/// KiCad's `NET_SETTINGS::ParseBusVector`: the prefix and members of `PREFIX[FIRST..LAST]`, or
-/// `None` if `bus` is not a vector bus.
-pub(crate) fn parse_vector(bus: &str) -> Option<Result<(String, Vec<String>), TooManyMembers>> {
-    let chars: Vec<char> = bus.chars().collect();
-    let len = chars.len();
-    let mut i = 0;
-    let mut prefix: Vec<char> = Vec::new();
-    let mut nesting: i32 = 0;
-    let mut wraps_name = false;
-    let mut quoted = false;
-
-    while i < len {
-        let c = chars[i];
-
-        if c == '"' && !is_escaped(&chars, i) {
-            quoted = !quoted;
-            i += 1;
-            continue;
-        }
-
-        if quoted {
-            if c == '\\' && i + 1 < len {
-                i += 1;
-            }
-
-            prefix.push(chars[i]);
-            i += 1;
-            continue;
-        }
-
-        match c {
-            '{' if i > 0 && is_super_sub_overbar(chars[i - 1]) => {
-                nesting += 1;
-                prefix.push('{');
-                i += 1;
-                continue;
-            }
-            '{' => return None,
-            '}' => {
-                nesting -= 1;
-                prefix.push('}');
-                i += 1;
-                continue;
-            }
-            '\\' if chars.get(i + 1) == Some(&' ') => {
-                prefix.push(' ');
-                i += 2;
-                continue;
-            }
-            ' ' | ']' => return None,
-            '[' => {
-                if nesting > 0
-                    && let Some(open) = prefix.iter().rposition(|c| *c == '{')
-                    && open > 0
-                    && is_super_sub_overbar(prefix[open - 1])
-                {
-                    if open == prefix.len() - 1 {
-                        // The formatting decorates the range, not the name (`D_{[1..2]}`).
-                        prefix.truncate(open - 1);
-                    } else {
-                        wraps_name = true;
-                    }
-                }
-
-                break;
-            }
-            _ => {}
-        }
-
-        prefix.push(c);
-        i += 1;
-    }
-
-    // The first number, up to `..`.
-    i += 1;
-
-    if i >= len {
-        return None;
-    }
-
-    let mut digits = String::new();
-    let (begin, mut width, mut padded);
-
-    loop {
-        if i >= len {
-            return None;
-        }
-
-        if chars[i] == '.' && chars.get(i + 1) == Some(&'.') {
-            begin = digits.parse::<i64>().ok()?;
-            width = digits.chars().count();
-            padded = width > 1 && digits.starts_with('0');
-            i += 2;
-            break;
-        }
-
-        if !chars[i].is_ascii_digit() {
-            return None;
-        }
-
-        digits.push(chars[i]);
-        i += 1;
-    }
-
-    // The last number, up to `]`.
-    digits.clear();
-    let end;
-
-    loop {
-        if i >= len {
-            return None;
-        }
-
-        if chars[i] == ']' {
-            end = digits.parse::<i64>().ok()?;
-            padded |= digits.chars().count() > 1 && digits.starts_with('0');
-            width = width.max(digits.chars().count());
-            i += 1;
-            break;
-        }
-
-        if !chars[i].is_ascii_digit() {
-            return None;
-        }
-
-        digits.push(chars[i]);
-        i += 1;
-    }
-
-    let mut suffix = String::new();
-
-    for &c in &chars[i..] {
-        match c {
-            '}' => {
-                nesting -= 1;
-
-                if wraps_name {
-                    suffix.push(c);
-                }
-            }
-            '+' | '-' | 'P' | 'N' => suffix.push(c),
-            _ => return None,
-        }
-    }
-
-    if nesting != 0 || begin == end {
-        return None;
-    }
-
-    let (begin, end) = (begin.min(end), begin.max(end));
-
-    if usize::try_from(end - begin).map_or(true, |count| count >= MAX_MEMBERS) {
-        return Some(Err(TooManyMembers));
-    }
-
-    let prefix: String = prefix.into_iter().collect();
-    let members = (begin..=end)
-        .map(|index| {
-            let number = index.to_string();
-            let padding = if padded { width.saturating_sub(number.len()) } else { 0 };
-            format!("{prefix}{}{number}{suffix}", "0".repeat(padding))
-        })
-        .collect();
-
-    Some(Ok((prefix, members)))
-}
-
-/// KiCad's `NET_SETTINGS::ParseBusGroup`: the prefix, members (escaped for nets, with spaces as
-/// `\ `), and the prefix's length in characters, of `PREFIX{A B C}`.
-pub(crate) fn parse_group(group: &str) -> Option<(String, Vec<String>, usize)> {
-    let chars: Vec<char> = group.chars().collect();
-    let len = chars.len();
-    let mut i = 0;
-    let mut prefix = String::new();
-    let mut nesting: i32 = 0;
-    let mut quoted = false;
-    let escape_spaces = |member: &str| escape_net_name(&member.replace(' ', "\\ "));
-
-    while i < len {
-        let c = chars[i];
-
-        if c == '"' && !is_escaped(&chars, i) {
-            quoted = !quoted;
-            i += 1;
-            continue;
-        }
-
-        if quoted {
-            if c == '\\' && i + 1 < len {
-                i += 1;
-            }
-
-            prefix.push(chars[i]);
-            i += 1;
-            continue;
-        }
-
-        match c {
-            '{' if i > 0 && is_super_sub_overbar(chars[i - 1]) => {
-                nesting += 1;
-                prefix.push('{');
-                i += 1;
-                continue;
-            }
-            '{' => break,
-            '}' => {
-                nesting -= 1;
-                prefix.push('}');
-                i += 1;
-                continue;
-            }
-            '\\' if chars.get(i + 1) == Some(&' ') => {
-                prefix.push(' ');
-                i += 2;
-                continue;
-            }
-            ' ' | '[' | ']' => return None,
-            _ => {}
-        }
-
-        prefix.push(c);
-        i += 1;
-    }
-
-    if nesting != 0 {
-        return None;
-    }
-
-    let prefix_end = i;
-    i += 1;
-
-    if i >= len {
-        return None;
-    }
-
-    let mut members = Vec::new();
-    let mut member = String::new();
-    quoted = false;
-
-    while i < len {
-        let c = chars[i];
-
-        if c == '"' && !is_escaped(&chars, i) {
-            quoted = !quoted;
-            i += 1;
-            continue;
-        }
-
-        if quoted {
-            if c == '\\' && i + 1 < len {
-                i += 1;
-            }
-
-            member.push(chars[i]);
-            i += 1;
-            continue;
-        }
-
-        match c {
-            '{' if i > 0 && is_super_sub_overbar(chars[i - 1]) => {
-                nesting += 1;
-                member.push('{');
-            }
-            '{' => return None,
-            '}' if nesting > 0 => {
-                nesting -= 1;
-                member.push('}');
-            }
-            '}' => {
-                if !member.is_empty() {
-                    members.push(escape_spaces(&member));
-                }
-
-                return Some((prefix, members, prefix_end));
-            }
-            '\\' if chars.get(i + 1) == Some(&' ') => {
-                member.push(' ');
-                i += 1;
-            }
-            ' ' | ',' => {
-                if !member.is_empty() {
-                    members.push(escape_spaces(&member));
-                }
-
-                member.clear();
-            }
-            _ => member.push(c),
-        }
-
-        i += 1;
-    }
-
-    None
 }
 
 #[cfg(test)]
@@ -626,6 +325,8 @@ mod tests {
 
         // A vector too long to expand makes a group invalid, rather than a plain member.
         assert!(BusSchema::parse("{D[0..65536]}", &aliases).is_none());
+        let prefix = "G".repeat(100_000);
+        assert!(BusSchema::parse(&format!("{prefix}{{D[0..65535]}}"), &aliases).is_none());
         assert_eq!(
             BusSchema::parse("{D[0..65535]}", &aliases).map(|s| s.leaves.len()),
             Some(65536)

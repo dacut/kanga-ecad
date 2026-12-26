@@ -1,0 +1,19 @@
+[package]
+name = "kanga-kicad-net-class"
+description = "The net classes of KiCad projects, and which nets are in them"
+keywords = ["kicad", "eda", "netlist"]
+categories = ["data-structures"]
+authors.workspace = true
+edition.workspace = true
+homepage.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[dependencies]
+kanga-kicad-common.workspace = true
+kanga-kicad-json.workspace = true
+kanga-kicad-net-name.workspace = true
+kanga-kicad-project.workspace = true
+regex.workspace = true

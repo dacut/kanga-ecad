@@ -19,6 +19,9 @@ use {
 /// The field of a global label listing the pages it appears on.
 pub const INTERSHEET_REFS_FIELD: &str = "Intersheetrefs";
 
+/// The field of a label naming a net class for its net.
+pub const NET_CLASS_FIELD: &str = "Netclass";
+
 /// The shape of a label's flag (and, for the first five, its electrical direction).
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub enum LabelShape {
@@ -266,7 +269,7 @@ pub struct Label {
     pub locked: bool,
 
     /// Fields, such as a global label's [intersheet references](INTERSHEET_REFS_FIELD) or a
-    /// directive label's `Netclass`.
+    /// directive label's [net class](NET_CLASS_FIELD).
     pub properties: Vec<Property>,
 
     /// User-defined key/value data.
@@ -337,6 +340,11 @@ impl Label {
                         label.properties.retain(|p| p.name != INTERSHEET_REFS_FIELD);
                         label.properties.insert(0, property);
                     } else {
+                        // KiCad used to save the name as it was shown.
+                        if property.name == "Net Class" {
+                            property.name = NET_CLASS_FIELD.to_owned();
+                        }
+
                         label.properties.push(property);
                     }
                 }
@@ -861,6 +869,16 @@ mod tests {
             LabelKind::Directive,
         );
         assert_eq!(flag.pin_length, SchCoord(25_400));
+    }
+
+    /// Older versions of KiCad saved the name as they showed it.
+    #[test]
+    fn net_class_fields() {
+        let src = |name: &str| format!("(label \"x\" (at 0 0 0) (property \"{name}\" \"Fast\"))");
+        for name in ["Net Class", "Netclass"] {
+            let label = Label::decode(&parse(&src(name)).unwrap(), &CTX, LabelKind::Local).unwrap();
+            assert_eq!(label.properties[0].name, NET_CLASS_FIELD);
+        }
     }
 
     #[test]

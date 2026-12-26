@@ -6,10 +6,12 @@ use {
     crate::{
         bus::{BusAliases, BusSchema, Shape, align},
         geometry::{Kind, SheetIslands, sheet_islands},
-        names::{PinNameFact, PinNameReference, escape_net_name, pin_net_name, uuid_hash},
+        names::{PinNameFact, PinNameReference, pin_net_name, uuid_hash},
     },
     kanga_kicad_common::{Uuid, sort_leniently, str_num_cmp},
     kanga_kicad_design::{Design, Nets, is_label_operating_point},
+    kanga_kicad_net_class::{ClassNames, ClassNamesMerger},
+    kanga_kicad_net_name::escape_net_name,
     kanga_kicad_schematic::LabelKind,
     kanga_kicad_symbol::{PinType, Power, unescape},
     std::{
@@ -136,6 +138,9 @@ struct Record {
     edges: Vec<NameKey>,
     witnesses: Vec<Uuid>,
     no_connect: Option<Uuid>,
+
+    /// The net classes that labels and rule areas put its items in.
+    classes: ClassNames,
 }
 
 /// A bus member slot (KiCad's `SLOT_INPUT`).
@@ -167,6 +172,9 @@ pub(crate) struct Component {
     pub name: Option<String>,
     suffix: u32,
     pub no_connect: bool,
+
+    /// The net classes that labels and rule areas put its items in, or those of a bus it is in.
+    pub classes: ClassNames,
 }
 
 /// Comparisons that need the order of sheet uses (KiCad's `SESSION_KEYS::Less`).
@@ -296,6 +304,9 @@ struct Source {
     kind: Option<Kind>,
     claim: Option<Claim>,
     pin_witness: bool,
+
+    /// The net classes that a label or rule areas give it.
+    classes: ClassNames,
 }
 
 /// The design's nets and buses.
@@ -431,15 +442,19 @@ pub(crate) fn build(design: &Design<'_>, aliases: &BusAliases) -> Graph {
         signal_nodes.push((Node::Slot(slot.key), edges));
     }
 
+    let mut merger = ClassNamesMerger::default();
+
     for partition in partition(&signal_nodes, &order) {
-        components.push(derive_signal(
-            &partition,
-            &records,
-            &record_index,
-            &slots,
-            &slot_index,
-            &order,
-        ));
+        let mut component =
+            derive_signal(&partition, &records, &record_index, &slots, &slot_index, &order);
+
+        for slot in &component.slots {
+            if let Some(&slot) = slot_index.get(slot) {
+                merger.merge(&mut component.classes, &components[slots[slot].parent].classes);
+            }
+        }
+
+        components.push(component);
     }
 
     name_components(&mut components, &slots, &slot_index, &order);
@@ -709,6 +724,7 @@ fn sheet_sources(
                             kind: Some(Kind::Pin),
                             claim,
                             pin_witness: !global_parent && !local_parent,
+                            ..Source::default()
                         },
                     );
                 }
@@ -722,7 +738,8 @@ fn sheet_sources(
                 };
 
                 let claim = priority.map(|priority| {
-                    let name = label_name(design, sheet, &item.text, &item.fields);
+                    let text = label_text(design, sheet, &item.text, &item.fields);
+                    let name = escape_net_name(&text);
                     let mut claim = claim(priority, item.id, name.clone(), name);
 
                     if priority == Priority::HierLabel {
@@ -732,38 +749,63 @@ fn sheet_sources(
                     claim
                 });
 
-                sources
-                    .insert(item.id, Source { kind: Some(item.kind), claim, pin_witness: false });
+                let classes = item
+                    .net_classes
+                    .iter()
+                    .map(|class| label_text(design, sheet, class, &item.fields))
+                    .filter(|class| !class.is_empty())
+                    .collect();
+                let kind = Some(item.kind);
+                sources.insert(item.id, Source { kind, claim, classes, ..Source::default() });
             }
             Kind::SheetPin => {
                 let child = item.sheet.and_then(|uuid| children[sheet].get(&uuid).copied());
-                let name = label_name(design, child.unwrap_or(sheet), &item.text, &[]);
+                let text = label_text(design, child.unwrap_or(sheet), &item.text, &[]);
+                let name = escape_net_name(&text);
                 let claim = Claim {
                     output_shape: item.output_shape,
                     port_sheet: child,
                     ..claim(Priority::SheetPin, item.id, name.clone(), name)
                 };
 
-                sources.insert(
-                    item.id,
-                    Source { kind: Some(item.kind), claim: Some(claim), pin_witness: false },
-                );
+                let (kind, claim) = (Some(item.kind), Some(claim));
+                sources.insert(item.id, Source { kind, claim, ..Source::default() });
             }
             _ => {
-                sources.insert(
-                    item.id,
-                    Source { kind: Some(item.kind), claim: None, pin_witness: false },
-                );
+                sources.insert(item.id, Source { kind: Some(item.kind), ..Source::default() });
             }
+        }
+    }
+
+    // What rule areas get does not go to other rule areas.
+    let mut added: Vec<(Uuid, ClassNames)> = Vec::new();
+
+    for area in &islands.rule_areas {
+        let mut classes = ClassNames::default();
+
+        for directive in area.directives.iter().filter_map(|id| sources.get(id)) {
+            classes.merge(&directive.classes);
+        }
+
+        if !classes.is_empty() {
+            added.extend(area.contained.iter().map(|&id| (id, classes.clone())));
+        }
+    }
+
+    let mut merger = ClassNamesMerger::default();
+
+    for (id, classes) in added {
+        if let Some(source) = sources.get_mut(&id) {
+            merger.merge(&mut source.classes, &classes);
         }
     }
 
     sources
 }
 
-/// A label's name: its text with variables resolved, including those for its fields, escaped for
-/// nets.
-fn label_name(
+/// The text of a label, or of one of its fields, with variables resolved, including those for its
+/// fields.
+fn label_text(
     design: &Design<'_>,
     sheet: usize,
     text: &str,
@@ -771,7 +813,7 @@ fn label_name(
 ) -> String {
     let text = unescape(text);
 
-    let shown = if text.contains("${") || text.contains("@{") {
+    if text.contains("${") || text.contains("@{") {
         design.text(Nets::Pending).resolve_sheet_text_with(sheet, &text, |name| match name {
             // These depend on the net, which the label's name is needed to find.
             "NET_NAME" | "SHORT_NET_NAME" | "NET_CLASS" => Some(String::new()),
@@ -783,9 +825,7 @@ fn label_name(
         })
     } else {
         text
-    };
-
-    escape_net_name(&shown)
+    }
 }
 
 /// KiCad's `BuildIslandRecord`.
@@ -798,9 +838,11 @@ fn record(
     let mut claims: Vec<Claim> = Vec::new();
     let mut witnesses: Vec<Uuid> = Vec::new();
     let mut no_connect: Option<Uuid> = None;
+    let mut classes = ClassNames::default();
 
     for id in &island.ids {
         let Some(source) = sources.get(id) else { continue };
+        classes.merge(&source.classes);
 
         if let Some(claim) = &source.claim {
             claims.push(claim.clone());
@@ -861,6 +903,11 @@ fn record(
     witnesses.sort_unstable();
     witnesses.truncate(2);
 
+    // Without a name, there is no net to be in a class.
+    if claims.is_empty() {
+        classes = ClassNames::default();
+    }
+
     Record {
         sheet,
         anchor: island.anchor(),
@@ -870,6 +917,7 @@ fn record(
         edges,
         witnesses,
         no_connect,
+        classes,
     }
 }
 
@@ -959,6 +1007,7 @@ fn bind_bundle(
     let mut items = Vec::new();
     let mut own_records = Vec::new();
     let mut claims: Vec<BundleClaim<'_>> = Vec::new();
+    let mut classes = ClassNames::default();
 
     for (node, _) in partition {
         let Node::Record(sheet, anchor, _) = node else { continue };
@@ -966,6 +1015,7 @@ fn bind_bundle(
         let record = &records[index];
         items.extend(record.items.iter().map(|&uuid| ItemKey { uuid, sheet: *sheet }));
         own_records.push(index);
+        classes.merge(&record.classes);
 
         for (position, claim) in record.claims.iter().enumerate() {
             if let Some(schema) = &claim.schema {
@@ -1004,6 +1054,7 @@ fn bind_bundle(
         name: None,
         suffix: 0,
         no_connect: false,
+        classes,
     };
 
     let refs: Vec<&Claim> = claims.iter().map(|c| c.claim).collect();
@@ -1161,7 +1212,8 @@ struct Summary {
     no_connect: Option<ItemKey>,
 }
 
-/// KiCad's `DeriveSignal`: a net from its records and bus member slots.
+/// KiCad's `DeriveSignal`: a net from its records and bus member slots, but without the net classes
+/// of the buses.
 fn derive_signal(
     partition: &[(Node, bool)],
     records: &[Record],
@@ -1176,6 +1228,7 @@ fn derive_signal(
     let mut component_slots = Vec::new();
     let mut name_slot: Option<SlotKey> = None;
     let mut no_connect_marker = false;
+    let mut classes = ClassNames::default();
 
     for (node, _) in partition {
         let (source_best, witnesses, no_connect, slot) = match node {
@@ -1184,6 +1237,7 @@ fn derive_signal(
                 let record = &records[index];
                 items.extend(record.items.iter().map(|&uuid| ItemKey { uuid, sheet: *sheet }));
                 own_records.push(index);
+                classes.merge(&record.classes);
                 no_connect_marker |= record.no_connect.is_some();
                 let witnesses: Vec<ItemKey> =
                     record.witnesses.iter().map(|&uuid| ItemKey { uuid, sheet: *sheet }).collect();
@@ -1261,6 +1315,7 @@ fn derive_signal(
         name: None,
         suffix: 0,
         no_connect: no_connect_marker,
+        classes,
     }
 }
 

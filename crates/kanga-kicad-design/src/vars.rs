@@ -37,7 +37,7 @@ const PIN_FUNCTIONS: [&str; 9] = [
 /// Functions that need the connectivity of the design.
 const NET_FUNCTIONS: [&str; 3] = ["SHORT_NET_NAME(", "NET_NAME(", "NET_CLASS("];
 
-/// Gives the names of the nets in a design, for text that shows them. Names are escaped as KiCad
+/// Gives the names of the nets in a design, for text that shows them. The names of nets are escaped as KiCad
 /// escapes them (`/` in a name is `{slash}`).
 pub trait ItemNets {
     /// The name of the net or bus that the item `item` in sheet use `sheet` is on, if any. For a
@@ -47,6 +47,9 @@ pub trait ItemNets {
 
     /// The name that net or bus has on the item's own sheet, without a path.
     fn short_net_name(&self, sheet: usize, item: Uuid) -> Option<&str>;
+
+    /// The name of the net class of that net or bus.
+    fn net_class(&self, sheet: usize, item: Uuid) -> Option<&str>;
 }
 
 /// What is known of a design's nets when text that can show them is resolved.
@@ -73,7 +76,6 @@ pub enum Nets<'a> {
 /// - so are variables that need the design's nets (`${NET_NAME(1)}` and the like) or results from
 ///   the simulator (`${OP}`) unless the [nets](Nets) are known, object properties
 ///   (`${PROPERTY.*}`), the version control hash, and the variant's description;
-/// - all nets are in the net class `Default`;
 /// - `${CURRENT_DATE}` and `${CURRENT_TIME_HH_MM_SS}` resolve only when the
 ///   [options](crate::DesignOptions) give them.
 #[derive(Clone, Copy)]
@@ -488,9 +490,12 @@ impl Design<'_> {
             let name = nets.short_net_name(sheet, pin.uuid).unwrap_or_default();
             if name.to_lowercase().starts_with("unconnected") { "NC" } else { name }.to_owned()
         } else {
-            let name = nets.net_name(sheet, pin.uuid);
-            let is_class = token.starts_with("NET_CLASS(");
-            name.map(|name| if is_class { "Default" } else { name }).unwrap_or_default().to_owned()
+            let name = if token.starts_with("NET_CLASS(") {
+                nets.net_class(sheet, pin.uuid)
+            } else {
+                nets.net_name(sheet, pin.uuid)
+            };
+            name.unwrap_or_default().to_owned()
         }
     }
 

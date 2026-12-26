@@ -36,7 +36,6 @@
 //!
 //! # Not yet handled
 //!
-//! - Net classes: all nets are drawn in the style of the default one.
 //! - The frame around the page and its title block.
 //! - Wires that hop over others they cross.
 //! - Text in outline fonts is drawn with KiCad's own font.
@@ -62,6 +61,7 @@ use {
     kanga_kicad_common::{Point as KicadPoint, SchCoord, Uuid},
     kanga_kicad_connectivity::{Connectivity, NetKind},
     kanga_kicad_design::{Design, DesignText, Nets},
+    kanga_kicad_net_class::EffectiveClass,
     kanga_kicad_scene_shape::{Canvas, FileShape, Vector, point},
     kanga_kicad_schematic::{Image, Item, RuleArea, Shape, ShapeKind},
     kanga_kicad_symbol::unescape,
@@ -74,7 +74,7 @@ use {
 pub use {
     id::SheetPart,
     layer::SchematicLayer,
-    options::{NetStyle, SheetOptions, SheetReferences},
+    options::{SheetOptions, SheetReferences},
 };
 
 /// Draws one use of a sheet: the one at the index `sheet` in [`Design::sheets`]. The scene is empty
@@ -202,6 +202,11 @@ impl Drawing<'_> {
     /// Resolves text variables.
     fn text(&self) -> DesignText<'_> {
         self.design.text(Nets::Known(self.connectivity))
+    }
+
+    /// The net class of an item or pin.
+    fn class_of(&self, id: Uuid) -> &EffectiveClass {
+        self.connectivity.class_of(self.sheet, id)
     }
 
     fn is_on_bus(&self, id: Uuid) -> bool {

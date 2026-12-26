@@ -1,7 +1,7 @@
 //! How schematics are drawn.
 
 use {
-    kanga_kicad_common::{Angle, Color, LineStyle, SchCoord, TextEffects},
+    kanga_kicad_common::{Angle, SchCoord, TextEffects},
     kanga_kicad_project::ProjectFile,
     kanga_kicad_scene_shape::{LineOptions, text_style},
     kanga_stroke_font::TextStyle,
@@ -33,9 +33,6 @@ pub struct SheetOptions {
     /// How references to other sheets are shown next to global labels, if they are.
     pub sheet_references: Option<SheetReferences>,
 
-    /// How wires and buses are drawn where they do not say.
-    pub net_style: NetStyle,
-
     /// Whether hidden pins are drawn.
     pub hidden_pins: bool,
 
@@ -65,33 +62,6 @@ impl Default for SheetReferences {
     }
 }
 
-/// How wires and buses are drawn.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct NetStyle {
-    /// The width of wires.
-    pub wire_width: SchCoord,
-
-    /// The width of buses.
-    pub bus_width: SchCoord,
-
-    /// The style of lines.
-    pub line_style: LineStyle,
-
-    /// The color, if not that of the layer.
-    pub color: Option<Color>,
-}
-
-impl Default for NetStyle {
-    fn default() -> Self {
-        Self {
-            wire_width: SchCoord::from_mils(6),
-            bus_width: SchCoord::from_mils(12),
-            line_style: LineStyle::Solid,
-            color: None,
-        }
-    }
-}
-
 impl Default for SheetOptions {
     /// KiCad's defaults.
     fn default() -> Self {
@@ -103,7 +73,6 @@ impl Default for SheetOptions {
             junction_ratio: JUNCTION_RATIOS[3],
             not_fitted_markers: true,
             sheet_references: None,
-            net_style: NetStyle::default(),
             hidden_pins: false,
             hidden_fields: false,
         }
@@ -116,8 +85,6 @@ const JUNCTION_RATIOS: [f64; 6] = [0.0, 1.7, 4.0, 6.0, 9.0, 12.0];
 impl SheetOptions {
     /// The settings in a project's file. Like KiCad, this takes the default for any that is
     /// missing or out of range.
-    ///
-    /// Nets are all drawn in the style of the project's default net class.
     pub fn from_project_file(file: &ProjectFile) -> Self {
         let default = Self::default();
         let setting = |name: &str| file.json.pointer(&["schematic", "drawing", name]);
@@ -164,7 +131,6 @@ impl SheetOptions {
                 prefix: text("intersheets_ref_prefix", references.prefix),
                 suffix: text("intersheets_ref_suffix", references.suffix),
             }),
-            net_style: NetStyle::from_project_file(file),
             ..default
         }
     }
@@ -176,63 +142,16 @@ impl SheetOptions {
         style
     }
 
-    /// The diameter of junctions that do not give their own, or `None` if they are not drawn.
-    pub(crate) fn junction_diameter(&self) -> Option<i32> {
-        let width = f64::from(self.net_style.wire_width.iu());
-        let diameter = (width * self.junction_ratio).round() as i32;
+    /// The diameter of junctions that do not give their own, or `None` if they are not drawn. Wires
+    /// have the width `wire_width` by default.
+    pub(crate) fn junction_diameter(&self, wire_width: SchCoord) -> Option<i32> {
+        let diameter = (f64::from(wire_width.iu()) * self.junction_ratio).round() as i32;
         (diameter > 1).then_some(diameter)
-    }
-}
-
-impl NetStyle {
-    /// The style of a project's default net class.
-    pub fn from_project_file(file: &ProjectFile) -> Self {
-        let default = Self::default();
-        let classes = file.json.pointer(&["net_settings", "classes"]);
-        let mut classes = classes.and_then(|classes| classes.as_array()).into_iter().flatten();
-        let named_default = |name: Option<&str>| name == Some("Default");
-        let Some(class) =
-            classes.find(|class| named_default(class.get("name").and_then(|name| name.as_str())))
-        else {
-            return default;
-        };
-
-        let length = |name: &str, default: SchCoord| {
-            class.get(name).and_then(|value| value.as_f64()).map_or(default, mils)
-        };
-        let color = class.get("schematic_color").and_then(|color| color.as_str());
-
-        Self {
-            wire_width: length("wire_width", default.wire_width),
-            bus_width: length("bus_width", default.bus_width),
-            line_style: match class.get("line_style").and_then(|style| style.as_i64()) {
-                Some(1) => LineStyle::Dash,
-                Some(2) => LineStyle::Dot,
-                Some(3) => LineStyle::DashDot,
-                Some(4) => LineStyle::DashDotDot,
-                _ => LineStyle::Solid,
-            },
-            color: color.and_then(parse_color).filter(|color| !color.is_unspecified()),
-        }
     }
 }
 
 fn mils(value: f64) -> SchCoord {
     SchCoord((value * f64::from(SchCoord::from_mils(1).iu())).round() as i32)
-}
-
-/// Reads a color like `rgb(255, 0, 0)` or `rgba(255, 0, 0, 0.5)`.
-fn parse_color(text: &str) -> Option<Color> {
-    let (name, rest) = text.trim().split_once('(')?;
-    let mut parts = rest.strip_suffix(')')?.split(',').map(str::trim);
-    let mut channel = || parts.next()?.parse::<f64>().ok().map(|v| v.clamp(0.0, 255.0) as u8);
-    let (r, g, b) = (channel()?, channel()?, channel()?);
-    let a = match name {
-        "rgba" => parts.next()?.parse::<f64>().ok()?.clamp(0.0, 1.0),
-        "rgb" => 1.0,
-        _ => return None,
-    };
-    Some(Color { r, g, b, a })
 }
 
 #[cfg(test)]
@@ -246,12 +165,7 @@ mod tests {
                 "default_line_thickness": 10, "junction_size_choice": 9, "text_offset_ratio": 5,
                 "intersheets_ref_show": true, "intersheets_ref_prefix": "<",
                 "dashed_lines_gap_length_ratio": 4.0, "pin_symbol_size": 0
-            } },
-            "net_settings": { "classes": [
-                { "name": "Power", "wire_width": 40 },
-                { "name": "Default", "wire_width": 8, "line_style": 2,
-                  "schematic_color": "rgba(1, 2, 3, 0.500)" }
-            ] }
+            } }
         }"#;
         let options = SheetOptions::from_project_file(&ProjectFile::parse(source).unwrap());
         assert_eq!(options.lines.width, SchCoord::from_mils(10));
@@ -260,12 +174,5 @@ mod tests {
         assert_eq!(options.pin_symbol_size, SchCoord(0));
         let references = options.sheet_references.unwrap();
         assert_eq!((references.prefix.as_str(), references.suffix.as_str()), ("<", "]"));
-        let expected = NetStyle {
-            wire_width: SchCoord::from_mils(8),
-            line_style: LineStyle::Dot,
-            color: Some(Color { r: 1, g: 2, b: 3, a: 0.5 }),
-            ..NetStyle::default()
-        };
-        assert_eq!(options.net_style, expected);
     }
 }

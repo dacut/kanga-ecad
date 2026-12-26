@@ -6,7 +6,7 @@
 //! available.
 
 use {
-    kanga_kicad_cli::kicad_cli,
+    kanga_kicad_cli::{copy_projects, kicad_cli, kicad_source_dir},
     kanga_kicad_common::{SCHEMATIC_VERSION, SchCoord},
     kanga_kicad_connectivity::Connectivity,
     kanga_kicad_design::{Design, DesignOptions},
@@ -16,8 +16,8 @@ use {
     kanga_scene::{Color, Paint, Scene},
     std::{
         collections::{BTreeMap, BTreeSet},
-        env, fs,
-        path::{Path, PathBuf},
+        fs,
+        path::Path,
         process::Command,
         sync::{
             Mutex,
@@ -32,23 +32,16 @@ const SEARCH_DIRS: [&str; 2] = ["demos", "qa/data"];
 /// The width of the thinnest lines KiCad plots.
 const MIN_PLOT_WIDTH: SchCoord = SchCoord(847);
 
-/// Projects made by older versions of KiCad that newer ones change when they open them, and how.
-const CHANGED_BY_KICAD: [(&str, &str); 4] = [
+/// Projects made by older versions of KiCad that newer ones change when they open them, or single
+/// sheets of them, and how.
+const CHANGED_BY_KICAD: [(&str, &str); 6] = [
     ("issue1771", "lacks junctions"),
     ("issue21798", "lacks junctions"),
     ("parallel_caps", "lacks junctions"),
+    ("jetson-agx-thor-baseboard-USB Debug, PD", "lacks junctions"),
+    ("vme-wren-vme_interface-vme_buffers_p0_hwbyte", "lacks junctions"),
     ("legacy_pot", "has an old simulation model"),
 ];
-
-fn kicad_dir() -> Option<PathBuf> {
-    let default = || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../kicad");
-    let dir = env::var_os("KICAD_SOURCE_DIR").map_or_else(default, PathBuf::from);
-    if !dir.join("qa/data").is_dir() {
-        eprintln!("skipped: no KiCad checkout at {}", dir.display());
-        return None;
-    }
-    Some(dir)
-}
 
 /// The colors of KiCad's default theme for what is on each of our layers.
 fn kicad_look(layer: u32) -> LayerLook {
@@ -92,26 +85,6 @@ fn draw_like_svg_files(scene: &mut Scene) {
     }
 }
 
-/// Copies the projects below a directory, since KiCad writes files next to those it opens. Returns
-/// the schematics.
-fn copy_projects(from: &Path, to: &Path, schematics: &mut Vec<PathBuf>) {
-    for entry in fs::read_dir(from).unwrap() {
-        let path = entry.unwrap().path();
-        let copy = to.join(path.file_name().unwrap());
-        if path.is_dir() {
-            copy_projects(&path, &copy, schematics);
-        } else if let Some(extension) = path.extension()
-            && (extension == "kicad_sch" || extension == "kicad_pro")
-        {
-            fs::create_dir_all(to).unwrap();
-            fs::copy(&path, &copy).unwrap();
-            if extension == "kicad_sch" {
-                schematics.push(copy);
-            }
-        }
-    }
-}
-
 /// What came of comparing projects.
 #[derive(Debug, Default)]
 struct Results {
@@ -133,13 +106,6 @@ fn compare(cli: &Path, path: &Path, out: &Path) -> Results {
         skip("does not load");
         return results;
     };
-
-    // All nets are drawn in the style of the default class.
-    let classes = project.file.json.pointer(&["net_settings", "classes"]);
-    if classes.and_then(|classes| classes.as_array()).is_some_and(|classes| classes.len() > 1) {
-        skip("has net classes");
-        return results;
-    }
 
     let _ = fs::remove_dir_all(out);
     fs::create_dir_all(out).unwrap();
@@ -186,7 +152,8 @@ fn compare(cli: &Path, path: &Path, out: &Path) -> Results {
             skip(why);
             continue;
         }
-        if let Some((_, why)) = CHANGED_BY_KICAD.iter().find(|(name, _)| *name == stem) {
+        let is_changed = |changed: &str| changed == stem || changed == name;
+        if let Some((_, why)) = CHANGED_BY_KICAD.iter().find(|(changed, _)| is_changed(changed)) {
             skip(why);
             continue;
         }
@@ -208,19 +175,16 @@ fn compare(cli: &Path, path: &Path, out: &Path) -> Results {
 
 #[test]
 fn kicad_projects_match() {
-    let (Some(cli), Some(kicad)) = (kicad_cli(env!("CARGO_TARGET_TMPDIR")), kicad_dir()) else {
+    let (Some(cli), Some(kicad)) = (kicad_cli(env!("CARGO_TARGET_TMPDIR")), kicad_source_dir())
+    else {
         return;
     };
     let temp = Path::new(env!("CARGO_TARGET_TMPDIR")).join("schematics");
     let _ = fs::remove_dir_all(&temp);
     let mut paths = Vec::new();
     for dir in SEARCH_DIRS {
-        copy_projects(&kicad.join(dir), &temp.join(dir), &mut paths);
+        paths.extend(copy_projects(&kicad.join(dir), &temp.join(dir)).unwrap());
     }
-
-    // The sheets of projects are compared as part of them.
-    paths.retain(|path| path.with_extension("kicad_pro").exists());
-    paths.sort_by_key(|path| std::cmp::Reverse(fs::metadata(path).unwrap().len()));
 
     let (next, all) = (AtomicUsize::new(0), Mutex::new(Results::default()));
     thread::scope(|scope| {
@@ -265,6 +229,12 @@ fn compare_items(name: &str, settings: &str, items: &[String]) {
 
 /// Like [`compare_items`], with what is in the file `child.kicad_sch` too.
 fn compare_sheets(name: &str, settings: &str, items: &[String], child_items: &[String]) {
+    let project = format!("{{\"schematic\": {{\"drawing\": {{{settings}}}}}}}");
+    compare_project(name, &project, items, child_items);
+}
+
+/// Like [`compare_sheets`], with all of the project file.
+fn compare_project(name: &str, project: &str, items: &[String], child_items: &[String]) {
     let Some(cli) = kicad_cli(env!("CARGO_TARGET_TMPDIR")) else { return };
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("made-{name}"));
     let _ = fs::remove_dir_all(&dir);
@@ -285,7 +255,6 @@ fn compare_sheets(name: &str, settings: &str, items: &[String], child_items: &[S
     let path = r#"(sheet_instances (path "/" (page "1")))"#;
     let header = format!("(kicad_sch (version {SCHEMATIC_VERSION}) (generator \"eeschema\")");
     let schematic = format!("{header} (uuid \"{root}\") (paper \"A3\") {items} {path})");
-    let project = format!("{{\"schematic\": {{\"drawing\": {{{settings}}}}}}}");
     fs::write(dir.join(format!("{name}.kicad_sch")), schematic).unwrap();
     fs::write(dir.join(format!("{name}.kicad_pro")), project).unwrap();
     let child = format!("{header} (uuid \"{root}\") (paper \"A3\") {child_items})");
@@ -344,6 +313,220 @@ fn labels_match() {
         "intersheets_ref_suffix": ">", "text_offset_ratio": 0.25, "label_size_ratio": 0.5"#;
     compare_items("labels", settings, &items);
     compare_items("labels-default", "", &items);
+}
+
+#[test]
+fn net_classes_match() {
+    let project = r#"{
+        "net_settings": {
+            "meta": { "version": 5 },
+            "classes": [
+                { "name": "Default", "priority": 2147483647, "wire_width": 8, "bus_width": 14,
+                  "line_style": 3, "schematic_color": "rgb(90, 90, 0)" },
+                { "name": "Power", "priority": 1, "wire_width": 40, "line_style": 1,
+                  "schematic_color": "rgb(200, 0, 0)" },
+                { "name": "Fast", "priority": 0, "wire_width": 10, "bus_width": 25,
+                  "schematic_color": "rgba(0, 0, 200, 0.500)" },
+                { "name": "Plain", "priority": 2 }
+            ],
+            "netclass_patterns": [
+                { "pattern": "/PWR*", "netclass": "Power" },
+                { "pattern": "/P[A-C]\\d", "netclass": "Plain" },
+                { "pattern": "/E[0..1]", "netclass": "Fast" }
+            ]
+        }
+    }"#;
+
+    let class = |name: &str, x: i32, y: i32| {
+        format!("(property \"Netclass\" \"{name}\" (at {x} {y} 0) (effects {FONT}))")
+    };
+    let flag = |fields: &str, x: i32, y: i32| {
+        format!(
+            "(netclass_flag \"\" (length 2.54) (shape round) (at {x} {y} 0)
+                (effects {FONT} (justify left bottom)) UUID {fields})"
+        )
+    };
+    let wire = |kind: &str, stroke: &str, [x1, y1, x2, y2]: [i32; 4]| {
+        format!("({kind} (pts (xy {x1} {y1}) (xy {x2} {y2})) (stroke {stroke}) UUID)")
+    };
+    let (plain, own) = ("(width 0) (type default)", "(width 0.5) (type dot) (color 0 200 0 1)");
+    let mut items = vec!["(lib_symbols)".to_owned()];
+
+    // Each is on a wire of its own, with a branch, so that there is a junction.
+    let colored = "(font (size 1.27 1.27) (color 10 120 200 1))";
+    let shown = [
+        // By name.
+        ("label \"PWR1\"", "", String::new()),
+        ("global_label \"PWR1\" (shape input)", "", String::new()),
+        ("hierarchical_label \"PWR2\" (shape input)", "", String::new()),
+        ("label \"PA7\"", "", String::new()),
+        ("label \"PA77\"", "", String::new()),
+        // By a field, with another that has its color, and with what the class is called.
+        ("label \"S1 ${NET_CLASS}\"", "Power", String::new()),
+        ("global_label \"S2 ${NET_CLASS}\" (shape input)", "Fast", String::new()),
+        ("label \"S3 ${NET_CLASS}\"", "Unlisted", String::new()),
+        ("label \"S4 ${NET_CLASS}\"", "", String::new()),
+        ("label \"S5\"", "${Which}", "(property \"Which\" \"Fast\" (at 30 Y 0) (hide yes))".into()),
+        ("label \"PWR3 ${NET_CLASS}\"", "Fast", String::new()),
+        ("label \"S6\"", "", "(property \"Net Class\" \"Power\" (at 30 Y 0) (hide yes))".into()),
+        ("label \"S7\"", "", "FLAG Fast".into()),
+        ("label \"S8\"", "", "FLAG Unlisted".into()),
+        ("label \"S9\"", "Power", "FLAG Fast".into()),
+        // There is no net to be in a class.
+        ("", "", "FLAG Power".into()),
+    ];
+    for (index, (label, own_class, more)) in (0..).zip(shown) {
+        let y = 20 + 14 * index;
+        items.push(wire("wire", plain, [20, y, 40, y]));
+        items.push(wire("wire", plain, [40, y, 60, y]));
+        items.push(wire("wire", if index % 3 == 0 { own } else { plain }, [40, y, 40, y + 5]));
+        items.push(format!("(junction (at 40 {y}) (diameter 0) (color 0 0 0 0) UUID)"));
+
+        let own_class = match own_class {
+            "" => String::new(),
+            name => class(name, 50, y + 4),
+        };
+        let mut fields = format!("{own_class} {more}").replace('Y', &(y + 6).to_string());
+        if let Some(name) = more.strip_prefix("FLAG ") {
+            let note = format!("(property \"Note\" \"n\" (at 28 {} 0) (effects {colored}))", y + 4);
+            items.push(flag(&format!("{} {note}", class(name, 28, y + 2)), 25, y));
+            fields = own_class;
+        }
+        if !label.is_empty() {
+            items.push(format!(
+                "({label} (at 50 {y} 0) (effects {FONT} (justify left)) UUID {fields})"
+            ));
+        }
+    }
+
+    // Buses and what comes out of them.
+    let buses = [("A[0..1]", ["A0", "A1"], true), ("E[0..1]", ["E0", "E1"], false)];
+    let groups = [("{E0 PWR9}", ["E0", "PWR9"], false), ("G{SDA SCL}", ["G.SDA", "G.SCL"], true)];
+    for (index, (name, members, has_flag)) in (0..).zip(buses.into_iter().chain(groups)) {
+        let y = 20 + 40 * index;
+        items.push(wire("bus", plain, [120, y, 120, y + 30]));
+        items.push(format!(
+            "(label \"{name}\" (at 120 {y} 0) (effects {FONT} (justify left)) UUID)"
+        ));
+        for (y, member) in [y + 10, y + 20].into_iter().zip(members) {
+            items.push(
+                format!(
+                    "(bus_entry (at 120 {y}) (size 2.54 2.54) (stroke {plain}) UUID)
+                    (wire (pts (xy 122.54 {y}.54) (xy 140 {y}.54)) (stroke {plain}) UUID)
+                    (label \"{member}\" (at 130 {y}.54 0) (effects {FONT} (justify left)) UUID)"
+                )
+                .replace(&format!("{y}.54"), &format!("{}.54", y + 2)),
+            );
+        }
+        if has_flag {
+            items.push(flag(&class("Power", 100, y + 8), 120, y + 5));
+        }
+    }
+
+    // A rule area, with wires that go into it, past it, and through it, and one with a point there.
+    items.push(
+        "(rule_area (polyline
+            (pts (xy 200 20) (xy 260 20) (xy 260 50) (xy 230 50) (xy 230 80) (xy 200 80) (xy 200 20))
+            (stroke (width 0) (type dash)) (fill (type none)) UUID))"
+        .to_owned(),
+    );
+    items.push(flag(&class("Fast", 212, 12), 210, 20));
+    for (index, line) in
+        (0..).zip([[190, 30, 210, 30], [235, 60, 270, 60], [190, 70, 270, 70], [260, 45, 270, 45]])
+    {
+        items.push(wire("wire", plain, line));
+        items.push(format!(
+            "(label \"R{index} ${{NET_CLASS}}\" (at {} {} 0) (effects {FONT} (justify left)) UUID)",
+            line[2], line[3]
+        ));
+    }
+
+    compare_project("net-classes", project, &items, &["(lib_symbols)".to_owned()]);
+}
+
+/// Which nets KiCad takes a pattern to be for, where that is not obvious.
+#[test]
+fn net_class_patterns_match() {
+    // Each pattern has a class with a color of its own.
+    let patterns: [(&str, &[&str]); 27] = [
+        // The end is not an anchor, but KiCad does not add another.
+        (r"/NET\\$", &["NET$", "NET$extra", "NET"]),
+        // This is a group bus with the member `2`.
+        (r"^/CLK\\d{2}$", &["CLK12", "CLK1"]),
+        (r"/C[L]K\\d{2}", &["CLK34", "CLK3"]),
+        (r"/[P]\\p{L}", &["Pb", "PB", "P1"]),
+        (r"/[R]\\x{3}", &["Rxxx", "Rx"]),
+        (r"/[S]\\x41\\u0042", &["SAB", "Sx"]),
+        (r"/T[\\x{4}]", &["Tx", "T{", "T4", "T-"]),
+        (r"/U\\w[1]\\d", &["Ua11", "Ué11", "Ua1٣"]),
+        (r"/V[a-\\d]", &["Va", "V5"]),
+        ("/W[[:digit:]-z]", &["W5", "Wz"]),
+        (r"/X[\\d-]", &["X5", "X-"]),
+        ("/D[--A]", &["D-", "D0", "DA", "DB", "D+"]),
+        ("/E[+--]", &["E+", "E,", "E-", "E."]),
+        ("/F[a-c-e]", &["Fb", "F-", "Fd", "Fe"]),
+        (r"/H[\\d-z]", &["H5", "H-", "Hz", "Hy"]),
+        ("/J[a-]", &["Ja", "J-", "Jb"]),
+        ("/K[]-_]", &["K]", "K^", "K-"]),
+        (r"/L[1]\\QA+B\\E.*", &["L1A+B7", "L1AAB"]),
+        (r"/M[1]\\QA+B", &["M1A+B$", "M1A+B"]),
+        (r"/N[1\\Q]-_\\E]", &["N]", "N-", "N^", "N1"]),
+        (r"/O[1]\\b.*", &["O1é", "O1a"]),
+        (r"/Y[1]\\B.*", &["Y1é", "Y1a"]),
+        (r"/Z[1]\\h[A]", &["Z1 A", "Z1\u{A0}A", "Z1hA"]),
+        (r"/a[1]\\H\\V[A]", &["a1 bA", "a1hvA"]),
+        (r"/b[1\\h]\\N", &["b a", "b1a", "b1"]),
+        (r"^\\G/c[1]\\R*\\Z", &["c1", "c1a"]),
+        // Only the bus, not its members.
+        ("/Q*]", &["Q0", "Q1"]),
+    ];
+    let mut classes = String::new();
+    let mut assigned = String::new();
+    for (index, (pattern, _)) in patterns.iter().enumerate() {
+        classes += &format!(
+            r#", {{ "name": "C{index}", "priority": {index}, "wire_width": {},
+                "schematic_color": "rgb({}, 0, 200)" }}"#,
+            10 + index,
+            10 * index
+        );
+        let comma = if index == 0 { "" } else { "," };
+        assigned += &format!(r#"{comma} {{ "pattern": "{pattern}", "netclass": "C{index}" }}"#);
+    }
+    // Without a priority, the default class comes first when a net is explicitly in it.
+    let project = format!(
+        r#"{{ "net_settings": {{
+            "meta": {{ "version": 5 }},
+            "classes": [
+                {{ "name": "Default", "wire_width": 8, "bus_width": 14 }},
+                {{ "name": "Power", "priority": 0, "wire_width": 40 }} {classes}
+            ],
+            "netclass_patterns": [{assigned}]
+        }} }}"#
+    );
+
+    let mut items = vec!["(lib_symbols)".to_owned()];
+    let mut place = 0;
+    let mut add = |kind: &str, name: &str, fields: &str| {
+        let (x, y) = (20 + 70 * (place / 25), 20 + 10 * (place % 25));
+        place += 1;
+        items.push(format!(
+            "({kind} (pts (xy {x} {y}) (xy {} {y})) (stroke (width 0) (type default)) UUID)
+            (label \"{name}\" (at {x} {y} 0) (effects {FONT} (justify left)) UUID {fields})",
+            x + 30
+        ));
+    };
+    for name in patterns.iter().flat_map(|(_, names)| *names) {
+        add("wire", name, "");
+    }
+    add("bus", "Q[0..1]", "");
+    let class = |name: &str| {
+        format!("(property \"Netclass\" \"{name}\" (at 0 0 0) (effects {FONT} (hide yes)))")
+    };
+    add("wire", "BOTH", &class("Default"));
+    add("wire", "BOTH", &class("Power"));
+    add("wire", "ONE", &class("Power"));
+
+    compare_project("net-class-patterns", &project, &items, &["(lib_symbols)".to_owned()]);
 }
 
 #[test]
@@ -620,6 +803,77 @@ fn tables_match() {
         ));
     }
     compare_items("tables", "", &items);
+}
+
+#[test]
+fn line_endings_match() {
+    let mut items = vec!["(lib_symbols)".to_owned()];
+    let styles = ["arrow", "circle", "square", "arrow_open"];
+    for (row, style) in styles.into_iter().enumerate() {
+        for (column, (width, own)) in
+            [("0", ""), ("0.05", ""), ("0.5", ""), ("0", "0.05"), ("0.5", "0.05"), ("0", "0.4")]
+                .into_iter()
+                .enumerate()
+        {
+            let (x, y) = (20 + 60 * column, 30 + 40 * row);
+            let own = match own {
+                "" => String::new(),
+                own => format!("(length 3) (width 2) (stroke (width {own}) (type solid))"),
+            };
+            let ends = format!("(start_shape {style} {own}) (end_shape {style} {own})");
+            let stroke = format!("(stroke (width {width}) (type solid))");
+            items.push(format!(
+                "(polyline (pts (xy {x} {y}) (xy {} {})) {stroke} {ends} UUID)",
+                x + 30,
+                y + 7
+            ));
+            items.push(format!(
+                "(arc (start {x} {}) (mid {} {}) (end {} {}) {stroke} {ends} (fill (type none))
+                    UUID)",
+                y + 15,
+                x + 15,
+                y + 22,
+                x + 30,
+                y + 15
+            ));
+        }
+    }
+    compare_items("line-endings", "", &items);
+}
+
+/// Text boxes in symbols that are turned and mirrored.
+#[test]
+fn text_boxes_in_symbols_match() {
+    let boxes: String = [(0, "left top"), (90, "right"), (0, "right bottom"), (90, "left top")]
+        .into_iter()
+        .enumerate()
+        .map(|(index, (angle, justify))| {
+            format!(
+                "(text_box \"Some words to wrap\" (at {} -4 {angle}) (size 9 7)
+                    (margins 1 0.5 0.7 1.5) (stroke (width 0.2) (type solid)) (fill (type none))
+                    (effects {FONT} (justify {justify})))",
+                index as i32 * 10 - 20
+            )
+        })
+        .collect();
+    let mut items = vec![format!(
+        "(lib_symbols (symbol \"Test:B\"
+            (property \"Reference\" \"B\" (at 0 0 0) (effects {FONT}))
+            (property \"Value\" \"B\" (at 0 0 0) (effects {FONT}))
+            (symbol \"B_1_1\" {boxes})))"
+    )];
+    for (row, mirror) in ["", "(mirror x)", "(mirror y)"].into_iter().enumerate() {
+        for (column, angle) in [0, 90, 180, 270].into_iter().enumerate() {
+            let (x, y) = (40 + 70 * column, 40 + 60 * row);
+            items.push(format!(
+                "(symbol (lib_id \"Test:B\") (at {x} {y} {angle}) {mirror} (unit 1) (in_bom yes)
+                    (on_board yes) (dnp no) UUID
+                    (property \"Reference\" \"B1\" (at {x} {y} 0) (hide yes) (effects {FONT}))
+                    (property \"Value\" \"B\" (at {x} {y} 0) (hide yes) (effects {FONT})))"
+            ));
+        }
+    }
+    compare_items("symbol-text-boxes", "", &items);
 }
 
 #[test]

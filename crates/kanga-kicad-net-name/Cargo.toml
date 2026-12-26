@@ -1,0 +1,12 @@
+[package]
+name = "kanga-kicad-net-name"
+description = "The names of nets and buses in KiCad designs"
+keywords = ["kicad", "eda", "netlist", "bus"]
+categories = ["parser-implementations"]
+authors.workspace = true
+edition.workspace = true
+homepage.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true

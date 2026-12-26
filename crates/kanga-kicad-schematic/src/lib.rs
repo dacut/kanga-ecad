@@ -70,7 +70,10 @@ pub use {
     symbol::{
         Mirror, Passthrough, PlacedPin, PlacedSymbol, SYMBOL_FIELDS, SymbolInstance, SymbolPin,
     },
-    text::{INTERSHEET_REFS_FIELD, Label, LabelKind, LabelShape, Table, TableCell, Text, TextBox},
+    text::{
+        INTERSHEET_REFS_FIELD, Label, LabelKind, LabelShape, NET_CLASS_FIELD, Table, TableCell,
+        Text, TextBox,
+    },
 };
 
 /// The generator name written for schematics created with [`Schematic::new`].

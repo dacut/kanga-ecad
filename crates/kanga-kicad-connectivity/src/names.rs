@@ -1,20 +1,6 @@
-//! Net names: KiCad's escaping for them, and the names pins give their nets.
+//! The names pins give their nets.
 
-/// Escapes `text` for a net name, as KiCad's `EscapeString(…, CTX_NETNAME)` does: `/` becomes
-/// `{slash}` (as `/` separates sheets in names), and line breaks are dropped.
-pub(crate) fn escape_net_name(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-
-    for c in text.chars() {
-        match c {
-            '/' => out.push_str("{slash}"),
-            '\n' | '\r' => {}
-            _ => out.push(c),
-        }
-    }
-
-    out
-}
+use kanga_kicad_net_name::escape_net_name;
 
 /// What naming a net after a pin needs to know about the pin (KiCad's `PIN_NAME_FACT`).
 pub(crate) struct PinNameFact<'a> {
