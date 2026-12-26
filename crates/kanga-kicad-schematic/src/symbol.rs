@@ -10,7 +10,8 @@ use {
         Atom, Context, DecodeError, EncodeError, Entry, FromSexpr, List, ListDecoder, ToSexpr,
         Value, pair,
     },
-    std::collections::BTreeMap,
+    kanga_kicad_symbol::Placement,
+    std::collections::{BTreeMap, HashMap, VecDeque},
 };
 
 /// Before this version, a field value of `~` meant empty.
@@ -187,6 +188,23 @@ impl PlacedSymbol {
             instances: Vec::new(),
             custom_properties: CustomProperties::default(),
         }
+    }
+
+    /// Where the symbol is, and how it is turned: by its [rotation](Self::rotation), and then
+    /// mirrored.
+    pub fn placement(&self) -> Placement {
+        let [x1, y1, x2, y2] = match self.rotation.rem_euclid(360) {
+            90 => [0, 1, -1, 0],
+            180 => [-1, 0, 0, -1],
+            270 => [0, -1, 1, 0],
+            _ => [1, 0, 0, 1],
+        };
+        let matrix = match self.mirror {
+            Mirror::None => [x1, y1, x2, y2],
+            Mirror::X => [x1, y1, -x2, -y2],
+            Mirror::Y => [-x1, -y1, x2, y2],
+        };
+        Placement { matrix, origin: self.position }
     }
 
     /// The first field named `name`.
@@ -619,5 +637,29 @@ mod tests {
         assert!(bad("(symbol (passthrough sideways))"));
         assert!(bad("(symbol (pin \"1\" (net \"x\")))"));
         assert!(bad("(symbol (wire))"));
+    }
+}
+
+/// Matches the pins of a symbol's definition with what is recorded for them where it is placed.
+///
+/// Records only have the pin's number. Several pins can have the same, and are recorded in the
+/// order of the definition.
+#[derive(Clone, Debug)]
+pub struct PinRecords<'a>(HashMap<&'a str, VecDeque<&'a SymbolPin>>);
+
+impl<'a> PinRecords<'a> {
+    /// The records of a placed symbol.
+    pub fn new(symbol: &'a PlacedSymbol) -> Self {
+        let mut records: HashMap<&str, VecDeque<&SymbolPin>> = HashMap::new();
+        for pin in &symbol.pins {
+            records.entry(&pin.number).or_default().push_back(pin);
+        }
+        Self(records)
+    }
+
+    /// The record of the next pin with a number, or `None` if there are no more. To be called for
+    /// each pin of the unit and body style in use, in the order of the definition.
+    pub fn next(&mut self, number: &str) -> Option<&'a SymbolPin> {
+        self.0.get_mut(number)?.pop_front()
     }
 }

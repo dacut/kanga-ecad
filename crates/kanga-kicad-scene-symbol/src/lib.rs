@@ -36,26 +36,32 @@
 //! - Text variables (`${VALUE}`) are drawn as they are written.
 //! - Text in outline fonts is drawn with KiCad's own font.
 
-mod curve;
 mod layer;
 mod pin;
-mod shape;
 mod text;
 
 use {
-    crate::{layer::Canvas, pin::draw_pin, shape::draw_item},
-    kanga_kicad_common::{Property, SchCoord},
-    kanga_kicad_symbol::{DrawItem, Symbol},
-    kanga_scene::{Item, ItemId, Scene},
+    crate::{
+        layer::SHAPE_LAYERS,
+        pin::draw_pin,
+        text::{draw_field, draw_free_text, draw_text_box},
+    },
+    kanga_kicad_common::{Point as KicadPoint, Property, SchCoord},
+    kanga_kicad_scene_shape::{Canvas, FileShape},
+    kanga_kicad_symbol::{DrawItem, Placement, Symbol},
+    kanga_scene::{Geometry, Item, ItemId, Point, Scene, Shape},
 };
 
-pub use layer::SymbolLayer;
+pub use {kanga_kicad_scene_shape::LineOptions, layer::SymbolLayer};
 
 /// How symbols are drawn. The lengths are settings of a schematic, with KiCad's defaults for them.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DrawOptions {
-    /// The width of lines and text that do not give their own.
-    pub line_width: SchCoord,
+    /// How lines and pins are drawn where they do not say.
+    pub lines: LineOptions,
+
+    /// The width of the lines of text that does not give its own, except that of pins.
+    pub text_width: SchCoord,
 
     /// The gap between pins and their text, as a fraction of 24 mils.
     pub text_offset_ratio: f64,
@@ -74,7 +80,8 @@ pub struct DrawOptions {
 impl Default for DrawOptions {
     fn default() -> Self {
         Self {
-            line_width: SchCoord::from_mils(6),
+            lines: LineOptions::default(),
+            text_width: SchCoord::from_mils(6),
             text_offset_ratio: 0.15,
             pin_symbol_size: SchCoord::from_mils(25),
             hidden_pins: false,
@@ -136,12 +143,39 @@ pub fn symbol_scene(
     body_style: u32,
     options: &DrawOptions,
 ) -> Scene {
-    let mut items = Vec::new();
-    let mut push = |id: SymbolItem, canvas: Canvas| {
-        if !canvas.shapes.is_empty() {
-            items.push(Item { id: id.into(), parent: None, shapes: canvas.shapes });
-        }
-    };
+    let mut parts = placed_symbol(symbol, unit, body_style, &Placement::default(), options);
+    for (index, field) in (0..).zip(fields) {
+        let mut canvas = Canvas::default();
+        draw_field(&mut canvas, field, symbol, unit, options);
+        parts.push((SymbolItem::Field(index), canvas.shapes));
+    }
+
+    parts.retain(|(_, shapes)| !shapes.is_empty());
+    let items = parts
+        .into_iter()
+        .map(|(id, shapes)| Item { id: id.into(), parent: None, shapes })
+        .collect();
+
+    Scene {
+        units_per_mm: SchCoord::IU_PER_MM as u32,
+        layers: SymbolLayer::ALL.map(SymbolLayer::layer).into(),
+        items,
+    }
+}
+
+/// Draws one unit of a symbol where it is placed on a sheet, without its fields. Text and pins'
+/// names and numbers stay readable, however the symbol is turned.
+///
+/// The parts are in the order of the symbol's definition, including those without shapes. The
+/// layers are [`SymbolLayer`]s.
+pub fn placed_symbol(
+    symbol: &Symbol,
+    unit: u32,
+    body_style: u32,
+    placement: &Placement,
+    options: &DrawOptions,
+) -> Vec<(SymbolItem, Vec<Shape>)> {
+    let mut parts = Vec::new();
 
     for (unit_index, part) in (0..).zip(&symbol.units) {
         if ![0, unit].contains(&part.unit) || ![0, body_style].contains(&part.body_style) {
@@ -149,24 +183,63 @@ pub fn symbol_scene(
         }
 
         for (index, item) in (0..).zip(&part.items) {
-            let mut canvas = Canvas::default();
-            match item {
-                DrawItem::Pin(pin) => draw_pin(&mut canvas, pin, symbol, options),
-                item => draw_item(&mut canvas, item, options),
-            }
-            push(SymbolItem::Drawing(unit_index, index), canvas);
+            let shapes = draw_item(item, symbol, placement, options);
+            parts.push((SymbolItem::Drawing(unit_index, index), shapes));
         }
     }
+    parts
+}
 
-    for (index, field) in (0..).zip(fields) {
-        let mut canvas = Canvas::default();
-        text::draw_field(&mut canvas, field, symbol, unit, options);
-        push(SymbolItem::Field(index), canvas);
+fn draw_item(
+    item: &DrawItem,
+    symbol: &Symbol,
+    placement: &Placement,
+    options: &DrawOptions,
+) -> Vec<Shape> {
+    let mut canvas = Canvas::default();
+    let shape = match item {
+        DrawItem::Arc(arc) => FileShape::Arc(arc),
+        DrawItem::Bezier(bezier) => FileShape::Bezier(bezier),
+        DrawItem::Circle(circle) => FileShape::Circle(circle),
+        DrawItem::Ellipse(ellipse) => FileShape::Ellipse(ellipse),
+        DrawItem::Polyline(polyline) => FileShape::Polyline(polyline),
+        DrawItem::Rectangle(rectangle) => FileShape::Rectangle(rectangle),
+        DrawItem::Pin(pin) => {
+            draw_pin(&mut canvas, pin, symbol, placement, options);
+            return canvas.shapes;
+        }
+        DrawItem::Text(text) => {
+            draw_free_text(&mut canvas, text, placement, options);
+            return canvas.shapes;
+        }
+        DrawItem::TextBox(text_box) => {
+            draw_text_box(&mut canvas, text_box, placement, options);
+            return canvas.shapes;
+        }
+    };
+
+    // Shapes, with their hatching, turn with the symbol.
+    let at = |p: KicadPoint| [f64::from(p.x.iu()), -f64::from(p.y.iu())];
+    shape.draw(&mut canvas, SHAPE_LAYERS, at, &options.lines);
+    if *placement != Placement::default() {
+        for shape in &mut canvas.shapes {
+            place_geometry(&mut shape.geometry, placement);
+        }
     }
+    canvas.shapes
+}
 
-    Scene {
-        units_per_mm: SchCoord::IU_PER_MM as u32,
-        layers: SymbolLayer::ALL.map(SymbolLayer::layer).into(),
-        items,
+fn place_geometry(geometry: &mut Geometry, placement: &Placement) {
+    let place = |point: &mut Point| {
+        let [x, y] = placement.move_to_sheet([point.x.into(), point.y.into()]);
+        let limit = |v: i64| v.clamp(i32::MIN.into(), i32::MAX.into()) as i32;
+        *point = Point { x: limit(x), y: limit(y) };
+    };
+
+    match geometry {
+        Geometry::Polyline { points, .. } => points.iter_mut().for_each(place),
+        Geometry::Lines(lines) => lines.iter_mut().flatten().for_each(place),
+        Geometry::Circle { center, .. } => place(center),
+        Geometry::Arc { start, mid, end } => [start, mid, end].into_iter().for_each(place),
     }
 }

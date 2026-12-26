@@ -6,7 +6,7 @@ use {
 };
 
 /// A position or direction, with *y* pointing down.
-pub(crate) type Vector = [f64; 2];
+pub type Vector = [f64; 2];
 
 /// How far lines may be from the curve they stand for, in schematic units: 2.5 µm.
 const TOLERANCE: f64 = 25.0;
@@ -34,9 +34,12 @@ pub(crate) fn on_circle(center: Vector, radius: f64, angle: f64) -> Vector {
 }
 
 /// An ellipse. Angles are in radians and clockwise.
-#[derive(Clone, Copy)]
-pub(crate) struct Ellipse {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Ellipse {
+    /// The center.
     pub center: Vector,
+
+    /// The two radii.
     pub radii: Vector,
 
     /// The angle from the right to the first radius.
@@ -44,6 +47,7 @@ pub(crate) struct Ellipse {
 }
 
 impl Ellipse {
+    /// A circle.
     pub fn circle(center: Vector, radius: f64) -> Self {
         Self { center, radii: [radius; 2], rotation: 0.0 }
     }
@@ -79,8 +83,11 @@ pub(crate) fn flatten_arc(arc: &ArcCircle) -> Vec<Vector> {
 }
 
 /// A cubic Bézier curve: its start, two control points, and end.
-#[derive(Clone, Copy)]
-pub(crate) struct Bezier(pub [Vector; 4]);
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Bezier(
+    /// The points.
+    pub [Vector; 4],
+);
 
 /// How many pieces a curve is measured in.
 const MEASURES: u32 = 256;
@@ -94,6 +101,7 @@ impl Bezier {
         lerp(lerp(ab, bc, t[1]), lerp(bc, cd, t[1]), t[2])
     }
 
+    /// The point at a position from 0 to 1.
     pub fn at(&self, t: f64) -> Vector {
         self.polar([t; 3])
     }

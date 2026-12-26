@@ -67,7 +67,9 @@ pub use {
         SHEET_FILE_FIELD, SHEET_NAME_FIELD, SHEET_REF_SUFFIX_FIELD, Sheet, SheetInstance, SheetPin,
         SheetSide,
     },
-    symbol::{Mirror, Passthrough, PlacedSymbol, SYMBOL_FIELDS, SymbolInstance, SymbolPin},
+    symbol::{
+        Mirror, Passthrough, PinRecords, PlacedSymbol, SYMBOL_FIELDS, SymbolInstance, SymbolPin,
+    },
     text::{INTERSHEET_REFS_FIELD, Label, LabelKind, LabelShape, Table, TableCell, Text, TextBox},
 };
 

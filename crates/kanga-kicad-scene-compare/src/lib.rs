@@ -1,7 +1,9 @@
-//! Reading KiCad's SVG files, and comparing them with scenes.
+//! Comparing drawings with KiCad's SVG files, for tests.
+//!
+//! Both become a [`Drawing`]: lines, by how they look. KiCad and this project cut lines into pieces
+//! differently and draw in a different order, neither of which counts as a difference.
 
 use {
-    kanga_kicad_scene_symbol::SymbolLayer,
     kanga_scene::{Geometry, Paint, Scene},
     std::{
         collections::{BTreeMap, BTreeSet},
@@ -27,8 +29,23 @@ const MIN_WIDTH: i64 = 212;
 /// How things are drawn: with a pen of some width and dashes, or filled, and in what color.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Look {
-    Stroke { color: String, width: i64, dashes: Vec<i64> },
-    Fill { color: String },
+    /// Drawn with a pen.
+    Stroke {
+        /// The color and its opacity.
+        color: String,
+
+        /// The pen's width.
+        width: i64,
+
+        /// The lengths of dashes and gaps.
+        dashes: Vec<i64>,
+    },
+
+    /// Filled.
+    Fill {
+        /// The color and its opacity.
+        color: String,
+    },
 }
 
 /// Lines from a drawing, and how far they may be from what they stand for.
@@ -166,45 +183,8 @@ fn covered(a: Vector, b: Vector, from: Vector, to: Vector, radius: f64) -> Optio
         .reduce(|a, b| [a[0].min(b[0]), a[1].max(b[1])])
 }
 
-/// Gaps anywhere in a line count, as do lines that are only in one drawing.
-#[test]
-fn differences_are_found() {
-    let drawing = |lines: &[&[Vector]]| {
-        let mut drawing = Drawing::default();
-        for points in lines {
-            let look = Look::Fill { color: String::new() };
-            drawing.add(look, points.to_vec(), LINE_TOLERANCE);
-        }
-        drawing
-    };
-    let whole = drawing(&[&[[0.0, 0.0], [10_000.0, 0.0]]]);
-    let differs = |other: &[&[Vector]]| {
-        let other = drawing(other);
-        assert_eq!(whole.difference(&other).is_some(), other.difference(&whole).is_some());
-        whole.difference(&other).is_some()
-    };
-
-    assert!(!differs(&[&[[10_000.0, 0.0], [0.0, 0.0]]]));
-    assert!(!differs(&[&[[0.0, 1.0], [4_000.0, 1.0]], &[[4_003.0, -1.0], [10_000.0, -1.0]]]));
-    assert!(differs(&[&[[0.0, 0.0], [5_000.0, 0.0]], &[[9_900.0, 0.0], [10_000.0, 0.0]]]));
-    assert!(differs(&[&[[0.0, 0.0], [4_000.0, 0.0]], &[[4_020.0, 0.0], [10_000.0, 0.0]]]));
-    assert!(differs(&[&[[0.0, 0.0], [10_000.0, 10.0]]]));
-    assert!(differs(&[&[[0.0, 0.0], [10_000.0, 0.0]], &[[5_000.0, 10.0]]]));
-}
-
 fn lerp(a: Vector, b: Vector, t: f64) -> Vector {
     [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
-}
-
-/// The colors of KiCad's default theme for what is on each of our layers.
-fn kicad_color(layer: SymbolLayer) -> &'static str {
-    match layer {
-        SymbolLayer::Fill => "#FFFFC2",
-        SymbolLayer::OutlineFill | SymbolLayer::Outline | SymbolLayer::Pin => "#840000",
-        SymbolLayer::PinName | SymbolLayer::Reference | SymbolLayer::Value => "#006464",
-        SymbolLayer::PinNumber => "#A90000",
-        SymbolLayer::Field => "#840084",
-    }
 }
 
 /// A color and its opacity in percent.
@@ -212,16 +192,26 @@ fn color_name(rgb: &str, opacity: f64) -> String {
     format!("{rgb} {:.0}%", opacity * 100.0)
 }
 
-/// Our drawing, in KiCad's colors.
-pub fn scene_drawing(scene: &Scene) -> Drawing {
+/// How KiCad draws what is on a layer.
+#[derive(Clone, Copy, Debug)]
+pub struct LayerLook {
+    /// The color, as `#RRGGBB`.
+    pub color: &'static str,
+
+    /// Whether lines are hatching, which KiCad makes of thin polygons.
+    pub is_hatching: bool,
+}
+
+/// Our drawing, in the colors KiCad gives each of its layers.
+pub fn scene_drawing(scene: &Scene, look: impl Fn(u32) -> LayerLook) -> Drawing {
     let mut drawing = Drawing::default();
 
     for shape in scene.items.iter().flat_map(|item| &item.shapes) {
-        let layer = SymbolLayer::ALL[shape.layer as usize];
+        let layer = look(shape.layer);
         let color = |paint: Paint| match paint {
             Paint::Layer => {
                 let opacity = f64::from(scene.layers[shape.layer as usize].color.a) / 255.0;
-                color_name(kicad_color(layer), opacity)
+                color_name(layer.color, opacity)
             }
             Paint::Color(color) => color_name(
                 &format!("#{:02X}{:02X}{:02X}", color.r, color.g, color.b),
@@ -232,8 +222,7 @@ pub fn scene_drawing(scene: &Scene) -> Drawing {
 
         if let Some(stroke) = &shape.stroke {
             for (points, tolerance) in lines.clone() {
-                // KiCad's hatching is made of thin polygons.
-                let (look, tolerance) = if layer == SymbolLayer::OutlineFill {
+                let (look, tolerance) = if layer.is_hatching {
                     (Look::Fill { color: color(stroke.paint) }, f64::from(stroke.width))
                 } else {
                     let dashes = stroke.dashes.iter().map(|&dash| dash.into()).collect();
@@ -530,4 +519,35 @@ fn arc_points(
         sweep = if clockwise { PI } else { -PI };
     }
     circle(center, radius, angle(start), sweep)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Gaps anywhere in a line count, as do lines that are only in one drawing.
+    #[test]
+    fn differences_are_found() {
+        let drawing = |lines: &[&[Vector]]| {
+            let mut drawing = Drawing::default();
+            for points in lines {
+                let look = Look::Fill { color: String::new() };
+                drawing.add(look, points.to_vec(), LINE_TOLERANCE);
+            }
+            drawing
+        };
+        let whole = drawing(&[&[[0.0, 0.0], [10_000.0, 0.0]]]);
+        let differs = |other: &[&[Vector]]| {
+            let other = drawing(other);
+            assert_eq!(whole.difference(&other).is_some(), other.difference(&whole).is_some());
+            whole.difference(&other).is_some()
+        };
+
+        assert!(!differs(&[&[[10_000.0, 0.0], [0.0, 0.0]]]));
+        assert!(!differs(&[&[[0.0, 1.0], [4_000.0, 1.0]], &[[4_003.0, -1.0], [10_000.0, -1.0]]]));
+        assert!(differs(&[&[[0.0, 0.0], [5_000.0, 0.0]], &[[9_900.0, 0.0], [10_000.0, 0.0]]]));
+        assert!(differs(&[&[[0.0, 0.0], [4_000.0, 0.0]], &[[4_020.0, 0.0], [10_000.0, 0.0]]]));
+        assert!(differs(&[&[[0.0, 0.0], [10_000.0, 10.0]]]));
+        assert!(differs(&[&[[0.0, 0.0], [10_000.0, 0.0]], &[[5_000.0, 10.0]]]));
+    }
 }

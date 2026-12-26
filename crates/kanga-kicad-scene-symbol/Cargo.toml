@@ -13,6 +13,10 @@ version.workspace = true
 
 [dependencies]
 kanga-kicad-common.workspace = true
+kanga-kicad-scene-shape.workspace = true
 kanga-kicad-symbol.workspace = true
 kanga-scene.workspace = true
 kanga-stroke-font.workspace = true
+
+[dev-dependencies]
+kanga-kicad-scene-compare.workspace = true

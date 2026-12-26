@@ -1,9 +1,8 @@
-//! The layers of a symbol's scene, and putting shapes on them.
+//! The layers of a symbol's scene.
 
 use {
-    crate::curve::Vector,
-    kanga_kicad_common::Color as KicadColor,
-    kanga_scene::{Color, Geometry, Layer, Paint, Point, Shape, Stroke},
+    kanga_kicad_scene_shape::ShapeLayers,
+    kanga_scene::{Color, Layer},
 };
 
 /// The layers of a symbol's scene, from back to front. Their numbers are their positions in
@@ -52,7 +51,8 @@ impl SymbolLayer {
         Self::Field,
     ];
 
-    pub(crate) fn layer(self) -> Layer {
+    /// The layer's name and color.
+    pub fn layer(self) -> Layer {
         let (name, color) = match self {
             Self::Fill => ("Symbol fill", Color::rgb(0xff, 0xf8, 0xd8)),
             Self::OutlineFill => ("Symbol fill in outline color", OUTLINE),
@@ -70,50 +70,15 @@ impl SymbolLayer {
 
 const OUTLINE: Color = Color::rgb(0x7c, 0x2d, 0x1a);
 
-/// A color from the file, or the layer's if it gives none.
-pub(crate) fn paint(color: Option<KicadColor>) -> Paint {
-    match color {
-        Some(color) if !color.is_unspecified() => {
-            let KicadColor { r, g, b, a } = color;
-            Paint::Color(Color { r, g, b, a: (a * 255.0).round() as u8 })
-        }
-        _ => Paint::Layer,
+impl From<SymbolLayer> for u32 {
+    fn from(layer: SymbolLayer) -> Self {
+        layer as Self
     }
 }
 
-/// Rounds to a point in the scene, or the nearest one there is.
-pub(crate) fn point([x, y]: Vector) -> Point {
-    Point { x: x.round() as i32, y: y.round() as i32 }
-}
-
-pub(crate) fn polyline(points: &[Vector], closed: bool) -> Geometry {
-    Geometry::Polyline { points: points.iter().copied().map(point).collect(), closed }
-}
-
-/// Collects shapes.
-#[derive(Default)]
-pub(crate) struct Canvas {
-    pub shapes: Vec<Shape>,
-}
-
-impl Canvas {
-    /// Draws lines with a solid pen.
-    pub fn stroke(&mut self, layer: SymbolLayer, width: u32, paint: Paint, geometry: Geometry) {
-        let stroke = Stroke { width, paint, dashes: Vec::new() };
-        self.shape(layer, Some(stroke), None, geometry);
-    }
-
-    pub fn fill(&mut self, layer: SymbolLayer, paint: Paint, geometry: Geometry) {
-        self.shape(layer, None, Some(paint), geometry);
-    }
-
-    pub fn shape(
-        &mut self,
-        layer: SymbolLayer,
-        stroke: Option<Stroke>,
-        fill: Option<Paint>,
-        geometry: Geometry,
-    ) {
-        self.shapes.push(Shape { layer: layer as u32, stroke, fill, geometry });
-    }
-}
+/// The layers of a symbol's shapes.
+pub(crate) const SHAPE_LAYERS: ShapeLayers = ShapeLayers {
+    fill: SymbolLayer::Fill as u32,
+    outline_fill: SymbolLayer::OutlineFill as u32,
+    outline: SymbolLayer::Outline as u32,
+};

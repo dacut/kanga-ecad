@@ -390,10 +390,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "kanga-kicad-scene-compare"
+version = "0.1.0"
+dependencies = [
+ "kanga-scene",
+]
+
+[[package]]
+name = "kanga-kicad-scene-shape"
+version = "0.1.0"
+dependencies = [
+ "kanga-kicad-common",
+ "kanga-kicad-symbol",
+ "kanga-scene",
+ "kanga-stroke-font",
+]
+
+[[package]]
 name = "kanga-kicad-scene-symbol"
 version = "0.1.0"
 dependencies = [
  "kanga-kicad-common",
+ "kanga-kicad-scene-compare",
+ "kanga-kicad-scene-shape",
  "kanga-kicad-symbol",
  "kanga-scene",
  "kanga-stroke-font",

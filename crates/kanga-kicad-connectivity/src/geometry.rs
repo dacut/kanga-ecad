@@ -4,7 +4,7 @@
 use {
     kanga_kicad_common::{Point, Uuid},
     kanga_kicad_design::Design,
-    kanga_kicad_schematic::{Item, LabelKind, LabelShape, LineKind, Mirror, PlacedSymbol},
+    kanga_kicad_schematic::{Item, LabelKind, LabelShape, LineKind, PinRecords, PlacedSymbol},
     kanga_kicad_symbol::{Pin, PinType, Symbol},
     std::collections::{BTreeMap, BTreeSet, HashMap, HashSet},
 };
@@ -220,38 +220,6 @@ fn position(point: Point) -> Position {
     (point.x.to_i64(), point.y.to_i64())
 }
 
-/// A symbol's orientation (KiCad's `TRANSFORM`): rotation from `(at x y angle)`, then mirroring.
-pub(crate) fn transform(symbol: &PlacedSymbol) -> [i64; 4] {
-    let mut matrix: [i64; 4] = match symbol.rotation.rem_euclid(360) {
-        90 => [0, 1, -1, 0],
-        180 => [-1, 0, 0, -1],
-        270 => [0, -1, 1, 0],
-        _ => [1, 0, 0, 1],
-    };
-
-    let mirror = match symbol.mirror {
-        Mirror::X => Some([1, 0, 0, -1]),
-        Mirror::Y => Some([-1, 0, 0, 1]),
-        Mirror::None => None,
-    };
-
-    // KiCad's SetOrientation: the new matrix is the old one with the mirror applied.
-    if let Some([t1, t2, t3, t4]) = mirror {
-        let [m1, m2, m3, m4] = matrix;
-        matrix = [m1 * t1 + m3 * t2, m2 * t1 + m4 * t2, m1 * t3 + m3 * t4, m2 * t3 + m4 * t4];
-    }
-
-    matrix
-}
-
-/// Where a library point lands on the sheet. Library coordinates point Y up, so their Y is
-/// negated first, as KiCad does when it reads a library.
-pub(crate) fn place(symbol: &PlacedSymbol, matrix: [i64; 4], point: Point) -> Position {
-    let (x, y) = (point.x.to_i64(), -point.y.to_i64());
-    let [x1, y1, x2, y2] = matrix;
-    (symbol.position.x.to_i64() + x1 * x + y1 * y, symbol.position.y.to_i64() + x2 * x + y2 * y)
-}
-
 /// The pins of symbol use `index`, grouped as KiCad groups them: pins with the same number at
 /// the same place (or anywhere, for symbols whose duplicate numbers are jumpers) are one item.
 fn pin_items(
@@ -264,20 +232,10 @@ fn pin_items(
 ) {
     let use_ = &design.symbols[index];
     let Some(lib) = use_.lib_symbol else { return };
-    let matrix = transform(placed);
+    let placement = placed.placement();
     let unit = use_.unit;
 
-    // Placed pins' records by number, in file order, for library pins in turn: the UUID, if one
-    // is recorded, and the alternate selected.
-    type Record<'a> = (Option<Uuid>, Option<&'a str>);
-    let mut records: HashMap<&str, Vec<Record<'_>>> = HashMap::new();
-
-    for pin in &placed.pins {
-        let id = Some(pin.uuid).filter(|id| !id.is_nil());
-        let alternate = pin.alternate.as_deref().filter(|a| !a.is_empty());
-        records.entry(pin.number.as_str()).or_default().push((id, alternate));
-    }
-
+    let mut records = PinRecords::new(placed);
     let mut taken: HashMap<&str, usize> = HashMap::new();
     let mut groups: HashMap<(String, Position), usize> = HashMap::new();
     let mut numbers: BTreeMap<String, Vec<usize>> = BTreeMap::new();
@@ -291,14 +249,13 @@ fn pin_items(
         }
 
         let seen = taken.entry(pin.number.as_str()).or_default();
-        let (id, alternate) = records
-            .get(pin.number.as_str())
-            .and_then(|r| r.get(*seen))
-            .copied()
-            .unwrap_or_default();
+        let record = records.next(&pin.number);
+        let alternate = record.and_then(|r| r.alternate.as_deref()).filter(|a| !a.is_empty());
         *seen += 1;
+        let id = record.map(|r| r.uuid).filter(|id| !id.is_nil());
         let id = id.unwrap_or_else(|| made_up.pin(placed_id, &pin.number, *seen));
-        let place = place(placed, matrix, pin.position);
+        let [x, y] = placement.place(pin.position);
+        let place = (x, y);
         let pin_type = effective_type(pin, alternate);
         let no_connect = pin_type == PinType::NoConnect;
         let key = (pin.number.clone(), if join_apart { (0, 0) } else { place });

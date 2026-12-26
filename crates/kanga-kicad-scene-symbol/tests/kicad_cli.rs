@@ -4,12 +4,10 @@
 //! libraries that come with KiCad are found through `KICAD_SYMBOL_DIR`, or next to the program. The
 //! tests skip themselves where these are not available.
 
-mod svg;
-
 use {
-    crate::svg::{Drawing, scene_drawing, svg_drawing},
     kanga_kicad_common::{Fill, FillType, SCHEMATIC_VERSION, SchCoord},
-    kanga_kicad_scene_symbol::{DrawOptions, symbol_scene},
+    kanga_kicad_scene_compare::{LayerLook, scene_drawing, svg_drawing},
+    kanga_kicad_scene_symbol::{DrawOptions, SymbolLayer, symbol_scene},
     kanga_kicad_symbol::{BodyStyles, DrawItem, Symbol, SymbolLib},
     std::{
         env, fs,
@@ -32,6 +30,19 @@ fn kicad_cli() -> Option<PathBuf> {
         return None;
     }
     Some(cli)
+}
+
+/// The colors of KiCad's default theme for what is on each of our layers.
+fn kicad_look(layer: u32) -> LayerLook {
+    let layer = SymbolLayer::ALL[layer as usize];
+    let color = match layer {
+        SymbolLayer::Fill => "#FFFFC2",
+        SymbolLayer::OutlineFill | SymbolLayer::Outline | SymbolLayer::Pin => "#840000",
+        SymbolLayer::PinName | SymbolLayer::Reference | SymbolLayer::Value => "#006464",
+        SymbolLayer::PinNumber => "#A90000",
+        SymbolLayer::Field => "#840084",
+    };
+    LayerLook { color, is_hatching: layer == SymbolLayer::OutlineFill }
 }
 
 /// The name of the file KiCad exports a unit to.
@@ -79,7 +90,7 @@ fn draw_like_svg_files(symbol: &mut Symbol, options: &DrawOptions) {
             // but come out as larger circles.
             DrawItem::Circle(circle) if circle.style.fill.fill_type == FillType::None => {
                 let width = match circle.style.stroke.width.iu() {
-                    0 => options.line_width.iu(),
+                    0 => options.lines.width.iu(),
                     width => width,
                 };
                 if 2 * circle.radius.iu() < width {
@@ -128,7 +139,7 @@ fn compare(
                 let svg = fs::read_to_string(out.join(&name))
                     .unwrap_or_else(|error| panic!("{stem}: {name}: {error}"));
                 let scene = symbol_scene(&root, &symbol.properties, unit, body_style, options);
-                let (theirs, ours): (Drawing, Drawing) = (svg_drawing(&svg), scene_drawing(&scene));
+                let (theirs, ours) = (svg_drawing(&svg), scene_drawing(&scene, kicad_look));
                 compared += 1;
 
                 if let Some(difference) = theirs.difference(&ours) {
