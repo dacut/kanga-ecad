@@ -1213,6 +1213,25 @@ fn siblings_of_too_large_files_are_not_read() {
     assert_eq!(read, ["demo.kicad_pro", "demo.kicad_sch", "10.kicad_sch", "11.kicad_sch"]);
 }
 
+/// The sheets after the one that is too much are not even looked at.
+#[test]
+fn sheets_after_the_limit_are_not_followed() {
+    let sheets: String =
+        (0..100).map(|id| sheet(0x1000 + id, 10, "A", &format!("{id}.kicad_sch"), &[])).collect();
+    let limits = DesignLimits { bytes: u64::MAX, sheets: 10, depth: 2 };
+    for limits in [limits, DesignLimits { sheets: 1_000, depth: 1, ..limits }] {
+        let mut loader =
+            ProjectLoader::new("demo.kicad_pro", &LoadOptions::default().limits(limits));
+        loader.supply("demo.kicad_pro", Ok(Some(b"{}".to_vec())));
+        loader.supply("demo.kicad_sch", Ok(Some(schematic(1, &sheets).into_bytes())));
+        assert!(loader.wanted().is_empty());
+        // Those it has seen are in its debugging output.
+        let seen = format!("{loader:?}");
+        assert!(!seen.contains("\"10.kicad_sch\": "), "{limits:?}");
+        assert_eq!(loader.finish(), Err(LoadError::TooLarge(limits)));
+    }
+}
+
 /// A root that is missing does not count if another stands in for it.
 #[test]
 fn limits_with_a_missing_root() {

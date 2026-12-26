@@ -219,65 +219,79 @@ impl ProjectLoader {
             Err(error) => Supplied::Unreadable(error),
         };
 
-        let depth = self.seen.get(path).copied().unwrap_or(1);
-        let mut more = Vec::new();
-
-        match (&supplied, &self.file) {
-            (Supplied::Read(schematic), Some(Ok(file))) => {
-                let max_bytes = if self.size.is_some() { MAX_EXPANDED_BYTES } else { usize::MAX };
-
-                for child in children(path, schematic, &file.variables, max_bytes) {
-                    if let Some(size) = &mut self.size {
-                        // Even the names may be too much.
-                        match &child {
-                            Some(child) => size.count((path.len() + child.len()) as u64),
-                            None => size.is_exceeded = true,
-                        }
-
-                        if size.is_exceeded {
-                            break;
-                        }
-                    }
-
-                    more.extend(child);
-                }
-            }
+        let files = match &supplied {
+            Supplied::Read(schematic) => self.want_children(path, schematic),
             // The default root may stand in for it.
-            (Supplied::Missing, _) => {
-                let default = self.default_root();
-                let is_root = self.recorded_roots().iter().any(|root| {
-                    root.filename != default && self.in_project(&root.filename) == path
-                });
-
-                if is_root {
-                    // It then counts in its place.
-                    if let Some(size) = &mut self.size {
-                        size.least_bytes =
-                            size.least_bytes.saturating_sub(DesignLimits::MIN_USE_BYTES);
-                        size.least_sheets = size.least_sheets.saturating_sub(1);
-                    }
-
-                    self.want(self.in_project(&default), 1);
-                }
+            Supplied::Missing => {
+                self.want_default_root(path);
+                Vec::new()
             }
-            _ => {}
-        }
-
-        if self.is_exceeded() {
-            self.wanted.clear();
-            return;
-        }
-
-        let is_missing = matches!(supplied, Supplied::Missing);
-        self.schematics.insert(path.to_owned(), supplied);
-        more.iter().for_each(|file| self.want(file.clone(), depth + 1));
+            Supplied::Unreadable(_) | Supplied::Invalid(_) => Vec::new(),
+        };
 
         // Every use of a file that could not be read repeats why, which can be about as long.
         if let Some(size) = &mut self.size
-            && !is_missing
+            && !matches!(supplied, Supplied::Missing)
         {
-            size.contents.insert(path.to_owned(), (bytes, more));
+            size.contents.insert(path.to_owned(), (bytes, files));
         }
+
+        self.schematics.insert(path.to_owned(), supplied);
+    }
+
+    /// Wants the files of the sheets in `schematic`, which is at `path`, until the design is larger
+    /// than allowed. Gives all of them if the design is limited.
+    fn want_children(&mut self, path: &str, schematic: &Schematic) -> Vec<String> {
+        let depth = self.seen.get(path).copied().unwrap_or(1) + 1;
+        let is_limited = self.size.is_some();
+        let max_bytes = if is_limited { MAX_EXPANDED_BYTES } else { usize::MAX };
+        let mut files = Vec::new();
+        // Only borrowed, but this also changes the rest.
+        let project_file = self.file.take();
+
+        if let Some(Ok(SuppliedProjectFile { variables, .. })) = &project_file {
+            for child in children(path, schematic, variables, max_bytes) {
+                let Some(child) = child else {
+                    self.exceed();
+                    break;
+                };
+                self.count((path.len() + child.len()) as u64);
+
+                if is_limited {
+                    files.push(child.clone());
+                }
+
+                self.want(child, depth);
+
+                if self.is_exceeded() {
+                    break;
+                }
+            }
+        }
+
+        self.file = project_file;
+        files
+    }
+
+    /// Wants the default root if the file at `path`, which is missing, is that of another root.
+    fn want_default_root(&mut self, path: &str) {
+        let default = self.default_root();
+        let is_root = self
+            .recorded_roots()
+            .iter()
+            .any(|root| root.filename != default && self.in_project(&root.filename) == path);
+
+        if !is_root {
+            return;
+        }
+
+        // It then counts in its place.
+        if let Some(size) = &mut self.size {
+            size.least_bytes = size.least_bytes.saturating_sub(DesignLimits::MIN_USE_BYTES);
+            size.least_sheets = size.least_sheets.saturating_sub(1);
+        }
+
+        self.want(self.in_project(&default), 1);
     }
 
     /// Finishes loading. Fails if the project file could not be read, or if files are still
