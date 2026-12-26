@@ -224,6 +224,8 @@ fn extreme_sizes() {
     let shapes = [
         "(arc (start 0 -BIG) (mid BIG 0) (end 0 BIG) STYLE)",
         "(arc (start -BIG -BIG) (mid 0 0.0001) (end BIG BIG) STYLE)",
+        // Almost straight, so that its center is very far away.
+        "(arc (start 0 0) (mid 75000 -74999.9999) (end 149999.9999 -149999.9997) STYLE)",
         "(circle (center BIG -BIG) (radius BIG) STYLE)",
         "(rectangle (start -BIG BIG) (end BIG -BIG) (radius BIG) STYLE)",
         "(polyline (pts (xy -BIG BIG) (xy BIG -BIG) (xy BIG BIG)) STYLE)",

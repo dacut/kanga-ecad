@@ -19,10 +19,10 @@ use {
 const ENDING_SIZE: f64 = 5.0;
 
 /// The space between hatching lines, as a multiple of their width.
-const HATCH_SPACING: i32 = 40;
+const HATCH_SPACING: f64 = 40.0;
 
 /// The most hatching lines across the longer side of a shape.
-const MAX_HATCH_LINES: i64 = 100;
+const MAX_HATCH_LINES: f64 = 100.0;
 
 /// A shape's geometry, with *y* pointing down.
 pub(crate) enum Body {
@@ -375,8 +375,12 @@ fn hatch(canvas: &mut Canvas, style: &ShapeStyle, polygon: &[Vector], options: &
         values.fold([f64::MAX, f64::MIN], |[min, max], value| [min.min(value), max.max(value)])
     };
     let longer = [range(0), range(1)].map(|[min, max]| max - min).into_iter().fold(0.0, f64::max);
-    let spacing = i64::from(width) * i64::from(HATCH_SPACING);
-    let spacing = spacing.max((longer as i64) / MAX_HATCH_LINES) as f64;
+    // In whole units, but shapes can be too large for integers: that of an arc that is almost
+    // straight reaches to the center of its circle.
+    let mut spacing = f64::from(width) * HATCH_SPACING;
+    if (longer / spacing).trunc() > MAX_HATCH_LINES {
+        spacing = (longer / MAX_HATCH_LINES).trunc();
+    }
 
     // Down is positive, so the first of these rises to the right.
     let slopes: &[f64] = match style.fill.fill_type {

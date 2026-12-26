@@ -250,6 +250,13 @@ fn shapes_match() {
             }
         }
     }
+    // Around the most hatching lines a shape has.
+    for width in [199, 200, 201, 202, 203] {
+        bodies.push(format!(
+            "(symbol \"NAME_0_1\" (rectangle (start 0 0) (end {width} 5)
+                (stroke (width 0.1) (type default)) (fill (type hatch))))"
+        ));
+    }
     compare_symbols("shapes", &bodies, &[], &DrawOptions::default());
 }
 
