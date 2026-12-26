@@ -6,7 +6,7 @@ use {
         pattern::{Pattern, is_literal},
     },
     kanga_kicad_json::Json,
-    kanga_kicad_net_name::{MAX_MEMBERS, expand_bus},
+    kanga_kicad_net_name::{MAX_MEMBER_BYTES, MAX_MEMBERS, expand_bus},
     kanga_kicad_project::ProjectFile,
     std::{
         collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -30,10 +30,10 @@ pub struct NetClasses {
     others: BTreeMap<String, NetClass>,
 
     /// The classes of the nets with a certain name.
-    named: HashMap<String, Vec<String>>,
+    named: HashMap<String, Vec<Arc<str>>>,
 
     /// The other patterns, with their classes.
-    patterns: Vec<(Pattern, String)>,
+    patterns: Vec<(Pattern, Arc<str>)>,
 }
 
 impl Default for NetClasses {
@@ -68,10 +68,11 @@ impl NetClasses {
 
             // Classes used to list their nets.
             if is_before(3) {
+                let class: Arc<str> = name.as_str().into();
                 let nets = entry.get("nets").and_then(Json::as_array).into_iter().flatten();
                 patterns.extend(nets.filter_map(Json::as_str).map(|net| {
                     let net = if is_before(1) { update_overbars(net) } else { net.to_owned() };
-                    (net, name.clone())
+                    (net, class.clone())
                 }));
             }
 
@@ -81,6 +82,7 @@ impl NetClasses {
                 next_priority += i32::from(!is_default);
                 if is_default { i32::MAX } else { next_priority - 1 }
             } else {
+                // Without one, KiCad puts a class before the others, even the default class.
                 entry.get("priority").and_then(Json::as_f64).map_or(-1, |priority| priority as i32)
             };
             if is_before(5) {
@@ -101,7 +103,9 @@ impl NetClasses {
         if !is_before(3) || array("classes").is_none() {
             let entries = array("netclass_patterns").into_iter().flatten();
             patterns = entries
-                .filter_map(|entry| Some((text(entry, "pattern")?, text(entry, "netclass")?)))
+                .filter_map(|entry| {
+                    Some((text(entry, "pattern")?, text(entry, "netclass")?.into()))
+                })
                 .collect();
         }
 
@@ -119,12 +123,16 @@ impl NetClasses {
     }
 
     /// Adds patterns with their classes. Those that are the names of buses stand for their members.
-    fn add_patterns(&mut self, patterns: Vec<(String, String)>) {
+    fn add_patterns(&mut self, patterns: Vec<(String, Arc<str>)>) {
         let mut seen = HashSet::new();
+        let mut bytes = 0;
         for (pattern, class) in patterns {
             let mut members = expand_bus(&pattern);
-            if seen.len() + members.len() > MAX_MEMBERS {
+            let length: usize = members.iter().map(String::len).sum();
+            if seen.len() + members.len() > MAX_MEMBERS || bytes + length > MAX_MEMBER_BYTES {
                 members = vec![pattern];
+            } else {
+                bytes += length;
             }
             for member in members {
                 if !seen.insert((member.clone(), class.clone())) {
@@ -166,9 +174,9 @@ impl NetClasses {
 
         let mut names: BTreeSet<&str> = BTreeSet::new();
         names.extend(assignments.get(net).into_iter().flatten().map(String::as_str));
-        names.extend(self.named.get(net).into_iter().flatten().map(String::as_str));
+        names.extend(self.named.get(net).into_iter().flatten().map(|class| &**class));
         let matching = self.patterns.iter().filter(|(pattern, _)| pattern.matches(net));
-        names.extend(matching.map(|(_, class)| class.as_str()));
+        names.extend(matching.map(|(_, class)| &**class));
 
         if names.is_empty() {
             return self.class_of_members(net, assignments);
@@ -362,6 +370,26 @@ mod tests {
         assert_eq!(name(&classes, "/I2C.SDA"), "Default");
         let members = assignments(&[("E0", &["Data"]), ("E1", &["Data"])]);
         assert_eq!(classes.effective("E[0..1]", &members).name, "Data,Default");
+    }
+
+    /// Patterns that are too large to expand stay as they are.
+    #[test]
+    fn large_buses() {
+        let long = "D".repeat(70);
+        let settings = |class: &str| {
+            let patterns: Vec<String> = (0..4)
+                .map(|n| {
+                    format!(r#"{{ "pattern": "{n}{long}[0..16000]", "netclass": "{class}" }}"#)
+                })
+                .collect();
+            format!(r#"{{ "netclass_patterns": [{}] }}"#, patterns.join(","))
+        };
+        let short = classes(&settings("A"));
+        assert_eq!((short.named.len(), short.patterns.len()), (3 * 16001, 1));
+        // The members share the name of the class.
+        let shared = classes(&settings(&"C".repeat(1_000_000)));
+        let classes = &shared.named[&format!("0{long}1")];
+        assert!(Arc::ptr_eq(&classes[0], &shared.named[&format!("0{long}2")][0]));
     }
 
     #[test]

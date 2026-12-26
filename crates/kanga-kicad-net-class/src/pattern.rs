@@ -4,7 +4,7 @@
 use regex::{Regex, RegexBuilder};
 
 /// The characters that mean something in a pattern. One with none of them matches only itself.
-const SPECIAL: &str = ".*+?^${}()|[]/\\";
+const SPECIAL: &str = ".*+?^${}()|[]\\";
 
 /// The largest size of a regular expression once compiled, in bytes.
 const MAX_REGEX_SIZE: usize = 1 << 22;
@@ -48,7 +48,7 @@ impl Pattern {
             c => Token::Char(c),
         });
 
-        let expression = if pattern.contains(|c| SPECIAL.contains(c) && c != '.' && c != '/') {
+        let expression = if pattern.contains(|c| SPECIAL.contains(c) && c != '.') {
             regex_source(pattern)
                 .and_then(|source| {
                     RegexBuilder::new(&source).size_limit(MAX_REGEX_SIZE).build().ok()
@@ -114,6 +114,9 @@ fn matches(tokens: &[Token], name: &str) -> bool {
 /// The pattern in the syntax of the `regex` crate, which differs in places from that of PCRE, which
 /// KiCad uses. Gives `None` for some of those that are not valid in PCRE; the rest are not valid in
 /// either.
+///
+/// Like KiCad, this leaves out the `$` at the end if the pattern ends with one, even if that is `\$`,
+/// which is not an anchor.
 fn regex_source(pattern: &str) -> Option<String> {
     let start = if pattern.starts_with('^') { "" } else { "^" };
     let end = if pattern.ends_with('$') { "" } else { "$" };
@@ -121,6 +124,7 @@ fn regex_source(pattern: &str) -> Option<String> {
 
     let mut source = String::with_capacity(chars.len() + 8);
     let mut in_class = false;
+    let mut range = Range::Closed;
     let mut at = 0;
     while let Some(&c) = chars.get(at) {
         let next = chars.get(at + 1).copied();
@@ -129,32 +133,72 @@ fn regex_source(pattern: &str) -> Option<String> {
             '\\' => {
                 let escaped = next?;
                 at += 1;
-                // These would be the edges of words.
-                if !matches!(escaped, '<' | '>') {
+                let kind = kind_of_characters(escaped);
+                if kind.is_some() || matches!(escaped, 'p' | 'P') {
+                    if range == Range::Started && in_class {
+                        return None;
+                    }
+                    range = Range::AfterKind;
+                }
+                if let Some(kind) = kind {
+                    source.push_str(kind);
+                    continue;
+                }
+                // What belongs to it, as in `\p{L}` and `\x41`.
+                let length = match escaped {
+                    'p' | 'P' if chars.get(at) == Some(&'{') => {
+                        chars[at..].iter().position(|&c| c == '}')? + 1
+                    }
+                    'p' | 'P' => 1,
+                    'x' if is_hex(&chars[at..], 2) => 2,
+                    'u' if is_hex(&chars[at..], 4) => 4,
+                    _ => 0,
+                };
+                // Without a number, `x` and `u` are only letters, and `\<` would be the edge of a word.
+                if length > 0 || !matches!(escaped, '<' | '>' | 'x' | 'u' | 'U') {
                     source.push('\\');
                 }
                 source.push(escaped);
+                source.extend(chars.get(at..at + length)?);
+                at += length;
+                if !matches!(escaped, 'p' | 'P') {
+                    range = range.after_character();
+                }
             }
 
             // In a class, these do not mean anything in PCRE.
-            '[' if in_class && next != Some(':') => source.push_str("\\["),
-            '&' | '~' if in_class => source.extend(['\\', c]),
-            '-' if in_class && source.ends_with('-') => source.push_str("\\-"),
-            '[' if in_class => {
+            '-' if in_class && range == Range::AfterKind && next != Some(']') => return None,
+            '-' if in_class && range == Range::Open && next != Some(']') => {
+                range = Range::Started;
+                source.push('-');
+            }
+            '[' if in_class && next == Some(':') => {
                 // The name of a kind of characters, such as `[:digit:]`.
                 let length = chars[at..].iter().position(|&c| c == ']')?;
                 source.push('[');
                 source.extend(&chars[at..=at + length]);
                 at += length + 1;
+                if range == Range::Started {
+                    return None;
+                }
+                range = Range::AfterKind;
+            }
+            '[' | '&' | '~' | '-' if in_class => {
+                source.extend(['\\', c]);
+                range = range.after_character();
             }
             ']' if in_class => {
                 in_class = false;
                 source.push(']');
             }
-            _ if in_class => source.push(c),
+            _ if in_class => {
+                source.push(c);
+                range = range.after_character();
+            }
 
             '[' => {
                 in_class = true;
+                range = Range::Closed;
                 source.push('[');
                 if next == Some('^') {
                     source.push('^');
@@ -163,6 +207,7 @@ fn regex_source(pattern: &str) -> Option<String> {
                 // This does not end the class if it comes first.
                 if chars.get(at) == Some(&']') {
                     source.push_str("\\]");
+                    range = Range::Open;
                     at += 1;
                 }
             }
@@ -184,6 +229,45 @@ fn regex_source(pattern: &str) -> Option<String> {
         }
     }
     Some(source)
+}
+
+/// What a hyphen in a class of characters would be, by what is before it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Range {
+    /// Only itself: it is the first in the class, or follows a range.
+    Closed,
+
+    /// An error, unless it is the last in the class: it follows a kind of characters, such as `\d`.
+    AfterKind,
+
+    /// It makes a range that starts with the character before it.
+    Open,
+
+    /// The end of a range: it follows the hyphen of one.
+    Started,
+}
+
+impl Range {
+    fn after_character(self) -> Self {
+        if self == Self::Started { Self::Closed } else { Self::Open }
+    }
+}
+
+/// The characters that `\d` and the like stand for, which are only those of ASCII for KiCad.
+fn kind_of_characters(escaped: char) -> Option<&'static str> {
+    Some(match escaped {
+        'd' => "[0-9]",
+        'D' => "[^0-9]",
+        'w' => "[0-9A-Za-z_]",
+        'W' => "[^0-9A-Za-z_]",
+        's' => r"[ \t-\r]",
+        'S' => r"[^ \t-\r]",
+        _ => return None,
+    })
+}
+
+fn is_hex(rest: &[char], length: usize) -> bool {
+    rest.get(..length).is_some_and(|digits| digits.iter().all(char::is_ascii_hexdigit))
 }
 
 /// Whether what follows a brace makes it a number of repetitions, such as `{2}` or `{1,3}`.
@@ -236,6 +320,24 @@ mod tests {
         check("D[a[&~]", &["D[", "D&", "D~", "Da"], &["Db"]);
         check("(A{2}|/B{slash}C)", &["AA", "/B{slash}C"], &["A", "B"]);
         check(r"\<A\>.*", &["<A>", "<A>b"], &["A"]);
+        check(r"[A-Z]\p{L}[\x41\p{Nd}]", &["AbA", "Zé7"], &["A7A", "AbB"]);
+        check("D[--A]", &["D-", "D0", "DA"], &["D", "DB", "D+"]);
+        check("D[+--]", &["D+", "D,", "D-"], &["D."]);
+        check("D[a-c-e]", &["Da", "Db", "D-", "De"], &["Dd"]);
+        check("D[a-]", &["Da", "D-"], &["Db"]);
+        check(r"D[\d-]", &["D5", "D-"], &["D"]);
+        check(r"D[\]-_]", &["D]", "D^", "D_"], &["D-"]);
+        check(r"D[\x41-\u0043]", &["DB"], &["D4", "D-", "Dx"]);
+        check(r"D\w[^\w]\s", &["D1- ", "D_é\t"], &["Dé- ", "D1a ", "D1--"]);
+        // Without two digits, this is the letter `x`.
+        check(r"D[\x{4}]\x{3}\U", &["DxxxxU", "D{xxxU"], &["D\u{4}\u{3}U"]);
+        // Kinds of characters cannot be next to the hyphen of a range.
+        for pattern in [r"D[\d-z]", r"D[a-\d]", r"D[\p{L}-z]", "D[[:digit:]-z]", "D[a-[:digit:]]"] {
+            check(pattern, &[pattern], &["D5", "D-", "Da", "Dz"]);
+        }
+        check("D[]-_]", &["D]", "D^", "D_"], &["D-", "Da"]);
+        // As in KiCad, this has no anchor at the end.
+        check(r"/NET\$", &["/NET$", "/NET$extra"], &["/NET", "x/NET$"]);
         // What this starts with is enough.
         check("a|b", &["a", "ax"], &["xb"]);
         // These are not regular expressions, but still wildcards.
@@ -246,7 +348,7 @@ mod tests {
 
     #[test]
     fn literals() {
-        assert!(is_literal("GND") && is_literal("Net-_R1_"));
-        assert!(!is_literal("") && !is_literal("/GND") && !is_literal("V?"));
+        assert!(is_literal("GND") && is_literal("Net-_R1_") && is_literal("/D0"));
+        assert!(!is_literal("") && !is_literal("/D.") && !is_literal("V?"));
     }
 }

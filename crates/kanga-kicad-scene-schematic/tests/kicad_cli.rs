@@ -444,6 +444,82 @@ fn net_classes_match() {
     compare_project("net-classes", project, &items, &["(lib_symbols)".to_owned()]);
 }
 
+/// Which nets KiCad takes a pattern to be for, where that is not obvious.
+#[test]
+fn net_class_patterns_match() {
+    // Each pattern has a class with a color of its own.
+    let patterns: [(&str, &[&str]); 18] = [
+        // The end is not an anchor, but KiCad does not add another.
+        (r"/NET\\$", &["NET$", "NET$extra", "NET"]),
+        // This is a group bus with the member `2`.
+        (r"^/CLK\\d{2}$", &["CLK12", "CLK1"]),
+        (r"/C[L]K\\d{2}", &["CLK34", "CLK3"]),
+        (r"/[P]\\p{L}", &["Pb", "PB", "P1"]),
+        (r"/[R]\\x{3}", &["Rxxx", "Rx"]),
+        (r"/[S]\\x41\\u0042", &["SAB", "Sx"]),
+        (r"/T[\\x{4}]", &["Tx", "T{", "T4", "T-"]),
+        (r"/U\\w[1]\\d", &["Ua11", "Ué11", "Ua1٣"]),
+        (r"/V[a-\\d]", &["Va", "V5"]),
+        ("/W[[:digit:]-z]", &["W5", "Wz"]),
+        (r"/X[\\d-]", &["X5", "X-"]),
+        ("/D[--A]", &["D-", "D0", "DA", "DB", "D+"]),
+        ("/E[+--]", &["E+", "E,", "E-", "E."]),
+        ("/F[a-c-e]", &["Fb", "F-", "Fd", "Fe"]),
+        (r"/H[\\d-z]", &["H5", "H-", "Hz", "Hy"]),
+        ("/J[a-]", &["Ja", "J-", "Jb"]),
+        ("/K[]-_]", &["K]", "K^", "K-"]),
+        // Only the bus, not its members.
+        ("/Q*]", &["Q0", "Q1"]),
+    ];
+    let mut classes = String::new();
+    let mut assigned = String::new();
+    for (index, (pattern, _)) in patterns.iter().enumerate() {
+        classes += &format!(
+            r#", {{ "name": "C{index}", "priority": {index}, "wire_width": {},
+                "schematic_color": "rgb({}, 0, 200)" }}"#,
+            10 + index,
+            10 * index
+        );
+        let comma = if index == 0 { "" } else { "," };
+        assigned += &format!(r#"{comma} {{ "pattern": "{pattern}", "netclass": "C{index}" }}"#);
+    }
+    // Without a priority, the default class comes first when a net is explicitly in it.
+    let project = format!(
+        r#"{{ "net_settings": {{
+            "meta": {{ "version": 5 }},
+            "classes": [
+                {{ "name": "Default", "wire_width": 8, "bus_width": 14 }},
+                {{ "name": "Power", "priority": 0, "wire_width": 40 }} {classes}
+            ],
+            "netclass_patterns": [{assigned}]
+        }} }}"#
+    );
+
+    let mut items = vec!["(lib_symbols)".to_owned()];
+    let mut place = 0;
+    let mut add = |kind: &str, name: &str, fields: &str| {
+        let (x, y) = (20 + 70 * (place / 25), 20 + 10 * (place % 25));
+        place += 1;
+        items.push(format!(
+            "({kind} (pts (xy {x} {y}) (xy {} {y})) (stroke (width 0) (type default)) UUID)
+            (label \"{name}\" (at {x} {y} 0) (effects {FONT} (justify left)) UUID {fields})",
+            x + 30
+        ));
+    };
+    for name in patterns.iter().flat_map(|(_, names)| *names) {
+        add("wire", name, "");
+    }
+    add("bus", "Q[0..1]", "");
+    let class = |name: &str| {
+        format!("(property \"Netclass\" \"{name}\" (at 0 0 0) (effects {FONT} (hide yes)))")
+    };
+    add("wire", "BOTH", &class("Default"));
+    add("wire", "BOTH", &class("Power"));
+    add("wire", "ONE", &class("Power"));
+
+    compare_project("net-class-patterns", &project, &items, &["(lib_symbols)".to_owned()]);
+}
+
 #[test]
 fn label_variables_match() {
     // The last field is escaped, so that it shows the variable itself.

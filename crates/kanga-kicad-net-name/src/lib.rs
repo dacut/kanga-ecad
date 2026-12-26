@@ -22,6 +22,10 @@ use std::{error::Error, fmt};
 /// would exhaust memory.
 pub const MAX_MEMBERS: usize = 1 << 16;
 
+/// The most bytes the names of the members of a bus may have together. Each has the prefix of the bus,
+/// so a long one would exhaust memory too.
+pub const MAX_MEMBER_BYTES: usize = 1 << 22;
+
 /// The name of a vector bus, such as `D[0..7]`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VectorBus {
@@ -46,13 +50,13 @@ pub struct GroupBus {
     pub prefix_end: usize,
 }
 
-/// A vector bus has more than [`MAX_MEMBERS`] members.
+/// A bus has more than [`MAX_MEMBERS`] members, or their names more than [`MAX_MEMBER_BYTES`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TooManyMembers;
 
 impl fmt::Display for TooManyMembers {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "a bus has more than {MAX_MEMBERS} members")
+        write!(f, "a bus has too many members, or too long names for them")
     }
 }
 
@@ -79,27 +83,36 @@ pub fn escape_net_name(text: &str) -> String {
 /// prefix, and aliases stay as they are.
 ///
 /// Names are taken as they are written, so the `{slash}` of an escaped name makes a group. A bus with
-/// more than [`MAX_MEMBERS`] members in all is not expanded.
+/// more than [`MAX_MEMBERS`] members in all, or more than [`MAX_MEMBER_BYTES`] in their names, is not
+/// expanded.
 pub fn expand_bus(name: &str) -> Vec<String> {
     let mut members = Vec::new();
-    match add_members(name, &mut members) {
+    match add_members(name, &mut members, &mut 0) {
         Ok(()) => members,
         Err(TooManyMembers) => vec![name.to_owned()],
     }
 }
 
-fn add_members(name: &str, members: &mut Vec<String>) -> Result<(), TooManyMembers> {
+fn add_members(
+    name: &str,
+    members: &mut Vec<String>,
+    bytes: &mut usize,
+) -> Result<(), TooManyMembers> {
     if let Some(vector) = parse_vector(name) {
-        members.extend(vector?.members);
+        let vector = vector?;
+        *bytes += vector.members.iter().map(String::len).sum::<usize>();
+        members.extend(vector.members);
     } else if let Some(group) = parse_group(name) {
         for member in &group.members {
             // Each is shorter than the name it is in, and groups cannot be nested as written.
-            add_members(member, members)?;
+            add_members(member, members, bytes)?;
         }
     } else {
+        *bytes += name.len();
         members.push(name.to_owned());
     }
-    if members.len() > MAX_MEMBERS { Err(TooManyMembers) } else { Ok(()) }
+    let is_too_many = members.len() > MAX_MEMBERS || *bytes > MAX_MEMBER_BYTES;
+    if is_too_many { Err(TooManyMembers) } else { Ok(()) }
 }
 
 fn is_super_sub_overbar(c: char) -> bool {
@@ -262,11 +275,15 @@ pub fn parse_vector(bus: &str) -> Option<Result<VectorBus, TooManyMembers>> {
 
     let (begin, end) = (begin.min(end), begin.max(end));
 
-    if usize::try_from(end - begin).map_or(true, |count| count >= MAX_MEMBERS) {
+    let prefix: String = prefix.into_iter().collect();
+    let longest = prefix.len() + width + suffix.len();
+
+    if usize::try_from(end - begin).map_or(true, |count| {
+        count >= MAX_MEMBERS || (count + 1).saturating_mul(longest) > MAX_MEMBER_BYTES
+    }) {
         return Some(Err(TooManyMembers));
     }
 
-    let prefix: String = prefix.into_iter().collect();
     let members = (begin..=end)
         .map(|index| {
             let number = index.to_string();
@@ -425,6 +442,13 @@ mod tests {
             assert_eq!(parse_vector(name), None, "{name}");
         }
         assert_eq!(parse_vector("D[0..2000000000]"), Some(Err(TooManyMembers)));
+
+        // Each member has all of the prefix, or as many digits.
+        let long = "D".repeat(100_000);
+        assert_eq!(parse_vector(&format!("{long}[0..65535]")), Some(Err(TooManyMembers)));
+        assert_eq!(vector(&format!("{long}[0..1]")).len(), 2);
+        let long = "0".repeat(100_000);
+        assert_eq!(parse_vector(&format!("D[{long}..65535]")), Some(Err(TooManyMembers)));
     }
 
     #[test]
@@ -444,6 +468,8 @@ mod tests {
             ["A0", "A1", "ALIAS", "~{B2}", "~{B3}"]
         );
         assert_eq!(expand_bus("/CS{slash}WR"), ["slash"]);
+        let several = format!("{{{}}}", format!("{}[0..30] ", "A".repeat(100_000)).repeat(2));
+        assert_eq!(expand_bus(&several), [several.as_str()]);
         let long = "{A[0..40000] B[0..40000]}";
         assert_eq!(expand_bus(long), [long]);
     }

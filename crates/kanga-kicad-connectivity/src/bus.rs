@@ -2,7 +2,9 @@
 //! (`I2C{SDA SCL}`), and aliases.
 
 use {
-    kanga_kicad_net_name::{GroupBus, MAX_MEMBERS, escape_net_name, parse_group, parse_vector},
+    kanga_kicad_net_name::{
+        GroupBus, MAX_MEMBER_BYTES, MAX_MEMBERS, escape_net_name, parse_group, parse_vector,
+    },
     kanga_kicad_symbol::unescape,
     std::collections::{BTreeMap, BTreeSet},
 };
@@ -63,6 +65,7 @@ impl BusSchema {
             aliases: aliases.iter().map(|(k, v)| (k.trim().to_owned(), v)).collect(),
             active: BTreeSet::new(),
             steps: 0,
+            bytes: 0,
             schema: BusSchema {
                 shape: Shape::Group,
                 prefix: String::new(),
@@ -127,6 +130,10 @@ struct Parser<'a> {
     aliases: BTreeMap<String, &'a Vec<String>>,
     active: BTreeSet<String>,
     steps: usize,
+
+    /// The length of all the names of members so far, with those of their groups.
+    bytes: usize,
+
     schema: BusSchema,
 }
 
@@ -209,7 +216,12 @@ impl Parser<'_> {
 
     /// Adds a member, or returns `false` if the bus would have too many.
     fn add_leaf(&mut self, local: &str, prefix: &str, path: &[String]) -> bool {
-        if self.schema.leaves.len() >= MAX_MEMBERS || !self.step() {
+        self.bytes += prefix.len() + 2 * local.len() + path.iter().map(String::len).sum::<usize>();
+
+        if self.schema.leaves.len() >= MAX_MEMBERS
+            || self.bytes > 4 * MAX_MEMBER_BYTES
+            || !self.step()
+        {
             return false;
         }
 
@@ -313,6 +325,8 @@ mod tests {
 
         // A vector too long to expand makes a group invalid, rather than a plain member.
         assert!(BusSchema::parse("{D[0..65536]}", &aliases).is_none());
+        let prefix = "G".repeat(100_000);
+        assert!(BusSchema::parse(&format!("{prefix}{{D[0..65535]}}"), &aliases).is_none());
         assert_eq!(
             BusSchema::parse("{D[0..65535]}", &aliases).map(|s| s.leaves.len()),
             Some(65536)
