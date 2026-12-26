@@ -276,12 +276,13 @@ pub(crate) fn normalize(path: &str) -> String {
     root + &steps.join("/")
 }
 
-/// The longest path that variables are put into, in bytes. No system has longer ones.
-const MAX_EXPANDED_BYTES: usize = 32_768;
-
 /// Replaces `${NAME}` in a path with the project's text variable `NAME`, leaving unknown names as
-/// they are, and also those that would make it longer than any path.
-pub(crate) fn expand_variables(text: &str, variables: &BTreeMap<String, String>) -> String {
+/// they are. Gives `None` if a variable makes it longer than `max_bytes`.
+pub(crate) fn expand_variables(
+    text: &str,
+    variables: &BTreeMap<String, String>,
+    max_bytes: usize,
+) -> Option<String> {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
 
@@ -294,10 +295,11 @@ pub(crate) fn expand_variables(text: &str, variables: &BTreeMap<String, String>)
                 let name = &after[..end];
 
                 match variables.get(name) {
-                    Some(value) if out.len() + value.len() <= MAX_EXPANDED_BYTES => {
-                        out.push_str(value);
+                    Some(value) if value.len() > max_bytes.saturating_sub(out.len()) => {
+                        return None;
                     }
-                    _ => out.push_str(&rest[start..start + 2 + end + 1]),
+                    Some(value) => out.push_str(value),
+                    None => out.push_str(&rest[start..start + 2 + end + 1]),
                 }
 
                 rest = &after[end + 1..];
@@ -310,7 +312,7 @@ pub(crate) fn expand_variables(text: &str, variables: &BTreeMap<String, String>)
     }
 
     out.push_str(rest);
-    out
+    Some(out)
 }
 
 #[cfg(test)]
@@ -397,13 +399,11 @@ mod tests {
     fn variables() {
         let vars: BTreeMap<String, String> = [("DIR".to_owned(), "lib".to_owned())].into();
         assert_eq!(
-            expand_variables("${DIR}/x_${MISSING}.kicad_sch", &vars),
-            "lib/x_${MISSING}.kicad_sch"
+            expand_variables("${DIR}/x_${MISSING}.kicad_sch", &vars, 3).as_deref(),
+            Some("lib/x_${MISSING}.kicad_sch")
         );
-        assert_eq!(expand_variables("${open", &vars), "${open");
-
-        let vars = [("A".to_owned(), "a".repeat(20_000))].into_iter().collect();
-        let expanded = expand_variables(&"${A}".repeat(1_000), &vars);
-        assert_eq!(expanded.len(), 20_000 + 999 * "${A}".len());
+        assert_eq!(expand_variables("${open", &vars, 0).as_deref(), Some("${open"));
+        assert_eq!(expand_variables("${DIR}", &vars, 2), None);
+        assert_eq!(expand_variables("./${DIR}", &vars, 4), None);
     }
 }

@@ -67,7 +67,8 @@ pub struct LoadOptions {
 pub struct DesignLimits {
     /// The most bytes that the schematics can have in all, counting each as often as it is used,
     /// and each use as at least [`MIN_USE_BYTES`](Self::MIN_USE_BYTES) plus the length of the
-    /// file's path.
+    /// file's path. Text variables that make a path longer than 32 KiB, which no system allows,
+    /// are too much as well.
     pub bytes: u64,
 
     /// How deep sheets can be in others. A top-level sheet has a depth of 1.
@@ -256,10 +257,9 @@ impl Project {
     ) -> Result<Self, LoadError> {
         let mut loader = ProjectLoader::new(project_path, options);
 
-        while !loader.wanted().is_empty() {
-            for path in loader.wanted().to_vec() {
-                loader.supply(&path, files.read(&path));
-            }
+        // One at a time, since each can be the last that is wanted.
+        while let Some(path) = loader.wanted().first().cloned() {
+            loader.supply(&path, files.read(&path));
         }
 
         loader.finish()
@@ -355,10 +355,11 @@ impl Project {
 
         for sheet in sorted_sheets(schematic) {
             let Some(child_file) = sheet.file_name() else { continue };
-            let child_file = files::resolve(
-                files::parent(&file),
-                &files::expand_variables(child_file, variables),
-            );
+            let Some(child_file) = files::expand_variables(child_file, variables, usize::MAX)
+            else {
+                continue;
+            };
+            let child_file = files::resolve(files::parent(&file), &child_file);
 
             if ancestors.contains(&child_file) {
                 continue;

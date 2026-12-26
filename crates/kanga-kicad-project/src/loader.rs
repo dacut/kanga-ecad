@@ -11,6 +11,9 @@ use {
     std::collections::{BTreeMap, HashMap},
 };
 
+/// The longest path that variables can make if the design is limited, in bytes.
+const MAX_EXPANDED_BYTES: usize = 32 << 10;
+
 /// Loads a project without reading files itself: it says which files it wants, and its caller
 /// supplies them.
 ///
@@ -176,8 +179,12 @@ impl ProjectLoader {
         bytes: u64,
         text: Result<Option<String>, FileError>,
     ) {
-        // More than what counted when it was first wanted.
-        self.count(bytes.saturating_sub(DesignLimits::MIN_USE_BYTES));
+        // It may only have been wanted to stand in for a missing root, which it does not if it
+        // cannot be read.
+        if text.is_ok() || path != self.in_project(&self.default_root()) {
+            // More than what counted when it was first wanted.
+            self.count(bytes.saturating_sub(DesignLimits::MIN_USE_BYTES));
+        }
 
         if self.is_exceeded() {
             return;
@@ -205,17 +212,22 @@ impl ProjectLoader {
 
         match (&supplied, &self.file) {
             (Supplied::Read(schematic), Some(Ok(file))) => {
-                for child in children(path, schematic, &file.variables) {
+                let max_bytes = if self.size.is_some() { MAX_EXPANDED_BYTES } else { usize::MAX };
+
+                for child in children(path, schematic, &file.variables, max_bytes) {
                     if let Some(size) = &mut self.size {
                         // Even the names may be too much.
-                        size.count(child.len() as u64);
+                        match &child {
+                            Some(child) => size.count(child.len() as u64),
+                            None => size.is_exceeded = true,
+                        }
 
                         if size.is_exceeded {
                             break;
                         }
                     }
 
-                    more.push(child);
+                    more.extend(child);
                 }
             }
             // The default root may stand in for it.
@@ -468,14 +480,17 @@ impl DesignSize {
     }
 }
 
-/// The files of the sheets in `schematic`, which is at `file`.
+/// The files of the sheets in `schematic`, which is at `file`, with `None` for those that variables
+/// make longer than `max_bytes`.
 fn children(
     file: &str,
     schematic: &Schematic,
     variables: &BTreeMap<String, String>,
-) -> impl Iterator<Item = String> {
-    schematic.sheets().filter_map(Sheet::file_name).map(|child| {
-        files::resolve(files::parent(file), &files::expand_variables(child, variables))
+    max_bytes: usize,
+) -> impl Iterator<Item = Option<String>> {
+    schematic.sheets().filter_map(Sheet::file_name).map(move |child| {
+        let child = files::expand_variables(child, variables, max_bytes)?;
+        Some(files::resolve(files::parent(file), &child))
     })
 }
 
@@ -521,7 +536,8 @@ impl Assembler<'_> {
         }
 
         let Some(schematic) = self.project.schematics.get(file) else { return };
-        let children: Vec<String> = children(file, schematic, self.variables).collect();
+        let children: Vec<String> =
+            children(file, schematic, self.variables, usize::MAX).flatten().collect();
 
         ancestors.push(file.to_owned());
 

@@ -3,6 +3,7 @@
 use {
     super::*,
     kanga_kicad_schematic::{PlacedSymbol, ProjectInstances, SymbolInstance},
+    std::cell::RefCell,
 };
 
 /// A UUID ending in `n`.
@@ -1063,6 +1064,16 @@ fn design_limits_of_bad_files() {
     files.insert("demo.kicad_sch", schematic(1, &sheets));
     assert!(matches!(load(&files, 200_000, 2), Err(LoadError::TooLarge(_))));
     assert_eq!(load(&files, 220_000, 2).unwrap().hierarchy.len(), 11);
+
+    // Longer ones are too much by themselves, but only if there are limits.
+    let variables = format!(r#"{{"text_variables": {{"HERE": "{}"}}}}"#, "./".repeat(20_000));
+    let mut files = MemoryFiles::new();
+    files.insert("demo.kicad_pro", variables);
+    files.insert("demo.kicad_sch", schematic(1, &sheet(0xa, 10, "A", "${HERE}a.kicad_sch", &[])));
+    files.insert("a.kicad_sch", schematic(2, ""));
+    assert!(matches!(load(&files, u64::MAX, 2), Err(LoadError::TooLarge(_))));
+    let project = self::load(&files);
+    assert_eq!((project.hierarchy.len(), project.problems.len()), (2, 0));
 }
 
 /// Files are no longer wanted once a design is too large.
@@ -1092,6 +1103,33 @@ fn too_large_designs_are_not_read() {
     assert!(files_read(100_000, 1_000, 0) < 100);
 }
 
+/// That holds for files that are wanted at the same time, too.
+#[test]
+fn siblings_of_too_large_files_are_not_read() {
+    struct Counted(MemoryFiles, RefCell<Vec<String>>);
+    impl FileSource for Counted {
+        fn read(&self, path: &str) -> Result<Option<Vec<u8>>, FileError> {
+            self.1.borrow_mut().push(path.to_owned());
+            self.0.read(path)
+        }
+    }
+
+    let sheets: String =
+        (0xa..0x14).map(|id| sheet(id, 10, "A", &format!("{id}.kicad_sch"), &[])).collect();
+    let mut files = MemoryFiles::new();
+    files.insert("demo.kicad_pro", "{}");
+    files.insert("demo.kicad_sch", schematic(1, &sheets));
+    for id in 0xa..0x14 {
+        files.insert(format!("{id}.kicad_sch"), schematic(id, "") + &" ".repeat(20_000));
+    }
+    let files = Counted(files, RefCell::default());
+    let options = LoadOptions::default().limits(DesignLimits { bytes: 50_000, depth: 2 });
+    let result = Project::load(&files, "demo.kicad_pro", &options);
+    assert!(matches!(result, Err(LoadError::TooLarge(_))));
+    let read = files.1.into_inner();
+    assert_eq!(read, ["demo.kicad_pro", "demo.kicad_sch", "10.kicad_sch", "11.kicad_sch"]);
+}
+
 /// A root that is missing does not count if another stands in for it.
 #[test]
 fn limits_with_a_missing_root() {
@@ -1109,4 +1147,9 @@ fn limits_with_a_missing_root() {
     let options = LoadOptions::default().limits(limits);
     let project = Project::load(&files, "demo.kicad_pro", &options).unwrap();
     assert_eq!(project.top_level, ["demo.kicad_sch"]);
+
+    // One that cannot be read does not stand in, and so does not count.
+    files.insert("demo.kicad_sch", vec![0xff; 10_000]);
+    let project = Project::load(&files, "demo.kicad_pro", &options).unwrap();
+    assert_eq!(project.top_level, ["x.kicad_sch"]);
 }
