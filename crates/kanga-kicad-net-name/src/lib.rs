@@ -1,22 +1,31 @@
 //! The names of nets and buses, as KiCad writes them.
 //!
 //! ```
-//! use kanga_kicad_net_name::{escape_net_name, expand_bus, parse_group, parse_vector};
+//! use {
+//!     kanga_kicad_common::Budget,
+//!     kanga_kicad_net_name::{escape_net_name, expand_bus, parse_group, parse_vector},
+//! };
 //!
 //! // `/` separates sheets in the names of nets, so it is escaped in the names of labels.
 //! assert_eq!(escape_net_name("CS/WR"), "CS{slash}WR");
 //!
 //! let data = parse_vector("D[0..2]").unwrap().unwrap();
-//! assert_eq!((data.prefix.as_str(), data.members.join(" ")), ("D", "D0 D1 D2".to_owned()));
+//! assert_eq!(data.prefix, "D");
+//! assert_eq!(data.members().collect::<Vec<_>>(), ["D0", "D1", "D2"]);
 //!
 //! let i2c = parse_group("I2C{SDA SCL}").unwrap();
 //! assert_eq!((i2c.prefix.as_str(), i2c.members.join(" ")), ("I2C", "SDA SCL".to_owned()));
 //!
-//! assert_eq!(expand_bus("{A[1..2] B}"), ["A1", "A2", "B"]);
-//! assert_eq!(expand_bus("VCC"), ["VCC"]);
+//! // Short names can have very many members, so there can be a limit for the memory they take.
+//! let budget = Budget::unlimited();
+//! assert_eq!(expand_bus("{A[1..2] B}", &budget), ["A1", "A2", "B"]);
+//! assert_eq!(expand_bus("VCC", &budget), ["VCC"]);
 //! ```
 
-use std::{error::Error, fmt};
+use {
+    kanga_kicad_common::Budget,
+    std::{error::Error, fmt},
+};
 
 /// The most members a bus may have. KiCad has no limit, but a range such as `D[0..2000000000]`
 /// would exhaust memory.
@@ -32,8 +41,32 @@ pub struct VectorBus {
     /// The text before the range.
     pub prefix: String,
 
+    /// The text after the range.
+    suffix: String,
+
+    /// The first and last number.
+    range: [i64; 2],
+
+    /// The least number of digits.
+    width: usize,
+
+    /// The most bytes that the name of a member has.
+    longest: usize,
+}
+
+impl VectorBus {
+    /// How many members there are.
+    pub fn count(&self) -> usize {
+        let [first, last] = self.range;
+        // This was checked when the name was read.
+        usize::try_from(last - first).map_or(usize::MAX, |count| count + 1)
+    }
+
     /// The names of the members, in order, with the prefix.
-    pub members: Vec<String>,
+    pub fn members(&self) -> impl Iterator<Item = String> {
+        let Self { prefix, suffix, range: [first, last], width, .. } = self;
+        (*first..=*last).map(move |index| format!("{prefix}{index:0>width$}{suffix}"))
+    }
 }
 
 /// The name of a group bus, such as `I2C{SDA SCL}`.
@@ -84,10 +117,10 @@ pub fn escape_net_name(text: &str) -> String {
 ///
 /// Names are taken as they are written, so the `{slash}` of an escaped name makes a group. A bus with
 /// more than [`MAX_MEMBERS`] members in all, or more than [`MAX_MEMBER_BYTES`] in their names, is not
-/// expanded.
-pub fn expand_bus(name: &str) -> Vec<String> {
+/// expanded, and neither is one that `budget` is not enough for.
+pub fn expand_bus(name: &str, budget: &Budget) -> Vec<String> {
     let mut members = Vec::new();
-    match add_members(name, &mut members, &mut 0) {
+    match add_members(name, &mut members, &mut 0, budget) {
         Ok(()) => members,
         Err(TooManyMembers) => vec![name.to_owned()],
     }
@@ -97,17 +130,23 @@ fn add_members(
     name: &str,
     members: &mut Vec<String>,
     bytes: &mut usize,
+    budget: &Budget,
 ) -> Result<(), TooManyMembers> {
+    let reserve = |count: usize, bytes: usize| {
+        budget.spend_each(count, size_of::<String>() + bytes).map_err(|_| TooManyMembers)
+    };
+
     if let Some(vector) = parse_vector(name) {
         let vector = vector?;
-        *bytes += vector.members.iter().map(String::len).sum::<usize>();
-        members.extend(vector.members);
+        reserve(vector.count(), vector.longest)?;
+        members.extend(vector.members().inspect(|member| *bytes += member.len()));
     } else if let Some(group) = parse_group(name) {
         for member in &group.members {
             // Each is shorter than the name it is in, and groups cannot be nested as written.
-            add_members(member, members, bytes)?;
+            add_members(member, members, bytes, budget)?;
         }
     } else {
+        reserve(1, name.len())?;
         *bytes += name.len();
         members.push(name.to_owned());
     }
@@ -284,15 +323,8 @@ pub fn parse_vector(bus: &str) -> Option<Result<VectorBus, TooManyMembers>> {
         return Some(Err(TooManyMembers));
     }
 
-    let members = (begin..=end)
-        .map(|index| {
-            let number = index.to_string();
-            let padding = if padded { width.saturating_sub(number.len()) } else { 0 };
-            format!("{prefix}{}{number}{suffix}", "0".repeat(padding))
-        })
-        .collect();
-
-    Some(Ok(VectorBus { prefix, members }))
+    let width = if padded { width } else { 0 };
+    Some(Ok(VectorBus { prefix, suffix, range: [begin, end], width, longest }))
 }
 
 /// Reads the name of a group bus, `PREFIX{A B C}`, as KiCad's `NET_SETTINGS::ParseBusGroup` does,
@@ -428,7 +460,11 @@ mod tests {
     use super::*;
 
     fn vector(name: &str) -> Vec<String> {
-        parse_vector(name).unwrap().unwrap().members
+        let vector = parse_vector(name).unwrap().unwrap();
+        let members: Vec<String> = vector.members().collect();
+        assert_eq!(vector.count(), members.len());
+        assert!(members.iter().all(|member| member.len() <= vector.longest));
+        members
     }
 
     #[test]
@@ -463,6 +499,7 @@ mod tests {
 
     #[test]
     fn buses_in_buses() {
+        let expand_bus = |name: &str| super::expand_bus(name, &Budget::unlimited());
         assert_eq!(
             expand_bus("M{A[0..1] ALIAS ~{B[2..3]}}"),
             ["A0", "A1", "ALIAS", "~{B2}", "~{B3}"]
@@ -472,5 +509,15 @@ mod tests {
         assert_eq!(expand_bus(&several), [several.as_str()]);
         let long = "{A[0..40000] B[0..40000]}";
         assert_eq!(expand_bus(long), [long]);
+    }
+
+    /// Members are not made if there is no room for them.
+    #[test]
+    fn memory() {
+        let budget = Budget::new(1_000);
+        assert_eq!(expand_bus("D[0..1]", &budget), ["D0", "D1"]);
+        assert!(!budget.is_exceeded());
+        assert_eq!(expand_bus("{A D[0..999]}", &budget), ["{A D[0..999]}"]);
+        assert!(budget.is_exceeded());
     }
 }

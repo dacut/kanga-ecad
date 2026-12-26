@@ -226,12 +226,15 @@ impl<'a> Design<'a> {
         let variant = options.variant.clone();
         let unit_naming = UnitNaming::from_project_file(&project.file);
         let budget = options.max_bytes.map_or(Budget::unlimited(), Budget::new);
+        let mut text_variables = project.file.text_variables();
+        text_variables.extend(options.text_variables.clone());
+        let entries = text_variables.iter();
+        let entries = entries.map(|(name, text)| 2 * size_of::<String>() + name.len() + text.len());
+        let _ = budget.spend_all(entries);
         let sheets = sheet::resolve_sheets(project, variant.as_deref(), &budget);
         let symbols =
             symbol::resolve_symbols(project, &sheets, variant.as_deref(), &unit_naming, &budget);
         let components = component::group_components(&symbols);
-        let mut text_variables = project.file.text_variables();
-        text_variables.extend(options.text_variables.clone());
 
         Self {
             project,
@@ -247,8 +250,8 @@ impl<'a> Design<'a> {
         }
     }
 
-    /// The memory that the design can use, with what is made from it: text with variables, nets,
-    /// and drawings, but not files such as netlists.
+    /// The memory that the design can use, with what is made from it: [text](Self::text) with
+    /// variables, nets, and drawings, but not files such as netlists, with the text in them.
     ///
     /// What does not fit is left out, without an error: variables in text stay as they are, and
     /// things are missing. Before using what was made, [check](Budget::check) this.

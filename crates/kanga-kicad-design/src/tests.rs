@@ -818,11 +818,82 @@ fn memory() {
     assert!(design(1).symbols.is_empty());
 
     // Text is resolved until there is no memory left for it.
-    let design = design(needed + 1_500);
-    assert_eq!(design.resolve_sheet_text(0, "${LONG}").len(), 1_000);
-    assert!(!design.budget().is_exceeded());
-    assert_eq!(design.resolve_sheet_text(0, "${LONG}"), "${LONG}");
-    assert!(design.budget().is_exceeded());
+    let tight = design(needed + 1_500);
+    let text = tight.text(Nets::Unknown);
+    assert_eq!(text.resolve_sheet_text(0, "${LONG}").len(), 1_000);
+    assert!(!tight.budget().is_exceeded());
+    assert_eq!(text.resolve_sheet_text(0, "${LONG}"), "${LONG}");
+    assert!(tight.budget().is_exceeded());
     // Even short text is not resolved then, as all would look right otherwise.
-    assert_eq!(design.resolve_sheet_text(0, "${PROJECTNAME}"), "${PROJECTNAME}");
+    assert_eq!(text.resolve_sheet_text(0, "${PROJECTNAME}"), "${PROJECTNAME}");
+
+    // Text for files does not count, and so is all there.
+    let spent = tight.budget().spent();
+    assert_eq!(tight.resolve_sheet_text(0, "${LONG}").len(), 1_000);
+    assert_eq!(tight.resolve_symbol_text(0, "${LONG}").len(), 1_000);
+    assert_eq!(tight.resolve_project_text("${LONG}").len(), 1_000);
+    assert_eq!(tight.budget().spent(), spent);
+}
+
+/// Values that are too long to use were still made.
+#[test]
+fn memory_of_long_values() {
+    let long = "x".repeat(100_000);
+    let file = format!(r#"{{ "text_variables": {{ "LONG": "{long}" }} }}"#);
+    let root = r#"(kicad_sch (version 20261123) (generator "eeschema")
+        (uuid "5c0f6ac6-5e0c-4c8c-9a6b-2f8d3b3f6a7e") (paper "A4") (lib_symbols)
+        (sheet_instances (path "/" (page "1"))))"#;
+    let files: MemoryFiles =
+        [("demo.kicad_pro", file.as_str()), ("demo.kicad_sch", root)].into_iter().collect();
+    let project = Project::load(&files, "demo.kicad_pro", &LoadOptions::default()).unwrap();
+    let design = Design::new(&project, &DesignOptions::default());
+
+    let before = design.budget().spent();
+    assert_eq!(design.text(Nets::Unknown).resolve_sheet_text(0, "${LONG}"), "${LONG}");
+    assert_eq!(design.budget().spent() - before, 100_000);
+}
+
+/// Sheets refer to those they are in by position, so none may be missing.
+#[test]
+fn memory_of_sheets() {
+    let sheet = |id: u32, file: &str| {
+        format!(
+            r#"(sheet (at 50 50) (size 10 10) (uuid "00000000-0000-0000-0000-{id:012}")
+                (property "Sheetname" "S{id}" (at 0 0 0))
+                (property "Sheetfile" "{file}" (at 0 0 0))
+                (property "Note" "{}" (at 0 0 0)))"#,
+            "x".repeat(1_000),
+        )
+    };
+    let schematic = |sheets: &str| {
+        format!(
+            r#"(kicad_sch (version 20261123) (generator "eeschema")
+                (uuid "5c0f6ac6-5e0c-4c8c-9a6b-2f8d3b3f6a7e") (paper "A4") (lib_symbols) {sheets}
+                (sheet_instances (path "/" (page "1"))))"#
+        )
+    };
+    let root = schematic(&(sheet(1, "child.kicad_sch") + &sheet(2, "child.kicad_sch")));
+    let child = schematic(&sheet(3, "leaf.kicad_sch"));
+    let files: MemoryFiles = [
+        ("demo.kicad_pro", "{}"),
+        ("demo.kicad_sch", root.as_str()),
+        ("child.kicad_sch", child.as_str()),
+        ("leaf.kicad_sch", schematic("").as_str()),
+    ]
+    .into_iter()
+    .collect();
+    let project = Project::load(&files, "demo.kicad_pro", &LoadOptions::default()).unwrap();
+
+    let full = Design::new(&project, &DesignOptions::default());
+    let parents = |design: &Design<'_>| -> Vec<Option<usize>> {
+        design.sheets.iter().map(|sheet| sheet.parent).collect()
+    };
+    let needed = full.budget().spent();
+    assert_eq!(full.sheets.len(), 5);
+    for bytes in [0, needed / 4, needed / 2, needed - 1] {
+        let design = Design::new(&project, &DesignOptions::default().max_bytes(bytes));
+        assert!(design.budget().is_exceeded());
+        assert_eq!(parents(&design), parents(&full), "{bytes}");
+    }
+    assert!(full.sheets.iter().skip(1).all(|sheet| sheet.fields.len() == 3));
 }

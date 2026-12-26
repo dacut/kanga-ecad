@@ -9,7 +9,7 @@ use {
         symbol::{field_text, symbol_attributes, unit_name, variant_lib_symbol},
         text::{TextBudget, expand_text_vars, finalize, resolve_text_vars},
     },
-    kanga_kicad_common::{TitleBlock, Uuid},
+    kanga_kicad_common::{Budget, TitleBlock, Uuid},
     kanga_kicad_schematic::{
         PlacedPin, SHEET_FILE_FIELD, SHEET_NAME_FIELD, SHEET_REF_SUFFIX_FIELD, Variant,
     },
@@ -81,6 +81,7 @@ pub enum Nets<'a> {
 pub struct DesignText<'a> {
     design: &'a Design<'a>,
     nets: Nets<'a>,
+    budget: &'a Budget,
 }
 
 impl DesignText<'_> {
@@ -90,7 +91,7 @@ impl DesignText<'_> {
     pub fn shown_field(&self, symbol: usize, name: &str) -> Option<String> {
         let use_ = self.design.symbols.get(symbol)?;
         let index = use_.symbol.properties.iter().position(|p| p.name == name)?;
-        let run = Run::new(self.design, self.nets);
+        let run = self.run();
         let variant = self.design.variant();
         Some(finalize(self.design.symbol_field_shown(&run, symbol, index, variant, 0)))
     }
@@ -102,7 +103,7 @@ impl DesignText<'_> {
             return text.to_owned();
         }
 
-        let run = Run::new(self.design, self.nets);
+        let run = self.run();
         let variant = self.design.variant();
         finalize(resolve_text_vars(text, 0, &run.budget, &|token, depth| {
             self.design.symbol_var(&run, symbol, variant, token, depth + 1)
@@ -128,7 +129,7 @@ impl DesignText<'_> {
             return text.to_owned();
         }
 
-        let run = Run::new(self.design, self.nets);
+        let run = self.run();
         finalize(resolve_text_vars(text, 0, &run.budget, &|token, depth| {
             variables(token).or_else(|| self.design.sheet_var(&run, sheet, token, depth + 1))
         }))
@@ -140,37 +141,55 @@ impl DesignText<'_> {
         if sheet >= self.design.sheets.len() {
             return String::new();
         }
-        finalize(self.design.sheet_field_shown(&Run::new(self.design, self.nets), sheet, name, 0))
+        finalize(self.design.sheet_field_shown(&self.run(), sheet, name, 0))
+    }
+
+    fn run(&self) -> Run<'_> {
+        Run { budget: TextBudget::new(self.budget), nets: self.nets }
     }
 }
 
 impl Design<'_> {
     /// Resolves text variables in the design's text, with what is known of its nets.
+    ///
+    /// The text counts toward the design's [budget](Self::budget). Variables are left as written once
+    /// that is exceeded.
     pub fn text<'a>(&'a self, nets: Nets<'a>) -> DesignText<'a> {
-        DesignText { design: self, nets }
+        DesignText { design: self, nets, budget: &self.budget }
     }
 
-    /// [`DesignText::shown_field`] without the design's nets.
+    /// Resolves text for files, which does not count toward the design's budget. How much one piece
+    /// of text can expand to is still limited.
+    fn text_for_files<'a>(&'a self, budget: &'a Budget) -> DesignText<'a> {
+        DesignText { design: self, nets: Nets::Unknown, budget }
+    }
+
+    /// [`DesignText::shown_field`] without the design's nets, and without counting toward its
+    /// [budget](Self::budget).
     pub fn shown_field(&self, symbol: usize, name: &str) -> Option<String> {
-        self.text(Nets::Unknown).shown_field(symbol, name)
+        self.text_for_files(&Budget::unlimited()).shown_field(symbol, name)
     }
 
-    /// [`DesignText::resolve_symbol_text`] without the design's nets.
+    /// [`DesignText::resolve_symbol_text`] without the design's nets, and without counting toward
+    /// its [budget](Self::budget).
     pub fn resolve_symbol_text(&self, symbol: usize, text: &str) -> String {
-        self.text(Nets::Unknown).resolve_symbol_text(symbol, text)
+        self.text_for_files(&Budget::unlimited()).resolve_symbol_text(symbol, text)
     }
 
-    /// [`DesignText::resolve_sheet_text`] without the design's nets.
+    /// [`DesignText::resolve_sheet_text`] without the design's nets, and without counting toward its
+    /// [budget](Self::budget).
     pub fn resolve_sheet_text(&self, sheet: usize, text: &str) -> String {
-        self.text(Nets::Unknown).resolve_sheet_text(sheet, text)
+        self.text_for_files(&Budget::unlimited()).resolve_sheet_text(sheet, text)
     }
 
     /// `text` with the project's text variables in it resolved, as KiCad's `ExpandTextVars` with
     /// only a project does (for title blocks in netlists, for example): the project's own
     /// variables, `${PROJECTNAME}`, and the current date and time when the
-    /// [options](crate::DesignOptions) give them. Other variables are left as written.
+    /// [options](crate::DesignOptions) give them. Other variables are left as written. This does not
+    /// count toward the design's [budget](Self::budget).
     pub fn resolve_project_text(&self, text: &str) -> String {
-        let budget = TextBudget::new(&self.budget);
+        let budget = Budget::unlimited();
+        let budget = TextBudget::new(&budget);
         expand_text_vars(text, 0, &|token| {
             self.project_var(token).and_then(|value| budget.charge(value))
         })
@@ -291,7 +310,8 @@ impl Design<'_> {
                 replacement.property(&property.name).is_some_and(|f| !f.value.is_empty())
             })
         {
-            field_text(property, &use_.base_reference, data, self.replacement(symbol, variant))
+            let replacement = self.replacement(symbol, variant);
+            field_text(property, &use_.base_reference, data, replacement).to_owned()
         } else {
             unescape(&property.value)
         };
@@ -315,6 +335,7 @@ impl Design<'_> {
             self.variant_data(symbol, variant),
             self.replacement(symbol, variant),
         )
+        .to_owned()
     }
 
     /// KiCad's `SCH_SYMBOL::ResolveTextVar`.
@@ -333,7 +354,9 @@ impl Design<'_> {
             match run.nets {
                 Nets::Unknown => return None,
                 Nets::Pending => return Some(String::new()),
-                Nets::Known(_) if is_result => return Some(self.missing_result(symbol, token)),
+                Nets::Known(_) if is_result => {
+                    return Some(self.missing_result(run, symbol, token));
+                }
                 Nets::Known(_) => {}
             }
         }
@@ -447,7 +470,7 @@ impl Design<'_> {
     /// of a pin that its simulation model does not have.
     ///
     /// Models are not read, so all pins of a symbol that has one are taken to be in it.
-    fn missing_result(&self, symbol: usize, token: &str) -> String {
+    fn missing_result(&self, run: &Run<'_>, symbol: usize, token: &str) -> String {
         let use_ = &self.symbols[symbol];
         let pin = token.strip_prefix("OP:").map(|rest| rest.split('.').next().unwrap_or_default());
         let Some(pin) = pin.map(str::to_lowercase).filter(|pin| !pin.is_empty() && pin != "power")
@@ -455,7 +478,7 @@ impl Design<'_> {
             return "--".to_owned();
         };
 
-        let pins = self.shown_pins(symbol);
+        let pins = self.shown_pins(run, symbol);
         let is_set = |name| use_.symbol.property(name).is_some_and(|field| !field.value.is_empty());
         let prefix = use_.reference.chars().next().unwrap_or_default();
         // Two-pin parts with these references have a model made from their value.
@@ -469,11 +492,12 @@ impl Design<'_> {
     }
 
     /// The pins of a symbol use's unit and body style.
-    fn shown_pins(&self, symbol: usize) -> Vec<PlacedPin<'_>> {
+    fn shown_pins(&self, run: &Run<'_>, symbol: usize) -> Vec<PlacedPin<'_>> {
         let use_ = &self.symbols[symbol];
         let unit = u32::try_from(use_.unit).unwrap_or(0);
         let body_style = u32::try_from(use_.symbol.body_style).unwrap_or(0);
-        let pins = use_.lib_symbol.map(|lib| use_.symbol.placed_pins(lib)).unwrap_or_default();
+        let pins = use_.lib_symbol.map(|lib| use_.placed_pins(lib, run.budget.all()));
+        let pins = pins.unwrap_or_default();
         pins.into_iter().filter(|pin| pin.part.is_part_of(unit, body_style)).collect()
     }
 
@@ -482,7 +506,7 @@ impl Design<'_> {
     fn net_function(&self, run: &Run<'_>, symbol: usize, number: &str, token: &str) -> String {
         let Nets::Known(nets) = run.nets else { return String::new() };
         let sheet = self.symbols[symbol].sheet;
-        let pin = self.shown_pins(symbol).into_iter().find(|pin| pin.pin.number == number);
+        let pin = self.shown_pins(run, symbol).into_iter().find(|pin| pin.pin.number == number);
         let Some(pin) = pin else { return String::new() };
 
         if token.starts_with("SHORT_NET_NAME(") {
@@ -919,12 +943,6 @@ fn is_result_format(rest: &str) -> bool {
 struct Run<'a> {
     budget: TextBudget<'a>,
     nets: Nets<'a>,
-}
-
-impl<'a> Run<'a> {
-    fn new(design: &'a Design<'_>, nets: Nets<'a>) -> Self {
-        Self { budget: TextBudget::new(&design.budget), nets }
-    }
 }
 
 #[cfg(test)]

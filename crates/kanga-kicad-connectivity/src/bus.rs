@@ -64,7 +64,7 @@ impl BusSchema {
     /// which there is no bus either.
     pub fn parse(text: &str, aliases: &BusAliases, budget: &Budget) -> Option<Self> {
         let mut parser = Parser {
-            aliases: aliases.iter().map(|(k, v)| (k.trim().to_owned(), v)).collect(),
+            aliases: aliases.iter().map(|(k, v)| (k.trim(), v)).collect(),
             active: BTreeSet::new(),
             steps: 0,
             bytes: 0,
@@ -130,7 +130,7 @@ pub(crate) fn align(left: &BusSchema, right: &BusSchema) -> (Vec<(usize, usize)>
 }
 
 struct Parser<'a> {
-    aliases: BTreeMap<String, &'a Vec<String>>,
+    aliases: BTreeMap<&'a str, &'a Vec<String>>,
     active: BTreeSet<String>,
     steps: usize,
 
@@ -154,7 +154,8 @@ impl Parser<'_> {
                 self.schema.prefix = escape_net_name(&vector.prefix);
             }
 
-            return vector.members.iter().all(|member| self.add_leaf(member, prefix, path));
+            // Only one of these is made at a time.
+            return vector.members().all(|member| self.add_leaf(&member, prefix, path));
         }
 
         if let Some(group) = parse_group(&plain) {
@@ -198,7 +199,7 @@ impl Parser<'_> {
     fn expand_member(&mut self, text: &str, prefix: &str, path: &[String]) -> bool {
         let key = unescape(text).replace("\\ ", " ").trim().to_owned();
 
-        let Some(members) = self.aliases.get(&key).copied() else {
+        let Some(members) = self.aliases.get(key.as_str()).copied() else {
             return self.expand(text, prefix, path, false);
         };
 
@@ -220,13 +221,16 @@ impl Parser<'_> {
 
     /// Adds a member, or returns `false` if the bus would have too many.
     fn add_leaf(&mut self, local: &str, prefix: &str, path: &[String]) -> bool {
-        let bytes = prefix.len() + 2 * local.len() + path.iter().map(String::len).sum::<usize>();
-        self.bytes += bytes;
+        let groups = path.iter().map(String::len).sum::<usize>();
+        self.bytes += prefix.len() + 2 * local.len() + groups;
+
+        // The names get longer when they are escaped.
+        let text = escaped_len(prefix) + 2 * escaped_len(local) + groups;
 
         if self.schema.leaves.len() >= MAX_MEMBERS
             || self.bytes > 4 * MAX_MEMBER_BYTES
             || !self.step()
-            || self.budget.spend(size_of::<Leaf>() + size_of_val(path) + bytes).is_err()
+            || self.budget.spend(size_of::<Leaf>() + size_of_val(path) + text).is_err()
         {
             return false;
         }
@@ -245,6 +249,11 @@ impl Parser<'_> {
         self.steps += 1;
         self.steps <= MAX_STEPS
     }
+}
+
+/// The most bytes that text has once it is escaped for nets.
+fn escaped_len(text: &str) -> usize {
+    text.len() + text.matches('/').count() * ("{slash}".len() - 1)
 }
 
 /// Where a root group's prefix ends in its escaped text, in characters (KiCad's
@@ -324,6 +333,30 @@ mod tests {
         let ab = parse("{B A}", &aliases).unwrap();
         assert!(a.strictly_contains(&ab) && !ab.strictly_contains(&a));
         assert_eq!(align(&ab, &a), (vec![(0, 1), (1, 0)], vec![]));
+    }
+
+    #[test]
+    fn memory() {
+        let none = BusAliases::new();
+        let spent = |text: &str| {
+            let budget = Budget::unlimited();
+            let schema = BusSchema::parse(text, &none, &budget).unwrap();
+            let bytes = schema
+                .leaves
+                .iter()
+                .map(|leaf| size_of::<Leaf>() + leaf.name.len() + leaf.local_name.len());
+            (budget.spent(), bytes.sum::<usize>() as u64)
+        };
+        // Escaped names take more than those that were given.
+        for text in ["D[0..99]", "{slash}{slash}{slash}[0..99]", "{A B}"] {
+            let (spent, taken) = spent(text);
+            assert_eq!(spent, taken, "{text}");
+        }
+
+        let budget = Budget::new(1_000);
+        assert_eq!(BusSchema::parse("D[0..9999]", &none, &budget), None);
+        // It stops with the first member that there is no room for.
+        assert!(budget.is_exceeded() && budget.spent() < 1_200, "{}", budget.spent());
     }
 
     #[test]

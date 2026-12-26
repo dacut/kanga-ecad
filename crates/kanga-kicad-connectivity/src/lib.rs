@@ -181,8 +181,15 @@ impl Connectivity {
     ///
     /// [`Project::bus_aliases`]: kanga_kicad_project::Project::bus_aliases
     pub fn new(design: &Design<'_>) -> Self {
+        let budget = design.budget();
         let aliases = design.project.bus_aliases();
         let graph = graph::build(design, &aliases);
+
+        // Names are used to sort the nets and to find their classes.
+        let names = graph.components.iter().filter_map(|component| component.name.as_ref());
+        if budget.spend_all(names.map(|name| size_of::<Net>() + 3 * name.len())).is_err() {
+            return Self::default();
+        }
         let mut named: Vec<(String, usize)> = graph
             .components
             .iter()
@@ -192,7 +199,10 @@ impl Connectivity {
             .collect();
         graph::sort_by_name(&mut named);
 
-        let net_classes = NetClasses::from_project_file(&design.project.file);
+        let net_classes = NetClasses::from_project_file(&design.project.file, budget);
+        if budget.is_exceeded() {
+            return Self::default();
+        }
         let mut assignments = Assignments::new();
 
         for component in graph.components.iter().filter(|c| !c.classes.is_empty()) {
@@ -208,7 +218,7 @@ impl Connectivity {
                 .collect(),
             ..Connectivity::default()
         };
-        let mut classes = net_classes.resolver(&assignments, design.budget());
+        let mut classes = net_classes.resolver(&assignments, budget);
 
         for (position, (name, index)) in named.into_iter().enumerate() {
             let component = &graph.components[index];

@@ -11,7 +11,7 @@ use {
         Arc, Bezier as KicadBezier, Circle, Ellipse as KicadEllipse, LineEnding, LineEndingStyle,
         Polyline, Rectangle, ShapeStyle,
     },
-    kanga_scene::{ArcCircle, Geometry, Paint, Stroke},
+    kanga_scene::{ArcCircle, Geometry, Paint, Point, Stroke},
     std::f64::consts::{FRAC_PI_2, PI, TAU},
 };
 
@@ -157,11 +157,19 @@ impl FileShape<'_> {
                 };
                 (&ellipse.style, None, body)
             }
-            Self::Polyline(line) => (
-                &line.style,
-                Some([&line.start_ending, &line.end_ending]),
-                Body::Polyline(line.points.iter().copied().map(at).collect()),
-            ),
+            Self::Polyline(line) => {
+                // Until it is drawn, there are up to two copies as numbers and two as points. Other
+                // shapes have a limited number of points.
+                let bytes = 2 * (size_of::<Vector>() + size_of::<Point>());
+                if line.style.private || !canvas.has_room_for(line.points.len(), bytes) {
+                    return;
+                }
+                (
+                    &line.style,
+                    Some([&line.start_ending, &line.end_ending]),
+                    Body::Polyline(line.points.iter().copied().map(at).collect()),
+                )
+            }
             Self::Rectangle(rectangle) => {
                 let corners = corners(at(rectangle.start), at(rectangle.end));
                 let radius = size(rectangle.corner_radius);

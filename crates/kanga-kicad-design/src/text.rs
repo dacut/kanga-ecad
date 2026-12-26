@@ -24,6 +24,11 @@ impl<'a> TextBudget<'a> {
         Self { left: Cell::new(if all.is_exceeded() { 0 } else { MAX_EXPANSION }), all }
     }
 
+    /// The budget that this is part of.
+    pub(crate) fn all(&self) -> &'a Budget {
+        self.all
+    }
+
     pub(crate) fn is_used_up(&self) -> bool {
         self.left.get() == 0
     }
@@ -31,8 +36,10 @@ impl<'a> TextBudget<'a> {
     /// `text`, if the budget covers its length, which is then taken from it; otherwise `None`, with
     /// the budget used up.
     pub(crate) fn charge(&self, text: String) -> Option<String> {
-        let left = self.left.get().checked_sub(text.len()).filter(|_| !self.is_used_up());
-        let left = left.filter(|_| self.all.spend(text.len()).is_ok());
+        // The design's comes first: the text was made, even if there is too much of it to use.
+        let is_in_all = self.all.spend(text.len()).is_ok();
+        let left = self.left.get().checked_sub(text.len());
+        let left = left.filter(|_| is_in_all && !self.is_used_up());
         self.left.set(left.unwrap_or(0));
         left.map(|_| text)
     }

@@ -40,9 +40,29 @@ impl Budget {
 
     /// Uses up some of the budget. If this fails, nothing that needs the bytes should be made.
     pub fn spend(&self, bytes: usize) -> Result<(), OverBudget> {
-        let add = |spent: u64| spent.saturating_add(bytes as u64);
+        self.spend_all([bytes])
+    }
+
+    /// Uses up what a number of things take that are the same size. Unlike their product, this cannot
+    /// overflow.
+    pub fn spend_each(&self, count: usize, bytes: usize) -> Result<(), OverBudget> {
+        self.add((count as u64).saturating_mul(bytes as u64))
+    }
+
+    /// Uses up what several things take together. Unlike their sum, this cannot overflow.
+    pub fn spend_all(&self, bytes: impl IntoIterator<Item = usize>) -> Result<(), OverBudget> {
+        self.add(bytes.into_iter().fold(0, |sum: u64, bytes| sum.saturating_add(bytes as u64)))
+    }
+
+    fn add(&self, bytes: u64) -> Result<(), OverBudget> {
+        let add = |spent: u64| spent.saturating_add(bytes);
         self.spent.update(Ordering::Relaxed, Ordering::Relaxed, add);
         self.check()
+    }
+
+    /// How many bytes can be spent in all, or `u64::MAX` if there is no limit.
+    pub const fn limit(&self) -> u64 {
+        self.limit
     }
 
     /// Whether everything so far was within the budget.
@@ -105,5 +125,15 @@ mod tests {
         assert!(budget.spend(usize::MAX).is_err() && budget.spend(usize::MAX).is_err());
         let unlimited = Budget::unlimited();
         assert!(unlimited.spend(usize::MAX).is_ok() && unlimited.spend(usize::MAX).is_ok());
+
+        let budget = Budget::new(20);
+        assert_eq!((budget.spend_each(2, 5), budget.spend_all([4, 6])), (Ok(()), Ok(())));
+        assert_eq!(budget.spent(), 20);
+        for spend in [
+            |budget: &Budget| budget.spend_each(usize::MAX, usize::MAX),
+            |budget: &Budget| budget.spend_all([usize::MAX, 2]),
+        ] {
+            assert!(spend(&Budget::new(20)).is_err());
+        }
     }
 }

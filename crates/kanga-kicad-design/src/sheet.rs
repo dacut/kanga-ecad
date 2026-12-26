@@ -5,7 +5,7 @@ use {
         Attributes, Field,
         text::{MAX_DEPTH, TextBudget, expand_text_vars},
     },
-    kanga_kicad_common::{Budget, Property},
+    kanga_kicad_common::{Budget, OverBudget, Property},
     kanga_kicad_project::{Project, SheetPath, strip_virtual_root},
     kanga_kicad_schematic::{
         InstancePath, SHEET_FILE_FIELD, SHEET_NAME_FIELD, SHEET_REF_SUFFIX_FIELD, Schematic, Sheet,
@@ -81,6 +81,11 @@ pub(crate) fn resolve_sheets<'a>(
         uses.iter().filter(before).max_by_key(|&&i| project.hierarchy[i].virtual_page).copied()
     };
 
+    // The text appended to references is charged once it is known.
+    let _ = budget.spend_each(project.hierarchy.len(), size_of::<DesignSheet<'_>>());
+
+    // There is one for each sheet even if there is not enough memory for their fields, since they
+    // refer to each other by their position.
     let mut sheets: Vec<DesignSheet<'a>> = project
         .hierarchy
         .iter()
@@ -113,7 +118,9 @@ pub(crate) fn resolve_sheets<'a>(
                     .unwrap_or_else(|_| i64::try_from(path.virtual_page).unwrap_or(i64::MAX)),
                 own_attributes,
                 attributes: own_attributes,
-                fields: sheet.map_or_else(Vec::new, |sheet| sheet_fields(sheet, instance, variant)),
+                fields: sheet
+                    .and_then(|sheet| sheet_fields(sheet, instance, variant, budget).ok())
+                    .unwrap_or_default(),
                 ref_suffix: String::new(),
             }
         })
@@ -210,24 +217,28 @@ pub(crate) fn sheet_attributes(
     }
 }
 
-/// A sheet box's fields in `variant`: a variant's value replaces the sheet's own.
+/// A sheet box's fields in `variant`: a variant's value replaces the sheet's own. Each use of a
+/// sheet has a copy.
 fn sheet_fields(
     sheet: &Sheet,
     instance: Option<&SheetInstance>,
     variant: Option<&str>,
-) -> Vec<Field> {
+    budget: &Budget,
+) -> Result<Vec<Field>, OverBudget> {
     let variant = variant.and_then(|name| instance?.variants.get(name));
 
     sheet
         .properties
         .iter()
-        .map(|property| Field {
-            name: property.name.clone(),
-            value: variant
-                .and_then(|variant| variant.fields.get(&property.name))
-                .unwrap_or(&property.value)
-                .clone(),
-            private: property.private,
+        .map(|property| {
+            let value = variant.and_then(|variant| variant.fields.get(&property.name));
+            let value = value.unwrap_or(&property.value);
+            budget.spend_all([size_of::<Field>(), property.name.len(), value.len()])?;
+            Ok(Field {
+                name: property.name.clone(),
+                value: value.clone(),
+                private: property.private,
+            })
         })
         .collect()
 }

@@ -10,3 +10,6 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 version.workspace = true
+
+[dependencies]
+kanga-kicad-common.workspace = true

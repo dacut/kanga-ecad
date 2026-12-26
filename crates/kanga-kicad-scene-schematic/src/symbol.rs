@@ -7,7 +7,8 @@ use {
         text::{measured_style, with_name},
         vector,
     },
-    kanga_kicad_common::{Angle, HorizontalAlign, Property, SchCoord, VerticalAlign},
+    kanga_kicad_common::{Angle, HorizontalAlign, Property, SchCoord, Uuid, VerticalAlign},
+    kanga_kicad_design::DesignText,
     kanga_kicad_scene_shape::{
         Bezier, Canvas, Vector, draw_text, is_vertical, paint, polyline, text_bounds,
     },
@@ -15,9 +16,11 @@ use {
         DrawOptions, LineOptions, SymbolBounds, SymbolItem, SymbolLayer, placed_symbol,
     },
     kanga_kicad_schematic::{PlacedPin, PlacedSymbol},
-    kanga_kicad_symbol::{DrawItem, PinType, Placement, Power, Symbol, unescape},
+    kanga_kicad_symbol::{
+        DrawItem, Pin, PinType, Placement, Power, Symbol, Text, TextBox, Unit, unescape,
+    },
     kanga_scene::{Bounds, Geometry, ItemId, Paint, Shape, Stroke},
-    std::collections::VecDeque,
+    std::{borrow::Cow, collections::VecDeque},
 };
 
 impl Drawing<'_> {
@@ -35,13 +38,7 @@ impl Drawing<'_> {
             let unit = u32::try_from(use_.unit).unwrap_or(0);
             let body_style = u32::try_from(placed.body_style).unwrap_or(0);
 
-            // This copy is soon gone, but a large symbol can be used very often.
-            let items = definition.units.iter().map(|part| size_of_val(part.items.as_slice()));
-            if design.budget().spend(items.sum()).is_err() {
-                return;
-            }
-            let mut symbol = definition.clone();
-            let pins = self.resolve(&mut symbol, index, unit, body_style);
+            let mut items = self.placed_items(index, unit, body_style);
 
             let options = DrawOptions {
                 // KiCad does not use the schematic's width here.
@@ -52,12 +49,21 @@ impl Drawing<'_> {
                 hidden_pins: self.options.hidden_pins,
                 hidden_fields: self.options.hidden_fields,
             };
-            let parts =
-                placed_symbol(&symbol, unit, body_style, &placement, &options, design.budget());
+            let budget = design.budget();
+            let placed_item = |part, item| items.next(part, item);
+            let parts = placed_symbol(
+                definition,
+                unit,
+                body_style,
+                placed_item,
+                &placement,
+                &options,
+                budget,
+            );
 
             let mut body = Vec::new();
             let mut pin_parts = Vec::new();
-            let mut pins = pins.into_iter();
+            let mut pins = items.pins.into_iter();
             for (part, mut shapes) in parts {
                 for shape in &mut shapes {
                     shape.layer =
@@ -65,7 +71,9 @@ impl Drawing<'_> {
                 }
                 match part {
                     SymbolItem::Drawing(unit, item)
-                        if symbol.units[unit as usize].items[item as usize].as_pin().is_some() =>
+                        if definition.units[unit as usize].items[item as usize]
+                            .as_pin()
+                            .is_some() =>
                     {
                         pin_parts.extend(pins.next().map(|id| (id, shapes)));
                     }
@@ -80,7 +88,8 @@ impl Drawing<'_> {
 
             if not_fitted
                 && self.options.not_fitted_markers
-                && let Some(area) = SymbolBounds::new(definition, unit, body_style, &placement)
+                && let Some(area) =
+                    SymbolBounds::new(definition, unit, body_style, &placement, budget)
             {
                 // Not faded, unlike the rest.
                 let cross = cross(area.body, area.with_pins);
@@ -107,72 +116,18 @@ impl Drawing<'_> {
         }
     }
 
-    /// Gives the pins of a symbol's definition the names and functions they have where it is
-    /// placed, and resolves its text. Returns the pins' IDs.
-    fn resolve(
-        &self,
-        symbol: &mut Symbol,
-        index: usize,
-        unit: u32,
-        body_style: u32,
-    ) -> Vec<ItemId> {
+    /// Prepares to go through the items of a symbol's definition as they are where it is placed.
+    fn placed_items(&self, index: usize, unit: u32, body_style: u32) -> PlacedItems<'_> {
         // Pins are recorded for the usual definition. A variant's may have them in another order.
         let use_ = &self.design.symbols[index];
-        let placed = use_.symbol;
         let definition = use_.lib_symbol.or(use_.variant_lib_symbol);
-        let mut usual_pins: VecDeque<_> = definition
+        let usual_pins = definition
             .into_iter()
-            .flat_map(|definition| placed.placed_pins(definition))
+            .flat_map(|definition| use_.placed_pins(definition, self.design.budget()))
             .filter(|pin| pin.part.is_part_of(unit, body_style))
             .collect();
-
-        let mut pins = Vec::new();
-        // KiCad unescapes the result once more when it draws it, but not text without variables.
-        let resolve = |text: &mut String| {
-            if text.contains("${") || text.contains("@{") {
-                *text = self.text().resolve_symbol_text(index, &unescape(text));
-            }
-        };
-
-        for part in &mut symbol.units {
-            if !part.is_part_of(unit, body_style) {
-                continue;
-            }
-            let part_of = (part.unit, part.body_style);
-
-            for item in &mut part.items {
-                match item {
-                    DrawItem::Text(text) => resolve(&mut text.text),
-                    DrawItem::TextBox(text_box) => resolve(&mut text_box.text),
-                    DrawItem::Pin(pin) => {
-                        let is_same = |usual: &PlacedPin<'_>| {
-                            (usual.part.unit, usual.part.body_style) == part_of
-                                && usual.pin.number == pin.number
-                                && usual.pin.position == pin.position
-                                && usual.pin.electrical_type == pin.electrical_type
-                        };
-                        let found = usual_pins.iter().position(is_same);
-                        let Some(usual) = found.and_then(|index| usual_pins.remove(index)) else {
-                            // KiCad does not use such definitions.
-                            let key = pin.number.bytes().chain((pins.len() as u32).to_be_bytes());
-                            pins.push(ItemId(placed.uuid.derive(key).0));
-                            continue;
-                        };
-
-                        pin.name.clone_from(&usual.pin.name);
-                        pin.shape = usual.pin.shape;
-                        if let (Some(name), Some(function)) = (usual.alternate, usual.function()) {
-                            pin.electrical_type = function.electrical_type;
-                            pin.shape = function.shape;
-                            pin.name = name.to_owned();
-                        }
-                        pins.push(ItemId(usual.uuid.0));
-                    }
-                    _ => {}
-                }
-            }
-        }
-        pins
+        let uuid = use_.symbol.uuid;
+        PlacedItems { text: self.text(), index, uuid, usual_pins, pins: Vec::new() }
     }
 
     fn symbol_field(
@@ -205,6 +160,83 @@ impl Drawing<'_> {
         let paint = paint(field.effects.font.color);
         draw_text(&mut canvas, layer, paint, text, vector(center), &style);
         canvas.shapes
+    }
+}
+
+/// Gives the pins of a symbol's definition the names and functions they have where it is placed, and
+/// resolves its text.
+struct PlacedItems<'a> {
+    text: DesignText<'a>,
+
+    /// The index of the symbol in the design's.
+    index: usize,
+
+    uuid: Uuid,
+
+    /// The pins of the usual definition that were not found yet.
+    usual_pins: VecDeque<PlacedPin<'a>>,
+
+    /// The IDs of the pins so far.
+    pins: Vec<ItemId>,
+}
+
+impl PlacedItems<'_> {
+    /// The next item of the definition. Only those that are different are copied, since definitions
+    /// can be large and used very often.
+    fn next<'d>(&mut self, part: &Unit, item: &'d DrawItem) -> Cow<'d, DrawItem> {
+        let mut placed = Cow::Borrowed(item);
+
+        match item {
+            DrawItem::Text(text) => {
+                if let Some(shown) = self.resolve(&text.text) {
+                    let text = Text { text: shown, ..text.clone() };
+                    placed = Cow::Owned(DrawItem::Text(text));
+                }
+            }
+            DrawItem::TextBox(text_box) => {
+                if let Some(shown) = self.resolve(&text_box.text) {
+                    let text_box = TextBox { text: shown, ..text_box.clone() };
+                    placed = Cow::Owned(DrawItem::TextBox(text_box));
+                }
+            }
+            DrawItem::Pin(pin) => {
+                let is_same = |usual: &PlacedPin<'_>| {
+                    (usual.part.unit, usual.part.body_style) == (part.unit, part.body_style)
+                        && usual.pin.number == pin.number
+                        && usual.pin.position == pin.position
+                        && usual.pin.electrical_type == pin.electrical_type
+                };
+                let found = self.usual_pins.iter().position(is_same);
+                let Some(usual) = found.and_then(|index| self.usual_pins.remove(index)) else {
+                    // KiCad does not use such definitions.
+                    let key = pin.number.bytes().chain((self.pins.len() as u32).to_be_bytes());
+                    self.pins.push(ItemId(self.uuid.derive(key).0));
+                    return placed;
+                };
+                self.pins.push(ItemId(usual.uuid.0));
+
+                let (name, electrical_type, shape) = match (usual.alternate, usual.function()) {
+                    (Some(name), Some(function)) => {
+                        (name, function.electrical_type, function.shape)
+                    }
+                    _ => (usual.pin.name.as_str(), pin.electrical_type, usual.pin.shape),
+                };
+                if (name, electrical_type, shape) != (&pin.name, pin.electrical_type, pin.shape) {
+                    let name = name.to_owned();
+                    let pin = Pin { name, electrical_type, shape, ..pin.clone() };
+                    placed = Cow::Owned(DrawItem::Pin(pin));
+                }
+            }
+            _ => {}
+        }
+        placed
+    }
+
+    /// Text with its variables resolved, or `None` if there are none. KiCad unescapes the result once
+    /// more when it draws it, but not text without variables.
+    fn resolve(&self, text: &str) -> Option<String> {
+        let has_variables = text.contains("${") || text.contains("@{");
+        has_variables.then(|| self.text.resolve_symbol_text(self.index, &unescape(text)))
     }
 }
 

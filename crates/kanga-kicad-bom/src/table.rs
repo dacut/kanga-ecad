@@ -175,6 +175,9 @@ impl<'d, 'a> Bom<'d, 'a> {
     /// Symbols are grouped into a row when they are units of one part (sharing a reference) or,
     /// with [`group_symbols`](BomPreset::group_symbols), when they agree on every field marked
     /// [`group_by`](BomField::group_by); grouping by `Reference` groups by its letters.
+    ///
+    /// If the design's [budget](Design::budget) was not enough, symbols are missing here, too, so
+    /// check that first. The table itself has no limit.
     pub fn new(design: &'d Design<'a>, preset: &BomPreset) -> Self {
         let mut all_columns = available_fields(design);
         let mut seen = BTreeSet::new();

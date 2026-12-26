@@ -503,6 +503,9 @@ impl Netlist {
     /// For [`Flavor::Board`], fields and attributes are those of the design without any
     /// variant's changes (built from `design`'s project if `design` has a variant), but which
     /// symbols are left out follows `design`'s variant, as in KiCad.
+    ///
+    /// If the design's [budget](Design::budget) was not enough, symbols and nets are missing here, too,
+    /// so check that first. The netlist itself has no limit.
     pub fn new(design: &Design<'_>, connectivity: &Connectivity, options: &NetlistOptions) -> Self {
         build::build(design, connectivity, options)
     }

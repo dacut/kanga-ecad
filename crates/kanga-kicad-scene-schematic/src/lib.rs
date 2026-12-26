@@ -68,7 +68,7 @@ use {
     kanga_scene::{
         Geometry, Image as SceneImage, Item as SceneItem, ItemId, Scene, Shape as SceneShape,
     },
-    std::sync::OnceLock,
+    std::{borrow::Cow, sync::OnceLock},
 };
 
 pub use {
@@ -226,7 +226,7 @@ impl Drawing<'_> {
         faded: bool,
         shapes: Vec<SceneShape>,
     ) {
-        if !shapes.is_empty() {
+        if !shapes.is_empty() && self.design.budget().spend(size_of::<SceneItem>()).is_ok() {
             let parent = parent.map(|parent| ItemId(parent.0));
             self.items.push(SceneItem { id, parent, faded, shapes });
         }
@@ -267,9 +267,13 @@ impl Drawing<'_> {
 
     fn rule_area(&mut self, area: &RuleArea) {
         // The line back to the start may be missing in the file.
-        let mut outline = area.outline.clone();
+        let mut outline = Cow::Borrowed(&area.outline);
         if outline.points.first() != outline.points.last() {
-            outline.points.extend(outline.points.first().copied());
+            if self.design.budget().spend(size_of_val(outline.points.as_slice())).is_err() {
+                return;
+            }
+            let first = outline.points.first().copied();
+            outline.to_mut().points.extend(first);
         }
 
         let mut canvas = self.canvas();
@@ -279,6 +283,11 @@ impl Drawing<'_> {
     }
 
     fn image(&mut self, image: &Image) {
+        // This is somewhat more than the file has. It is copied when the scene is encoded, which
+        // needs up to twice as much room.
+        if self.design.budget().spend_each(3, image.data.len()).is_err() {
+            return;
+        }
         let Some(data) = image.file() else { return };
         let Some(header) = Header::read(&data) else { return };
         let media_type = header.format.media_type();

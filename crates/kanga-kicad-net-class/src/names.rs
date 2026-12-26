@@ -37,7 +37,7 @@ impl ClassNames {
                 if names.is_subset(others) {
                     names.clone_from(others);
                 } else if budget
-                    .spend(2 * (names.len() + others.len()) * size_of::<Arc<str>>())
+                    .spend_each(names.len() + others.len(), 2 * size_of::<Arc<str>>())
                     .is_ok()
                 {
                     Arc::make_mut(names).extend(others.iter().cloned());

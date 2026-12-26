@@ -42,7 +42,7 @@ const LIMIT: usize = 8 << 20;
 
 /// What it may take in fact. Not all is counted, such as the room that lists have for more, and some
 /// is only there for a short time.
-const MOST_ALLOWED: usize = 3 * LIMIT;
+const MOST_ALLOWED: usize = 2 * LIMIT;
 
 const HEADER: &str = r#"(kicad_sch (version 20261123) (generator "eeschema") (paper "A4")"#;
 
@@ -111,9 +111,17 @@ fn sheet(number: usize, name: &str, file: &str, extra: &str) -> String {
     )
 }
 
-/// The projects: what is special about them, the project file, the root schematic, and one that it
-/// may use.
-fn projects() -> Vec<(&'static str, String, String, String)> {
+/// A project: what is special about it, the project file, the root schematic, and one that it may use,
+/// which can itself use one that is empty.
+type Files = (&'static str, String, String, String);
+
+/// A root schematic that uses the other one many times.
+fn many_sheets(count: usize) -> String {
+    schematic("", &repeat(count, |index| sheet(10 + index, "A", "child.kicad_sch", "")))
+}
+
+/// Projects that would take too much.
+fn large_projects() -> Vec<Files> {
     let long = "x".repeat(50_000);
     let empty = || "{}".to_owned();
     let none = String::new;
@@ -134,6 +142,8 @@ fn projects() -> Vec<(&'static str, String, String, String)> {
         )
     };
     let many_pins = |count| repeat(count, |index| pin(index, "passive"));
+    let patterns =
+        |patterns: String| format!(r#"{{"net_settings": {{"netclass_patterns": [{patterns}]}}}}"#);
 
     vec![
         (
@@ -322,31 +332,190 @@ fn projects() -> Vec<(&'static str, String, String, String)> {
             .replace(r#"(page "1")"#, &format!(r#"(page "{long}")"#)),
             none(),
         ),
+        (
+            "many wires that nothing joins",
+            empty(),
+            schematic(
+                "",
+                &repeat(10_000, |index| {
+                    let [x, y] = [10 * (index % 100), 10 * (index / 100)];
+                    wire(100 + index, [x, y], [x + 5, y])
+                }),
+            ),
+            none(),
+        ),
+        (
+            "fields of sheets",
+            empty(),
+            many_sheets(500),
+            schematic(
+                "",
+                &sheet(
+                    5,
+                    "B",
+                    "empty.kicad_sch",
+                    &format!(r#"(property "Note" "{long}" (at 0 0 0) (hide yes))"#),
+                ),
+            ),
+        ),
+        (
+            "an image on many sheets",
+            empty(),
+            many_sheets(500),
+            schematic("", &{
+                // The header of a PNG file, and then nothing useful.
+                let start = "iVBORw0KGgoAAAANSUhEUgAAAAoAAAAKCAYAAACNMs+9";
+                let (data, id) = (start.to_owned() + &"A".repeat(50_000), uuid(100));
+                format!(r#"(image (at 10 10) (uuid "{id}") (data "{data}"))"#)
+            }),
+        ),
+        (
+            "buses in the patterns of net classes",
+            patterns(
+                (0..4)
+                    .map(|i| format!(r#"{{"netclass": "A", "pattern": "D{i}[0..15999]"}}"#))
+                    .collect::<Vec<_>>()
+                    .join(","),
+            ),
+            schematic("", &label("label", 1, "N")),
+            none(),
+        ),
+        (
+            "regular expressions in the patterns of net classes",
+            patterns(
+                (0..500)
+                    .map(|i| format!(r#"{{"netclass": "A", "pattern": "/(A|B{i})+"}}"#))
+                    .collect::<Vec<_>>()
+                    .join(","),
+            ),
+            schematic("", &repeat(100, |index| label("label", index, &format!("N{index}")))),
+            none(),
+        ),
+        (
+            "markers on symbols with hatching",
+            empty(),
+            schematic(
+                &definition("U", "", &{
+                    let points = repeat(200, |i| format!("(xy {} {i})", i % 2 * 200));
+                    format!(
+                        r#"(polyline (pts {points}) (stroke (width 0.1) (type default))
+                            (fill (type cross_hatch)))"#
+                    )
+                }),
+                &repeat(200, |index| symbol(index, "V").replace("(unit 1)", "(unit 1) (dnp yes)")),
+            ),
+            none(),
+        ),
+        (
+            "a shape with many points",
+            empty(),
+            schematic(
+                &definition("U", "", &{
+                    let points = repeat(5_000, |i| format!("(xy {i} {})", i % 2));
+                    format!(
+                        r#"(polyline (pts {points}) (stroke (width 0) (type default))
+                            (fill (type none)))"#
+                    )
+                }),
+                &repeat(200, |index| symbol(index, "V")),
+            ),
+            none(),
+        ),
     ]
+}
+
+/// Projects with something long that is used often, but does not have to be copied for that.
+fn small_projects() -> Vec<Files> {
+    let long = "x".repeat(50_000);
+    let empty = || "{}".to_owned();
+    let labels = |count| {
+        repeat(count, |index| {
+            label("label", 2 * index, &format!("N{index}"))
+                + &wire(100 + index, [2 * index, 20], [2 * index, 21])
+        })
+    };
+
+    vec![
+        (
+            "a file in a symbol",
+            empty(),
+            schematic(
+                &definition("U", "", &pin(1, "passive")).replace(
+                    r#"(symbol "U_1_1""#,
+                    &format!(
+                        r#"(property "Note" "{long}" (at 0 0 0) (hide yes)) (symbol "U_2_1"
+                            (text "{long}" (at 0 0 0))) (symbol "U_1_1""#
+                    ),
+                ),
+                &repeat(1_000, |index| symbol(index, "V")),
+            ),
+            String::new(),
+        ),
+        (
+            "a tuning profile",
+            format!(
+                r#"{{"net_settings": {{
+                    "classes": [{{"name": "Long", "tuning_profile": "{long}"}}],
+                    "netclass_patterns": [{{"netclass": "Long", "pattern": "*"}} {}],
+                    "meta": {{"version": 5}}}}}}"#,
+                repeat(1_000, |i| format!(r#",{{"netclass": "C{i}", "pattern": "/N{i}"}}"#)),
+            ),
+            schematic("", &labels(1_000)),
+            String::new(),
+        ),
+        (
+            "a net with a long name",
+            empty(),
+            schematic(
+                "",
+                &(label("global_label", 0, &long)
+                    + &label("label", 1, "N").replace("(at 1 20 0)", "(at 0 21 0)")
+                    + &wire(99, [0, 20], [0, 21])
+                    + &repeat(500, |index| {
+                        // The label is called what it says, but the wire what the net is.
+                        let x = 10 + index;
+                        label("label", x, "N") + &wire(100 + index, [x, 20], [x, 21])
+                    })),
+            ),
+            String::new(),
+        ),
+    ]
+}
+
+/// Draws a project with the limit, and also gives the most memory that was used for that.
+fn draw((what, project, root, child): &Files) -> (Result<View, OverBudget>, usize) {
+    let leaf = schematic("", "");
+    let files: MemoryFiles = [
+        ("demo.kicad_pro", project.as_str()),
+        ("demo.kicad_sch", root.as_str()),
+        ("child.kicad_sch", child.as_str()),
+        ("empty.kicad_sch", leaf.as_str()),
+    ]
+    .into_iter()
+    .collect();
+    let project = Project::load(&files, "demo.kicad_pro", &LoadOptions::default()).unwrap();
+    assert_eq!(project.problems, [], "{what}");
+
+    let before = IN_USE.load(Ordering::Relaxed);
+    MOST.store(before, Ordering::Relaxed);
+    let options = DesignOptions::default().max_bytes(LIMIT as u64);
+    let view = View::new(&project, &options);
+    (view, MOST.load(Ordering::Relaxed) - before)
 }
 
 #[test]
 fn memory_is_limited() {
-    for (what, project, root, child) in projects() {
-        let files: MemoryFiles = [
-            ("demo.kicad_pro", project.as_str()),
-            ("demo.kicad_sch", root.as_str()),
-            ("child.kicad_sch", child.as_str()),
-        ]
-        .into_iter()
-        .collect();
-        let project = Project::load(&files, "demo.kicad_pro", &LoadOptions::default()).unwrap();
-        assert_eq!(project.problems, [], "{what}");
+    for project in large_projects() {
+        let what = project.0;
+        let (view, most) = draw(&project);
+        assert_eq!(view, Err(OverBudget { limit: LIMIT as u64 }), "{what}");
+        assert!(most <= MOST_ALLOWED, "{what}: {most} bytes");
+    }
 
-        let before = IN_USE.load(Ordering::Relaxed);
-        MOST.store(before, Ordering::Relaxed);
-        let options = DesignOptions::default().max_bytes(LIMIT as u64);
-        assert_eq!(
-            View::new(&project, &options),
-            Err(OverBudget { limit: LIMIT as u64 }),
-            "{what}"
-        );
-        let most = MOST.load(Ordering::Relaxed) - before;
+    for project in small_projects() {
+        let what = project.0;
+        let (view, most) = draw(&project);
+        assert!(view.is_ok(), "{what}: {view:?}");
         assert!(most <= MOST_ALLOWED, "{what}: {most} bytes");
     }
 }

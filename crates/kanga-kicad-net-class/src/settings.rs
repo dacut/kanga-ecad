@@ -49,21 +49,25 @@ pub struct NetClasses {
 impl Default for NetClasses {
     /// Only the default class, with KiCad's settings for it.
     fn default() -> Self {
-        Self::from_project_file(&ProjectFile::default())
+        Self::from_project_file(&ProjectFile::default(), &Budget::unlimited())
     }
 }
 
 impl NetClasses {
     /// The net classes in a project's file. Like KiCad, this brings the settings of older versions up
-    /// to date.
-    pub fn from_project_file(file: &ProjectFile) -> Self {
+    /// to date. Classes and patterns that `budget` is not enough for are left out.
+    pub fn from_project_file(file: &ProjectFile, budget: &Budget) -> Self {
         let settings = file.json.get("net_settings");
         let get = |name: &str| settings.and_then(|settings| settings.get(name));
         let array = |name: &str| get(name).and_then(Json::as_array);
         // Without a version, KiCad does not change anything.
         let version = get("meta").and_then(|meta| meta.get("version")).and_then(Json::as_i64);
         let is_before = |other: i64| version.is_some_and(|version| version < other);
-        let text = |entry: &Json, name: &str| Some(entry.get(name)?.as_str()?.to_owned());
+        // Names are in up to four places. The settings of a class are only read after its name.
+        let own = |text: &str| {
+            budget.spend_each(4, size_of::<String>() + text.len()).ok().map(|()| text.to_owned())
+        };
+        let text = |entry: &Json, name: &str| own(entry.get(name)?.as_str()?);
         let mut shared: HashMap<String, Arc<str>> = HashMap::new();
         let mut share = |name: String| {
             shared.entry(name).or_insert_with_key(|name| name.as_str().into()).clone()
@@ -78,15 +82,20 @@ impl NetClasses {
 
         for entry in array("classes").into_iter().flatten() {
             let Some(name) = text(entry, "name") else { continue };
+            let profile = entry.get("tuning_profile").and_then(Json::as_str).map_or(0, str::len);
+            if budget.spend_all([size_of::<NetClass>(), profile]).is_err() {
+                break;
+            }
             let mut settings = ClassSettings::read(entry);
 
             // Classes used to list their nets.
             if is_before(3) {
                 let class = share(name.clone());
                 let nets = entry.get("nets").and_then(Json::as_array).into_iter().flatten();
-                patterns.extend(nets.filter_map(Json::as_str).map(|net| {
-                    let net = if is_before(1) { update_overbars(net) } else { net.to_owned() };
-                    (net, class.clone())
+                patterns.extend(nets.filter_map(Json::as_str).map_while(|net| {
+                    let net = own(net)?;
+                    let net = if is_before(1) { update_overbars(&net) } else { net };
+                    Some((net, class.clone()))
                 }));
             }
 
@@ -132,13 +141,13 @@ impl NetClasses {
             named: HashMap::new(),
             patterns: Vec::new(),
         };
-        classes.add_patterns(patterns);
+        classes.add_patterns(patterns, budget);
         classes
     }
 
     /// Adds patterns with their classes. Those that are the names of buses stand for their members,
     /// unless there are too many of those.
-    fn add_patterns(&mut self, patterns: Vec<(String, Arc<str>)>) {
+    fn add_patterns(&mut self, patterns: Vec<(String, Arc<str>)>, budget: &Budget) {
         let mut seen = HashSet::new();
         // What the buses so far have come to.
         let (mut count, mut bytes, mut to_match) = (0, 0, 0);
@@ -147,7 +156,11 @@ impl NetClasses {
         let mut regex_bytes = MAX_REGEX_BYTES;
 
         for (pattern, class) in patterns {
-            let mut members = if tried <= MAX_TRIED { expand_bus(&pattern) } else { Vec::new() };
+            if budget.is_exceeded() {
+                return;
+            }
+            let mut members =
+                if tried <= MAX_TRIED { expand_bus(&pattern, budget) } else { Vec::new() };
             tried += members.len();
             if members.len() > 1 {
                 let new_count = count + members.len();
@@ -168,13 +181,21 @@ impl NetClasses {
             // Classes with the same name share it, so its address is enough to compare them.
             let class_id = class.as_ptr() as usize;
             for member in members {
+                // The name is in both of these, and lists have room for more than one class.
+                let entries = size_of::<(String, usize)>()
+                    + size_of::<(String, Vec<Arc<str>>)>()
+                    + 4 * size_of::<Arc<str>>();
+                if budget.spend_all([2 * entries, 2 * member.len()]).is_err() {
+                    return;
+                }
                 if !seen.insert((member.clone(), class_id)) {
                     continue;
                 }
                 if is_literal(&member) {
                     self.named.entry(member).or_default().push(class.clone());
                 } else {
-                    self.patterns.push((Pattern::new(&member, &mut regex_bytes), class.clone()));
+                    let pattern = Pattern::new(&member, &mut regex_bytes, budget);
+                    self.patterns.push((pattern, class.clone()));
                 }
             }
         }
@@ -286,9 +307,9 @@ impl<'a> Resolver<'a> {
             Some(class) => class.clone(),
             None => {
                 // The names are in a list and joined. Each net can be in other classes.
-                let bytes = names.iter().map(|name| size_of::<String>() + 2 * name.len());
-                let bytes = size_of::<EffectiveClass>() + bytes.sum::<usize>();
-                if self.budget.spend(bytes).is_err() {
+                let bytes =
+                    names.iter().flat_map(|name| [size_of::<String>(), name.len(), name.len()]);
+                if self.budget.spend_all(bytes.chain([size_of::<EffectiveClass>()])).is_err() {
                     return classes.default_effective.clone();
                 }
                 let class = Arc::new(classes.combine(&names));
@@ -306,7 +327,7 @@ impl<'a> Resolver<'a> {
         let default = self.classes.default_effective.clone();
         let mut shared: Option<Arc<EffectiveClass>> = None;
 
-        for member in expand_bus(bus) {
+        for member in expand_bus(bus, self.budget) {
             if member == bus {
                 return default;
             }
@@ -367,7 +388,7 @@ mod tests {
 
     fn classes(net_settings: &str) -> NetClasses {
         let source = format!(r#"{{ "net_settings": {net_settings} }}"#);
-        NetClasses::from_project_file(&ProjectFile::parse(&source).unwrap())
+        NetClasses::from_project_file(&ProjectFile::parse(&source).unwrap(), &Budget::unlimited())
     }
 
     fn assignments(nets: &[(&str, &[&str])]) -> Assignments {
@@ -559,5 +580,24 @@ mod tests {
         assert!(budget.is_exceeded());
         // This one is there already.
         assert_eq!(resolver.effective("A").name, "First,Default");
+
+        // Classes, names, buses, and regular expressions in the project.
+        let many =
+            |entry: &dyn Fn(usize) -> String| (0..100).map(entry).collect::<Vec<_>>().join(",");
+        let class = |i| format!(r#"{{ "name": "C{i}", "tuning_profile": "{i}" }}"#);
+        let pattern = |pattern: &str| format!(r#"{{ "pattern": "{pattern}", "netclass": "A" }}"#);
+        for settings in [
+            format!(r#""classes": [{}]"#, many(&class)),
+            format!(r#""netclass_patterns": [{}]"#, many(&|i| pattern(&format!("N{i}")))),
+            format!(r#""netclass_patterns": [{}]"#, pattern("D[0..999]")),
+            format!(r#""netclass_patterns": [{}]"#, pattern("(A|B)+")),
+        ] {
+            let file = format!(r#"{{ "net_settings": {{ {settings} }} }}"#);
+            let budget = Budget::new(10_000);
+            let classes =
+                NetClasses::from_project_file(&ProjectFile::parse(&file).unwrap(), &budget);
+            assert!(budget.is_exceeded(), "{settings}");
+            assert!(classes.others.len() + classes.named.len() < 100, "{settings}");
+        }
     }
 }

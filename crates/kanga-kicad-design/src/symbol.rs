@@ -1,10 +1,12 @@
 //! Uses of placed symbols in the hierarchy.
 
 use {
-    crate::{Attributes, DesignSheet, Field, UnitNaming},
+    crate::{Attributes, Component, DesignSheet, Field, UnitNaming},
     kanga_kicad_common::{Budget, OverBudget, Point, Property},
     kanga_kicad_project::{Project, strip_virtual_root},
-    kanga_kicad_schematic::{InstancePath, PlacedSymbol, Schematic, SymbolInstance, Variant},
+    kanga_kicad_schematic::{
+        InstancePath, PlacedPin, PlacedSymbol, Schematic, SymbolInstance, Variant,
+    },
     kanga_kicad_symbol::{PinType, Symbol},
     std::collections::{BTreeMap, BTreeSet, HashMap},
 };
@@ -109,6 +111,23 @@ impl DesignSymbol<'_> {
     pub fn is_annotated(&self) -> bool {
         self.instance.is_some_and(|i| !i.reference.is_empty() && !i.reference.ends_with('?'))
     }
+
+    /// The pins of the placed symbol with a definition, as [`PlacedSymbol::placed_pins`] gives them.
+    /// There are none if `budget` is not enough for them: a large symbol can be used very often.
+    pub fn placed_pins<'p>(
+        &'p self,
+        definition: &'p Symbol,
+        budget: &Budget,
+    ) -> Vec<PlacedPin<'p>> {
+        let count = definition.units.iter().map(|unit| unit.items.len());
+        let count = count.fold(self.symbol.pins.len(), usize::saturating_add);
+
+        // While they are found, there are also lists of the UUIDs and functions for each number.
+        if budget.spend_each(count, 4 * size_of::<PlacedPin<'_>>()).is_err() {
+            return Vec::new();
+        }
+        self.symbol.placed_pins(definition)
+    }
 }
 
 /// Resolves the symbols on every sheet use, in hierarchy order and, within a sheet, file order.
@@ -139,8 +158,7 @@ pub(crate) fn resolve_symbols<'a>(
         compose_references(symbol, &sheets[symbol.sheet], suffix, naming);
 
         // The suffixes of sheets and the names of units can be long.
-        let bytes = symbol.reference.len() + symbol.unit_reference.len();
-        if budget.spend(bytes).is_err() {
+        if budget.spend_all([2 * symbol.reference.len(), symbol.unit_reference.len()]).is_err() {
             break;
         }
     }
@@ -166,16 +184,21 @@ fn resolve_symbol<'a>(
     let base_reference = base_reference(symbol, instance, lib_symbol);
     let own_attributes = symbol_attributes(symbol, variant_data);
 
-    // Definitions give some of the text, and can be used by many symbols.
-    budget.spend(
-        size_of::<DesignSymbol<'_>>()
-            + size_of_val(sheet.path.path.0.as_slice())
-            + 3 * base_reference.len(),
-    )?;
+    // Definitions give some of the text, and can be used by many symbols. Most of it is also in the
+    // component that the symbol is part of.
+    budget.spend_all([
+        size_of::<DesignSymbol<'_>>() + size_of::<Component>(),
+        size_of_val(sheet.path.path.0.as_slice()) + size_of_val(&symbol.uuid),
+    ])?;
+    budget.spend_each(4, base_reference.len())?;
     let fields = symbol.properties.iter().map(|property| {
         let value = field_text(property, &base_reference, variant_data, variant_lib_symbol);
-        budget.spend(size_of::<Field>() + property.name.len() + value.len())?;
-        Ok(Field { name: property.name.clone(), value, private: property.private })
+        budget.spend_each(2, size_of::<Field>() + property.name.len() + value.len())?;
+        Ok(Field {
+            name: property.name.clone(),
+            value: value.to_owned(),
+            private: property.private,
+        })
     });
     let fields = fields.collect::<Result<_, _>>()?;
 
@@ -238,14 +261,14 @@ pub(crate) fn symbol_attributes(symbol: &PlacedSymbol, variant: Option<&Variant>
 /// A field's text in a variant, as written (KiCad's `SCH_SYMBOL::GetFieldText`): the variant's
 /// value, else the replacement definition's if it is not empty, else the symbol's own.
 /// `Reference` is the base reference.
-pub(crate) fn field_text(
-    property: &Property,
-    base_reference: &str,
-    variant: Option<&Variant>,
-    replacement: Option<&Symbol>,
-) -> String {
+pub(crate) fn field_text<'a>(
+    property: &'a Property,
+    base_reference: &'a str,
+    variant: Option<&'a Variant>,
+    replacement: Option<&'a Symbol>,
+) -> &'a str {
     if property.name == "Reference" {
-        return base_reference.to_owned();
+        return base_reference;
     }
 
     variant
@@ -257,7 +280,6 @@ pub(crate) fn field_text(
                 .filter(|value| !value.is_empty())
         })
         .unwrap_or(&property.value)
-        .clone()
 }
 
 /// The instance of `symbol` for the sheet use `path`, preferring the project's own.

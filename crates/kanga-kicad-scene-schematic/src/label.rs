@@ -271,11 +271,9 @@ impl<'a> Drawing<'a> {
                     && label.kind == LabelKind::Global
                 {
                     let text = self.matched_text(index, label);
-                    let bytes = size_of::<(String, BTreeSet<(usize, String)>)>()
-                        + size_of_val(&page)
-                        + page.1.len()
-                        + text.len();
-                    if self.design.budget().spend(bytes).is_err() {
+                    let entries = size_of::<(String, BTreeSet<(usize, String)>)>();
+                    let bytes = [entries, size_of_val(&page), page.1.len(), text.len()];
+                    if self.design.budget().spend_all(bytes).is_err() {
                         return pages;
                     }
                     pages.entry(text).or_default().insert(page.clone());

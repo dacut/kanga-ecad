@@ -12,6 +12,9 @@ use {
 /// The most problems that are described. A broken file can have one for each of its items.
 const MAX_PROBLEMS: usize = 100;
 
+/// How long UUIDs are as text.
+const UUID_LENGTH: usize = 36;
+
 /// What there is to see of a project.
 #[derive(Clone, Debug, PartialEq)]
 pub struct View {
@@ -61,7 +64,7 @@ impl View {
         let text = design.text(Nets::Known(&connectivity));
 
         let scenes = SheetScenes::new(&design, &connectivity, &sheet_options);
-        let ids = sheet_ids(&design);
+        let ids = sheet_ids(&design)?;
 
         let sheets = design.sheets.iter().enumerate().map(|(index, sheet)| {
             // Top-level sheets have no fields.
@@ -72,6 +75,9 @@ impl View {
             if name.is_empty() {
                 name = file_stem(&sheet.path.file).to_owned();
             }
+            // Each use of a file has a copy of this. The IDs are charged already.
+            let text = [name.len(), sheet.path.page.len(), sheet.path.file.len()];
+            design.budget().spend_all(text.into_iter().chain([size_of::<SheetInfo>()]))?;
             let info = SheetInfo {
                 id: ids[index].clone(),
                 name,
@@ -92,7 +98,7 @@ impl View {
 /// The IDs of the sheets (see [`SheetInfo::id`]).
 ///
 /// Top-level sheets can have the same UUID, as copies of a file do, so their files tell them apart.
-fn sheet_ids(design: &Design<'_>) -> Vec<String> {
+fn sheet_ids(design: &Design<'_>) -> Result<Vec<String>, OverBudget> {
     // Sheets come after those they are in.
     let mut order: Vec<usize> = (0..design.sheets.len()).collect();
     order.sort_by_key(|&index| design.sheets[index].path.virtual_page);
@@ -101,9 +107,16 @@ fn sheet_ids(design: &Design<'_>) -> Vec<String> {
     let mut used = HashSet::new();
     for index in order {
         let sheet = &design.sheets[index];
-        let id = match (sheet.parent, sheet.path.path.0.last()) {
-            (Some(parent), Some(uuid)) => format!("{}/{uuid}", ids[parent]),
-            _ => sheet.path.file.clone(),
+        let parent = sheet.parent.zip(sheet.path.path.0.last());
+        // This is in two lists here, in what is known of the sheet, and in that of each sheet in it.
+        let bytes = match parent {
+            Some((parent, _)) => ids[parent].len().saturating_add(UUID_LENGTH + 1),
+            None => sheet.path.file.len(),
+        };
+        design.budget().spend_each(4, bytes)?;
+        let id = match parent {
+            Some((parent, uuid)) => format!("{}/{uuid}", ids[parent]),
+            None => sheet.path.file.clone(),
         };
         // A project can also have the same file several times.
         let mut unique = id.clone();
@@ -114,7 +127,7 @@ fn sheet_ids(design: &Design<'_>) -> Vec<String> {
         }
         ids[index] = unique;
     }
-    ids
+    Ok(ids)
 }
 
 /// What went wrong while the project was loaded, including what could not be read in files that

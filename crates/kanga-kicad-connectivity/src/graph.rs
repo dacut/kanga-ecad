@@ -16,7 +16,7 @@ use {
     kanga_kicad_symbol::{PinType, Power, unescape},
     std::{
         cmp::Ordering,
-        collections::{BTreeMap, BTreeSet, HashMap},
+        collections::{BTreeMap, BTreeSet, HashMap, HashSet},
         rc::Rc,
         sync::Arc,
     },
@@ -437,7 +437,7 @@ pub(crate) fn build(design: &Design<'_>, aliases: &BusAliases) -> Graph {
             )
         })
         .collect();
-    let claimed: std::collections::HashSet<&NameKey> =
+    let claimed: HashSet<&NameKey> =
         records.iter().filter(|r| r.kind == NetKind::Signal).flat_map(|r| &r.edges).collect();
     let slot_index: HashMap<SlotKey, usize> =
         slots.iter().enumerate().map(|(i, s)| (s.key, i)).collect();
@@ -476,7 +476,11 @@ pub(crate) fn build(design: &Design<'_>, aliases: &BusAliases) -> Graph {
     let mut short_names = HashMap::new();
 
     for component in &components {
-        add_short_names(component, &records, &slots, &slot_index, &order, &mut short_names);
+        add_short_names(component, &records, &slots, &slot_index, &order, &mut short_names, budget);
+
+        if budget.is_exceeded() {
+            return Graph::default();
+        }
     }
 
     Graph { components, pins, short_names }
@@ -491,8 +495,21 @@ fn add_short_names(
     slot_index: &HashMap<SlotKey, usize>,
     order: &Order,
     names: &mut HashMap<ItemKey, Arc<str>>,
+    budget: &Budget,
 ) {
     let Some(best) = &component.best else { return };
+
+    // Many islands can have the same long name.
+    let mut shared: HashSet<Arc<str>> = HashSet::new();
+    let mut share = |name: &str| {
+        if let Some(name) = shared.get(name) {
+            return Some(name.clone());
+        }
+        budget.spend_all([size_of::<Arc<str>>(), name.len()]).ok()?;
+        let name: Arc<str> = name.into();
+        shared.insert(name.clone());
+        Some(name)
+    };
 
     // Islands that share a name on a sheet all have the strongest one's.
     let mut parents: Vec<usize> = (0..component.records.len()).collect();
@@ -539,7 +556,7 @@ fn add_short_names(
                 slot.map_or(&best.name, |&slot| &slots[slot].local_name)
             }
         };
-        let name: Arc<str> = name.as_str().into();
+        let Some(name) = share(name.as_str()) else { return };
         let sheet = record.sheet;
         names.extend(record.items.iter().map(|&uuid| (ItemKey { uuid, sheet }, name.clone())));
 
@@ -547,7 +564,8 @@ fn add_short_names(
         if let Some(claim) = record.claims.first()
             && claim.priority != Priority::Pin
         {
-            names.insert(claim.source, claim.name.as_str().into());
+            let Some(name) = share(claim.name.as_str()) else { return };
+            names.insert(claim.source, name);
         }
     }
 }
@@ -654,8 +672,10 @@ fn sheet_sources(
 
         // The names are also in what joins the items, and in the nets. The loop below stops if this
         // is too much.
-        let text = 4 * path.len() + 8 * name.len() + 2 * nc_name.len();
-        let _ = budget.spend(2 * size_of::<Claim>() + text);
+        let _ = budget.spend(2 * size_of::<Claim>());
+        for (count, text) in [(4, path.as_str()), (8, &name), (2, &nc_name)] {
+            let _ = budget.spend_each(count, text.len());
+        }
 
         Claim {
             priority,
@@ -1064,11 +1084,11 @@ fn bind_bundle(
                 // the slot and what joins it to others.
                 let bytes = schema.leaves.iter().map(|leaf| {
                     let groups = leaf.group_path.iter().map(|group| group.len() + 1).sum::<usize>();
-                    let text = 2 * claim.path.len() + 6 * leaf.name.len();
                     let local = 2 * (groups + leaf.local_name.len());
-                    size_of::<Slot>() + size_of::<NameKey>() + text + local
+                    size_of::<Slot>() + size_of::<NameKey>() + 6 * leaf.name.len() + local
                 });
-                if budget.spend(bytes.sum()).is_err() {
+                let _ = budget.spend_each(schema.leaves.len(), 2 * claim.path.len());
+                if budget.spend_all(bytes).is_err() {
                     break;
                 }
 

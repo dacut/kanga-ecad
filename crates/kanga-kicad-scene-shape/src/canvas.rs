@@ -61,14 +61,22 @@ impl<'a> Canvas<'a> {
         fill: Option<Paint>,
         geometry: Geometry,
     ) {
-        let points = match &geometry {
-            Geometry::Polyline { points, .. } => size_of_val(points.as_slice()),
-            Geometry::Lines(lines) => lines.iter().map(|line| line_bytes(line.len())).sum(),
-            Geometry::Circle { .. } | Geometry::Arc { .. } | Geometry::Image { .. } => 0,
+        let has_room = match &geometry {
+            Geometry::Polyline { points, .. } => self.budget.spend(size_of_val(points.as_slice())),
+            Geometry::Lines(lines) => {
+                self.budget.spend_all(lines.iter().map(|line| line_bytes(line.len())))
+            }
+            Geometry::Circle { .. } | Geometry::Arc { .. } | Geometry::Image { .. } => Ok(()),
         };
-        if self.budget.spend(points).is_ok() {
+        if has_room.is_ok() {
             self.push(Shape { layer: layer.into(), stroke, fill, geometry });
         }
+    }
+
+    /// Makes room for a number of things that are only needed to draw a shape, and tells whether there
+    /// is any.
+    pub(crate) fn has_room_for(&self, count: usize, bytes: usize) -> bool {
+        self.budget.spend_each(count, bytes).is_ok()
     }
 
     /// Makes room for a line with some number of points, and tells whether there is any. Shapes can
@@ -87,7 +95,7 @@ impl<'a> Canvas<'a> {
 
     fn push(&mut self, shape: Shape) {
         let dashes = shape.stroke.iter().map(|stroke| size_of_val(stroke.dashes.as_slice()));
-        if self.budget.spend(size_of::<Shape>() + dashes.sum::<usize>()).is_ok() {
+        if self.budget.spend_all(dashes.chain([size_of::<Shape>()])).is_ok() {
             self.shapes.push(shape);
         }
     }
@@ -95,5 +103,5 @@ impl<'a> Canvas<'a> {
 
 /// What one of the lines in [`Geometry::Lines`] takes.
 fn line_bytes(points: usize) -> usize {
-    size_of::<Vec<Point>>() + points * size_of::<Point>()
+    size_of::<Vec<Point>>().saturating_add(points.saturating_mul(size_of::<Point>()))
 }
