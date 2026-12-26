@@ -70,7 +70,7 @@ use {
         Atom, AtomKind, BuildError, List, Location, ParseError, ParseErrorKind, ParseOptions, Span,
         Value, parse_with,
     },
-    std::{error::Error, fmt},
+    std::{borrow::Cow, error::Error, fmt},
 };
 
 /// Information that affects how values are read and written.
@@ -372,15 +372,19 @@ impl fmt::Display for DecodeError {
 
 impl Error for DecodeError {}
 
-/// A short description of a value for error messages.
-fn describe(value: &Value) -> String {
+/// The start of a text from a file, for error messages, which should not become as long as the text
+/// can be.
+pub fn shorten(text: &str) -> Cow<'_, str> {
     const MAX: usize = 40;
 
-    let shorten = |s: &str| match s.char_indices().nth(MAX) {
-        Some((i, _)) => format!("{}...", &s[..i]),
-        None => s.to_owned(),
-    };
+    match text.char_indices().nth(MAX) {
+        Some((end, _)) => format!("{}...", &text[..end]).into(),
+        None => text.into(),
+    }
+}
 
+/// A short description of a value for error messages.
+fn describe(value: &Value) -> String {
     match value {
         Value::List(list) => match list.head() {
             Some(head) => format!("`({} ...)`", shorten(head)),
@@ -557,16 +561,16 @@ impl<'a> ListDecoder<'a> {
     /// children: `Err(child.unexpected())`.
     pub fn unexpected(&self) -> DecodeError {
         let kind = DecodeErrorKind::Unexpected {
-            list: self.parent.map(str::to_owned),
-            found: format!("`({} ...)`", self.head),
+            list: self.parent.map(|parent| shorten(parent).into_owned()),
+            found: format!("`({} ...)`", shorten(self.head)),
         };
         DecodeError::new(kind, self.span())
     }
 
     /// An error saying that this list is missing a required positional value or child.
     pub fn missing(&self, expected: impl Into<String>) -> DecodeError {
-        let kind =
-            DecodeErrorKind::MissingValue { list: self.head.to_owned(), expected: expected.into() };
+        let list = shorten(self.head).into_owned();
+        let kind = DecodeErrorKind::MissingValue { list, expected: expected.into() };
         DecodeError::new(kind, self.span())
     }
 }
@@ -635,8 +639,8 @@ impl<'a> Flag<'a> {
 }
 
 fn unexpected(list_head: &str, value: &Value) -> DecodeError {
-    let kind =
-        DecodeErrorKind::Unexpected { list: Some(list_head.to_owned()), found: describe(value) };
+    let list = Some(shorten(list_head).into_owned());
+    let kind = DecodeErrorKind::Unexpected { list, found: describe(value) };
     DecodeError::new(kind, value.span())
 }
 
@@ -741,7 +745,11 @@ macro_rules! impl_int {
 
                     atom.text().parse().map_err(|_| {
                         DecodeError::invalid(
-                            format!("`{}` is not an integer in the range of {}", atom.text(), stringify!($t)),
+                            format!(
+                                "`{}` is not an integer in the range of {}",
+                                shorten(atom.text()),
+                                stringify!($t),
+                            ),
                             value,
                         )
                     })

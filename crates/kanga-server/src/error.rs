@@ -9,6 +9,9 @@ use {
     kanga_protocol::ErrorInfo,
 };
 
+/// The most bytes that a message has. Every viewer of a project gets why it failed.
+const MAX_MESSAGE: usize = 4_000;
+
 /// Why a request failed.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ApiError {
@@ -18,7 +21,14 @@ pub(crate) struct ApiError {
 
 impl ApiError {
     pub(crate) fn new(status: StatusCode, message: impl Into<String>) -> Self {
-        Self { status, message: message.into() }
+        let mut message = message.into();
+        // Paths and what files say can be in it.
+        if message.len() > MAX_MESSAGE {
+            message.truncate(message.floor_char_boundary(MAX_MESSAGE));
+            message.shrink_to_fit();
+            message.push_str("...");
+        }
+        Self { status, message }
     }
 
     /// Whether the same may work later, though nothing changes.

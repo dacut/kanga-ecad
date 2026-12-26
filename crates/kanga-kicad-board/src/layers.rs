@@ -4,6 +4,7 @@ use {
     kanga_kicad_layer::{Layer, LayerSet},
     kanga_kicad_sexpr::{
         Atom, AtomKind, Context, DecodeError, EncodeError, FromSexpr, List, ListDecoder, Value,
+        shorten,
     },
 };
 
@@ -216,7 +217,10 @@ pub(crate) fn decode_layers(
                 .ok_or_else(|| DecodeError::invalid("too many copper layers", &entry.value))?
         } else {
             Layer::from_name(&entry.name).ok_or_else(|| {
-                DecodeError::invalid(format!("unknown layer `{}`", entry.name), &entry.value)
+                DecodeError::invalid(
+                    format!("unknown layer `{}`", shorten(&entry.name)),
+                    &entry.value,
+                )
             })?
         };
 

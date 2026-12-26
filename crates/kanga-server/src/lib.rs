@@ -80,6 +80,10 @@ pub struct Limits {
     /// it is loaded.
     pub drawing_bytes: u64,
 
+    /// The most bytes in the description of a project, which has the names of all sheets and what
+    /// is wrong with the project.
+    pub info_bytes: usize,
+
     /// The most projects that are open at the same time.
     pub open_projects: usize,
 
@@ -114,6 +118,7 @@ impl Default for Limits {
             project_files: 10_000,
             design: DesignLimits { bytes: 512 << 20, sheets: 2_000, depth: 100, memory: 1 << 30 },
             drawing_bytes: 1 << 30,
+            info_bytes: 16 << 20,
             open_projects: 64,
             loading_projects: 2,
             connections: 2_000,

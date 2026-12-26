@@ -3,7 +3,7 @@
 use {
     crate::{
         ServerOptions,
-        api::{json, project_info},
+        api::project_info,
         error::ApiError,
         load::{Files, Loaded, compute, load},
     },
@@ -56,8 +56,9 @@ pub(crate) struct Revision {
 }
 
 impl Revision {
-    fn new(live: LiveProject) -> Self {
-        Self { info: json(&project_info(&live)), live }
+    /// Fails if there is more to say about the project than `max_bytes`.
+    fn new(live: LiveProject, max_bytes: usize) -> Result<Self, ApiError> {
+        Ok(Self { info: project_info(&live, max_bytes)?, live })
     }
 }
 
@@ -139,7 +140,7 @@ impl Entry {
         let turn = shared.loading.acquire().await;
         let (mut files, loaded) = self.load().await;
         let first = match loaded {
-            Ok(loaded) => first_revision(loaded).await,
+            Ok(loaded) => first_revision(loaded, shared.options.limits.info_bytes).await,
             Err(error) => Err(error),
         };
         // That takes time and memory as well.
@@ -201,11 +202,11 @@ impl Entry {
                     }
                     changed = None;
                     let view = loaded.and_then(|loaded| check(loaded, &mut read));
-                    next_revision(latest.clone(), view).await
+                    next_revision(latest.clone(), view, options.limits.info_bytes).await
                 }
                 Err(error) => {
                     (changed, try_again) = (None, true);
-                    next_revision(latest.clone(), Err(error)).await
+                    next_revision(latest.clone(), Err(error), options.limits.info_bytes).await
                 }
             };
             if let Some(next) = next {
@@ -245,7 +246,7 @@ impl Entry {
 /// sheets would be empty until somebody repairs it. `read` has the files that could be read, and
 /// has those of `loaded` afterwards unless that is refused.
 fn check(loaded: Loaded, read: &mut BTreeSet<String>) -> Result<View, ApiError> {
-    if let Some((_, problem)) = loaded.broken.iter().find(|(file, _)| read.contains(file)) {
+    if let Some((_, problem)) = loaded.broken.iter().find(|(file, _)| read.contains(*file)) {
         return Err(ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, problem));
     }
     *read = loaded.read;
@@ -253,24 +254,39 @@ fn check(loaded: Loaded, read: &mut BTreeSet<String>) -> Result<View, ApiError> 
 }
 
 /// The first revision of a project, and the schematics that could be read.
-async fn first_revision(loaded: Loaded) -> Result<(Revision, BTreeSet<String>), ApiError> {
+async fn first_revision(
+    loaded: Loaded,
+    max_info: usize,
+) -> Result<(Revision, BTreeSet<String>), ApiError> {
     let instance = new_instance()?;
-    let revision = compute(move || Revision::new(LiveProject::new(instance, loaded.view))).await?;
-    Ok((revision, loaded.read))
+    let revision =
+        compute(move || Revision::new(LiveProject::new(instance, loaded.view), max_info));
+    Ok((revision.await??, loaded.read))
 }
 
 /// The revision after `latest`, if there is something new.
-async fn next_revision(latest: Arc<Revision>, view: Result<View, ApiError>) -> Option<Revision> {
+async fn next_revision(
+    latest: Arc<Revision>,
+    view: Result<View, ApiError>,
+    max_info: usize,
+) -> Option<Revision> {
     let failed = latest.clone();
     let result = match view {
-        Ok(view) => compute(move || latest.live.updated(view).map(Revision::new)).await,
+        Ok(view) => {
+            let next = move || {
+                let next = latest.live.updated(view);
+                next.map(|next| Revision::new(next, max_info)).transpose()
+            };
+            compute(next).await.flatten()
+        }
         Err(error) => Err(error),
     };
     match result {
         Ok(next) => next,
         Err(error) => {
-            let next = compute(move || failed.live.failed(error.message).map(Revision::new));
-            next.await.ok().flatten()
+            // This is only longer than that of the last revision by the error, which is short.
+            let next = move || Revision::new(failed.live.failed(error.message)?, usize::MAX).ok();
+            compute(next).await.ok().flatten()
         }
     }
 }

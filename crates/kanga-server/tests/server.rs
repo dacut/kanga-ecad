@@ -208,6 +208,14 @@ async fn limits() {
     assert_eq!(status, 413);
     assert!(message.contains("1000 bytes of memory"), "{message}");
 
+    // Even if the names are short enough as they are, they can be too long as JSON.
+    let info = limited(|options| options.limits.info_bytes = 100);
+    let (status, message) = get_error(&info, &path).await;
+    assert_eq!(status, 413);
+    assert!(message.contains("100 bytes"), "{message}");
+    let info = limited(|options| options.limits.info_bytes = 1_000);
+    assert_eq!(get::<ProjectInfo>(&info, &path).await.sheets.len(), 1);
+
     // Projects make room for others once nobody looks at them.
     let storage = storage();
     storage.insert("other.kicad_pro", "{}");
@@ -597,6 +605,38 @@ async fn new_files() {
     let project = receive_project(&server, &mut socket).await;
     assert_eq!((project.sheets.len(), project.position.revision), (2, 2));
     assert!(project.error.is_none() && project.problems.is_empty(), "{project:?}");
+}
+
+/// Viewers are told if there is too much to say about a project after a change.
+#[tokio::test]
+async fn long_names() {
+    let storage = storage();
+    let mut options = options();
+    options.limits.info_bytes = 2_000;
+    let server = router(storage.clone(), options);
+    let mut socket = connect(&listen(server.clone()).await, None).await.unwrap();
+    assert_eq!(receive_project(&server, &mut socket).await.sheets.len(), 1);
+
+    let sheet = |name: &str| {
+        let sheet = format!(
+            r#"(sheet (at 10 10) (size 20 20) (uuid "00000000-0000-0000-0000-000000000002")
+                (property "Sheetname" "{name}") (property "Sheetfile" "none.kicad_sch"))"#
+        );
+        let pages = "(sheet_instances";
+        schematic(&[10; WIRES]).replace(pages, &format!("{sheet} {pages}"))
+    };
+    // As they are, and as JSON, in which each of these takes six bytes.
+    for name in ["x".repeat(3_000), "\u{1}".repeat(1_000)] {
+        storage.insert(ROOT, sheet(&name));
+        let project = receive_project(&server, &mut socket).await;
+        assert_eq!(project.sheets.len(), 1);
+        assert!(project.error.unwrap().contains("2000 bytes"));
+        storage.insert(ROOT, sheet("x"));
+        let project = receive_project(&server, &mut socket).await;
+        assert_eq!((project.sheets.len(), project.error), (2, None));
+        storage.insert(ROOT, schematic(&[10; WIRES]));
+        assert_eq!(receive_project(&server, &mut socket).await.sheets.len(), 1);
+    }
 }
 
 /// A file that cannot be read is not tried again until it changes.

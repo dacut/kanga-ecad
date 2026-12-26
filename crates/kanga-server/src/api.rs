@@ -16,6 +16,7 @@ use {
         REVISION_HEADER, SessionInfo, SheetInfo,
     },
     serde::{Deserialize, Serialize},
+    std::io,
 };
 
 #[derive(Debug, Deserialize)]
@@ -142,7 +143,52 @@ pub(crate) fn position(position: kanga_live::Position) -> Position {
     Position { instance: position.instance.to_string(), revision: position.revision }
 }
 
-pub(crate) fn project_info(project: &LiveProject) -> ProjectInfo {
+/// The [`ProjectInfo`] of a project as JSON, unless that is longer than `max_bytes`.
+pub(crate) fn project_info(project: &LiveProject, max_bytes: usize) -> Result<Bytes, ApiError> {
+    let too_long = || {
+        let message =
+            format!("the names of the sheets and the problems take more than {max_bytes} bytes");
+        ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, message)
+    };
+    // First without what JSON adds, so that there is no copy of texts that are too long.
+    let of_sheet = |info: &kanga_live::SheetInfo| {
+        let parent = info.parent.as_ref().map_or(0, String::len);
+        [&info.id, &info.name, &info.page, &info.file].map(String::len).iter().sum::<usize>()
+            + parent
+    };
+    let sheets = project.sheets().iter().map(|sheet| of_sheet(sheet.info())).sum::<usize>();
+    let bytes = sheets + project.problems().iter().map(String::len).sum::<usize>();
+    if bytes > max_bytes {
+        return Err(too_long());
+    }
+
+    // Escaping can make them several times as long.
+    let mut json = Limited { bytes: Vec::with_capacity(bytes), max_bytes };
+    serde_json::to_writer(&mut json, &info_of(project)).map_err(|_| too_long())?;
+    Ok(json.bytes.into())
+}
+
+/// Fails to write more than so many bytes.
+struct Limited {
+    bytes: Vec<u8>,
+    max_bytes: usize,
+}
+
+impl io::Write for Limited {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > self.max_bytes - self.bytes.len() {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn info_of(project: &LiveProject) -> ProjectInfo {
     let sheets = project.sheets().iter().map(|sheet| {
         let info = sheet.info().clone();
         SheetInfo {

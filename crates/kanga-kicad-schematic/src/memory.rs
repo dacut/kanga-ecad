@@ -1,6 +1,6 @@
 //! How much memory a schematic takes.
 
-use kanga_kicad_sexpr::Value;
+use kanga_kicad_sexpr::{Atom, Value};
 
 /// The most that an atom takes. Some are kept as they were read, or in lists of their own.
 const ATOM: u64 = 72;
@@ -38,11 +38,12 @@ fn value_memory(value: &Value) -> u64 {
             ATOM + 2 * atom.text().len() as u64 + STEP * count(atom.text(), |byte| byte == b'/')
         }
         Value::List(list) => {
-            let filters = match &list.items[..] {
-                [_, name, value, ..] if name.as_string() == Some("ki_fp_filters") => {
-                    count(value.as_string().unwrap_or_default(), |byte| byte.is_ascii_whitespace())
-                }
-                _ => 0,
+            // The name and the value can be quoted or not, and come after `private`.
+            let texts = || list.items.iter().filter_map(Value::as_atom).map(Atom::text);
+            let filters = if texts().any(|text| text == "ki_fp_filters") {
+                texts().map(|text| count(text, |byte| byte.is_ascii_whitespace())).sum()
+            } else {
+                0
             };
             LIST + FILTER * filters + list.items.iter().map(value_memory).sum::<u64>()
         }

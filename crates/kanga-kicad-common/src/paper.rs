@@ -4,7 +4,7 @@ use {
     crate::util::symbol,
     kanga_kicad_sexpr::{
         Atom, Context, DecodeError, EncodeError, FileFormat, FromSexpr, List, ListDecoder, ToSexpr,
-        Value,
+        Value, shorten,
     },
 };
 
@@ -203,7 +203,7 @@ impl FromSexpr for Paper {
             Self::user_mm(width, height)
         } else {
             let size = PaperSize::from_name(&name).ok_or_else(|| {
-                DecodeError::invalid(format!("invalid page type `{name}`"), name_value)
+                DecodeError::invalid(format!("invalid page type `{}`", shorten(&name)), name_value)
             })?;
             Self::Standard { size, portrait: false }
         };

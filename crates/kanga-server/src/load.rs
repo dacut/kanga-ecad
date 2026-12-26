@@ -51,7 +51,7 @@ pub(crate) struct Loaded {
     pub(crate) read: BTreeSet<String>,
 
     /// The schematics that are there but could not be read, and why.
-    pub(crate) broken: Vec<(String, String)>,
+    pub(crate) broken: BTreeMap<String, String>,
 }
 
 /// Reads a project and draws it. Gives the files that this depended on, even if it failed.
@@ -121,16 +121,19 @@ async fn load_files(
     let design_options = DesignOptions::default().max_bytes(limits.drawing_bytes);
     compute(move || {
         let project = loader.finish()?;
-        let broken = project.problems.iter().filter_map(|problem| match problem {
-            Problem::Unreadable { file, .. } | Problem::Invalid { file, .. } => {
-                Some((file.clone(), problem.to_string()))
+        // There is a problem for each use of a file, but they are the same.
+        let mut broken = BTreeMap::new();
+        for problem in &project.problems {
+            if let Problem::Unreadable { file, .. } | Problem::Invalid { file, .. } = problem
+                && !broken.contains_key(file)
+            {
+                broken.insert(file.clone(), problem.to_string());
             }
-            _ => None,
-        });
+        }
         Ok(Loaded {
             view: View::new(&project, &design_options)?,
             read: project.schematics.keys().cloned().collect(),
-            broken: broken.collect(),
+            broken,
         })
     })
     .await?

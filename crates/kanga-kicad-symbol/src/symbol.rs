@@ -8,7 +8,7 @@ use {
     kanga_kicad_common::{EmbeddedFiles, FieldNames, Property, SchCoord},
     kanga_kicad_sexpr::{
         Atom, AtomKind, Context, DecodeError, EncodeError, Entry, FileFormat, FromSexpr, List,
-        ListDecoder, ToSexpr, Value, pair,
+        ListDecoder, ToSexpr, Value, pair, shorten,
     },
     std::{
         borrow::Cow,
@@ -665,6 +665,7 @@ fn decode_unit(
     let name = unescape_slash(d.next(ctx)?);
     let prefix = item_name(symbol_name);
     let invalid = |what: &str| {
+        let name = shorten(&name);
         DecodeError::invalid(format!("invalid symbol unit {what} in `{name}`"), name_value)
     };
 

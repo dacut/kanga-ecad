@@ -5,7 +5,8 @@ use {
     kanga_kicad_common::PcbCoord,
     kanga_kicad_layer::Layer,
     kanga_kicad_sexpr::{
-        Atom, Context, DecodeError, EncodeError, FromSexpr, List, ListDecoder, ToSexpr, Value, pair,
+        Atom, Context, DecodeError, EncodeError, FromSexpr, List, ListDecoder, ToSexpr, Value,
+        pair, shorten,
     },
     std::collections::HashSet,
 };
@@ -253,7 +254,7 @@ fn decode_layer_name(
 ) -> Result<(Option<Layer>, StackupLayerKind), DecodeError> {
     let layer = Layer::from_name(name);
     let kind = StackupLayerKind::of(layer).ok_or_else(|| {
-        DecodeError::invalid(format!("layer `{name}` cannot be in a stackup"), value)
+        DecodeError::invalid(format!("layer `{}` cannot be in a stackup", shorten(name)), value)
     })?;
     Ok((layer, kind))
 }
