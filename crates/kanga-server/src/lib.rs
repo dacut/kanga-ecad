@@ -11,8 +11,7 @@
 //! storage. It only answers requests for the names in [`ServerOptions::hosts`], and WebSockets only
 //! from its own pages. Without that, any web page that its user visits could read the projects.
 //!
-//! Projects can come from strangers. [`Limits`] keep them from using too much memory in most ways,
-//! but not in all yet: a design with very many large buses can still use a lot.
+//! Projects can come from strangers. [`Limits`] keep them from using too much memory.
 
 mod api;
 mod error;
@@ -71,6 +70,10 @@ pub struct Limits {
     /// The largest design.
     pub design: DesignLimits,
 
+    /// The most bytes of memory that drawing a project can take, roughly. This is only needed while
+    /// it is loaded.
+    pub drawing_bytes: u64,
+
     /// The most projects that are open at the same time.
     pub open_projects: usize,
 
@@ -100,6 +103,7 @@ impl Default for Limits {
             project_bytes: 256 << 20,
             project_files: 10_000,
             design: DesignLimits { bytes: 512 << 20, sheets: 2_000, depth: 100 },
+            drawing_bytes: 1 << 30,
             open_projects: 64,
             loading_projects: 2,
             viewers: 1_000,

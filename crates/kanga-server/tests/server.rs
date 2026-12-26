@@ -200,6 +200,10 @@ async fn limits() {
         options.limits.design = DesignLimits { bytes: 1_000, sheets: 100, depth: 100 }
     });
     assert_eq!(get_error(&design, &path).await.0, 413);
+    let drawing = limited(|options| options.limits.drawing_bytes = 1_000);
+    let (status, message) = get_error(&drawing, &path).await;
+    assert_eq!(status, 413);
+    assert!(message.contains("1000 bytes of memory"), "{message}");
 
     // Projects make room for others once nobody looks at them.
     let storage = storage();

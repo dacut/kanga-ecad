@@ -4,6 +4,7 @@ use {
         http::StatusCode,
         response::{IntoResponse, Response},
     },
+    kanga_kicad_common::OverBudget,
     kanga_kicad_project::{FileError, FileErrorKind, LoadError},
     kanga_protocol::ErrorInfo,
 };
@@ -47,6 +48,13 @@ impl From<LoadError> for ApiError {
             LoadError::TooLarge(_) => Self::new(StatusCode::PAYLOAD_TOO_LARGE, error.to_string()),
             _ => Self::new(StatusCode::UNPROCESSABLE_ENTITY, error.to_string()),
         }
+    }
+}
+
+impl From<OverBudget> for ApiError {
+    fn from(error: OverBudget) -> Self {
+        let message = format!("the project cannot be drawn: {error}");
+        Self::new(StatusCode::PAYLOAD_TOO_LARGE, message)
     }
 }
 

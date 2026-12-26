@@ -113,6 +113,7 @@ async fn load_files(
         loader = compute(move || supply(loader, supplies)).await?;
     }
 
+    let design_options = DesignOptions::default().max_bytes(limits.drawing_bytes);
     compute(move || {
         let project = loader.finish()?;
         let broken = project.problems.iter().filter_map(|problem| match problem {
@@ -122,7 +123,7 @@ async fn load_files(
             _ => None,
         });
         Ok(Loaded {
-            view: View::new(&project, &DesignOptions::default()),
+            view: View::new(&project, &design_options)?,
             read: project.schematics.keys().cloned().collect(),
             broken: broken.collect(),
         })
