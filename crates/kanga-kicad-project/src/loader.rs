@@ -8,7 +8,7 @@ use {
     kanga_kicad_common::Uuid,
     kanga_kicad_schematic::{Schematic, Sheet},
     kanga_kicad_sexpr::ReadError,
-    std::collections::BTreeMap,
+    std::collections::{BTreeMap, HashMap},
 };
 
 /// Loads a project without reading files itself: it says which files it wants, and its caller
@@ -48,11 +48,29 @@ pub struct ProjectLoader {
     /// The schematics supplied, by path.
     schematics: BTreeMap<String, Supplied>,
 
-    /// How many bytes each schematic has, and the files of the sheets in it, by path.
-    contents: BTreeMap<String, (u64, Vec<String>)>,
-
     /// The files wanted, in the order they were found to be.
     wanted: Vec<String>,
+
+    /// Every file that was ever wanted, with the depth of the first sheet found to use it.
+    seen: HashMap<String, usize>,
+
+    /// What is known of the size of the design, if that is limited.
+    size: Option<DesignSize>,
+}
+
+/// The size of a design that is limited.
+#[derive(Clone, Debug)]
+struct DesignSize {
+    limits: DesignLimits,
+
+    /// How many bytes each schematic has, and the files of the sheets in it, by path.
+    contents: HashMap<String, (u64, Vec<String>)>,
+
+    /// The least that the design has of [`DesignLimits::bytes`], from the files supplied so far.
+    least_bytes: u64,
+
+    /// Whether it is certain that the design is larger than allowed.
+    is_exceeded: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -82,13 +100,20 @@ impl ProjectLoader {
             file_path,
             file: None,
             schematics: BTreeMap::new(),
-            contents: BTreeMap::new(),
+            seen: HashMap::new(),
+            size: options.limits.map(|limits| DesignSize {
+                limits,
+                contents: HashMap::new(),
+                least_bytes: 0,
+                is_exceeded: false,
+            }),
         }
     }
 
     /// The files to [`supply`](Self::supply) next, by path as for
     /// [`FileSource`](crate::FileSource). Supplying one can add others. When there are none, the
-    /// project can be [`finish`](Self::finish)ed; that includes when loading has failed.
+    /// project can be [`finish`](Self::finish)ed; that includes when loading has failed, or when
+    /// the design is already larger than [allowed](LoadOptions::limits).
     pub fn wanted(&self) -> &[String] {
         &self.wanted
     }
@@ -101,6 +126,7 @@ impl ProjectLoader {
     pub fn supply(&mut self, path: &str, contents: Result<Option<Vec<u8>>, FileError>) {
         let Some(index) = self.wanted.iter().position(|wanted| wanted == path) else { return };
         self.wanted.remove(index);
+        let bytes = contents.iter().flatten().map(|contents| contents.len() as u64).sum();
 
         let text = match contents {
             Ok(Some(contents)) => files::into_text(path, contents).map(Some),
@@ -111,7 +137,7 @@ impl ProjectLoader {
         if self.file.is_none() {
             self.supply_project_file(text);
         } else {
-            self.supply_schematic(path, text);
+            self.supply_schematic(path, bytes, text);
         }
     }
 
@@ -136,16 +162,27 @@ impl ProjectLoader {
         let roots = self.recorded_roots();
 
         if roots.is_empty() {
-            self.want(self.in_project(&self.default_root()));
+            self.want(self.in_project(&self.default_root()), 1);
         }
 
         for root in roots {
-            self.want(self.in_project(&root.filename));
+            self.want(self.in_project(&root.filename), 1);
         }
     }
 
-    fn supply_schematic(&mut self, path: &str, text: Result<Option<String>, FileError>) {
-        let bytes = text.iter().flatten().map(|text| text.len() as u64).sum();
+    fn supply_schematic(
+        &mut self,
+        path: &str,
+        bytes: u64,
+        text: Result<Option<String>, FileError>,
+    ) {
+        // More than what counted when it was first wanted.
+        self.count(bytes.saturating_sub(DesignLimits::MIN_USE_BYTES));
+
+        if self.is_exceeded() {
+            return;
+        }
+
         let supplied = match text {
             Ok(Some(text)) => {
                 let parsed = if self.options.lenient {
@@ -163,31 +200,59 @@ impl ProjectLoader {
             Err(error) => Supplied::Unreadable(error),
         };
 
-        let more = match &supplied {
-            Supplied::Read(schematic) => match &self.file {
-                Some(Ok(file)) => children(path, schematic, &file.variables),
-                _ => Vec::new(),
-            },
+        let depth = self.seen.get(path).copied().unwrap_or(1);
+        let mut more = Vec::new();
+
+        match (&supplied, &self.file) {
+            (Supplied::Read(schematic), Some(Ok(file))) => {
+                for child in children(path, schematic, &file.variables) {
+                    if let Some(size) = &mut self.size {
+                        // Even the names may be too much.
+                        size.count(child.len() as u64);
+
+                        if size.is_exceeded {
+                            break;
+                        }
+                    }
+
+                    more.push(child);
+                }
+            }
             // The default root may stand in for it.
-            Supplied::Missing => {
+            (Supplied::Missing, _) => {
                 let default = self.default_root();
                 let is_root = self.recorded_roots().iter().any(|root| {
                     root.filename != default && self.in_project(&root.filename) == path
                 });
 
-                if is_root { vec![self.in_project(&default)] } else { Vec::new() }
-            }
-            Supplied::Unreadable(_) | Supplied::Invalid(_) => Vec::new(),
-        };
+                if is_root {
+                    // It then counts in its place.
+                    if let Some(size) = &mut self.size {
+                        size.least_bytes =
+                            size.least_bytes.saturating_sub(DesignLimits::MIN_USE_BYTES);
+                    }
 
-        // Every use of a file that could not be read repeats why, which can be about as long.
-        if matches!(supplied, Supplied::Read(_) | Supplied::Invalid(_)) {
-            self.contents.insert(path.to_owned(), (bytes, more.clone()));
+                    self.want(self.in_project(&default), 1);
+                }
+            }
+            _ => {}
         }
 
-        // Recorded first, so that a sheet that contains itself is not wanted again.
+        if self.is_exceeded() {
+            self.wanted.clear();
+            return;
+        }
+
+        let is_missing = matches!(supplied, Supplied::Missing);
         self.schematics.insert(path.to_owned(), supplied);
-        more.into_iter().for_each(|file| self.want(file));
+        more.iter().for_each(|file| self.want(file.clone(), depth + 1));
+
+        // Every use of a file that could not be read repeats why, which can be about as long.
+        if let Some(size) = &mut self.size
+            && !is_missing
+        {
+            size.contents.insert(path.to_owned(), (bytes, more));
+        }
     }
 
     /// Finishes loading. Fails if the project file could not be read, or if files are still
@@ -196,6 +261,12 @@ impl ProjectLoader {
     pub fn finish(mut self) -> Result<Project, LoadError> {
         let Some(file) = self.file.take() else { return Err(LoadError::Incomplete(self.wanted)) };
         let SuppliedProjectFile { mut file, missing, variables } = file?;
+
+        if let Some(size) = &self.size
+            && size.is_exceeded
+        {
+            return Err(LoadError::TooLarge(size.limits));
+        }
 
         if !self.wanted.is_empty() {
             return Err(LoadError::Incomplete(self.wanted));
@@ -207,10 +278,10 @@ impl ProjectLoader {
             file.top_level_sheets().iter().map(|sheet| self.in_project(&sheet.filename)).collect();
 
         // From here on, every use of a sheet takes time or memory.
-        if let Some(limits) = self.options.limits
-            && !self.is_within(limits, &top_level)
+        if let Some(size) = &self.size
+            && !size.is_within_limits(&top_level)
         {
-            return Err(LoadError::TooLarge(limits));
+            return Err(LoadError::TooLarge(size.limits));
         }
 
         let mut project = Project {
@@ -239,38 +310,6 @@ impl ProjectLoader {
         project.top_level = top_level;
         project.repair();
         Ok(project)
-    }
-
-    /// Whether the design with these top-level sheets is within `limits`. This stops as soon as it
-    /// is not, and does not use the stack, however deep the sheets are.
-    fn is_within(&self, limits: DesignLimits, top_level: &[String]) -> bool {
-        let contents = |file: &str| match self.contents.get(file) {
-            Some((bytes, children)) => (*bytes, children.as_slice()),
-            None => (0, [].as_slice()),
-        };
-        let mut left = limits.bytes;
-        // The files from the top-level sheet down, each with the sheets in it that are still to be
-        // looked at. The first stands for the project.
-        let mut open = vec![("", top_level.iter())];
-
-        while let Some((_, sheets)) = open.last_mut() {
-            let Some(file) = sheets.next() else {
-                open.pop();
-                continue;
-            };
-            // Sheets that contain themselves are left out of the project.
-            if open.iter().skip(1).any(|(ancestor, _)| ancestor == file) {
-                continue;
-            }
-
-            let (bytes, children) = contents(file);
-            match left.checked_sub(bytes.max(DesignLimits::MIN_USE_BYTES)) {
-                Some(rest) if open.len() <= limits.depth => left = rest,
-                _ => return false,
-            }
-            open.push((file, children.iter()));
-        }
-        true
     }
 
     /// As KiCad's `PROJECT_FILE::LoadFromFile`: a project file without `top_level_sheets` gets
@@ -345,10 +384,87 @@ impl ProjectLoader {
         files::resolve(files::parent(&self.file_path), path)
     }
 
-    fn want(&mut self, path: String) {
-        if !self.schematics.contains_key(&path) && !self.wanted.contains(&path) {
-            self.wanted.push(path);
+    /// Wants the file of a sheet with a depth, unless it was wanted before.
+    fn want(&mut self, path: String, depth: usize) {
+        if self.seen.contains_key(&path) {
+            return;
         }
+
+        self.seen.insert(path.clone(), depth);
+        self.wanted.push(path);
+        self.count(DesignLimits::MIN_USE_BYTES);
+
+        // The sheets that led here are all different, so the design does have this one.
+        if self.size.as_ref().is_some_and(|size| depth > size.limits.depth) {
+            self.exceed();
+        }
+    }
+
+    /// Adds to the least size of the design.
+    fn count(&mut self, bytes: u64) {
+        if let Some(size) = &mut self.size {
+            size.count(bytes);
+
+            if size.is_exceeded {
+                self.exceed();
+            }
+        }
+    }
+
+    fn is_exceeded(&self) -> bool {
+        self.size.as_ref().is_some_and(|size| size.is_exceeded)
+    }
+
+    /// Stops loading because the design is larger than allowed.
+    fn exceed(&mut self) {
+        if let Some(size) = &mut self.size {
+            size.is_exceeded = true;
+        }
+
+        self.wanted.clear();
+    }
+}
+
+impl DesignSize {
+    fn count(&mut self, bytes: u64) {
+        self.least_bytes = self.least_bytes.saturating_add(bytes);
+        self.is_exceeded |= self.least_bytes > self.limits.bytes;
+    }
+
+    /// Whether the design with these top-level sheets is within the limits. This stops as soon as
+    /// it is not, and does not use the stack, however deep the sheets are.
+    fn is_within_limits(&self, top_level: &[String]) -> bool {
+        let contents = |file: &str| match self.contents.get(file) {
+            Some((bytes, children)) => (*bytes, children.as_slice()),
+            None => (0, [].as_slice()),
+        };
+        let mut left = self.limits.bytes;
+        // The files from the top-level sheet down, each with the sheets in it that are still to be
+        // looked at. The first stands for the project.
+        let mut open = vec![("", top_level.iter())];
+
+        while let Some((_, sheets)) = open.last_mut() {
+            let Some(file) = sheets.next() else {
+                open.pop();
+                continue;
+            };
+            match left.checked_sub(file.len() as u64) {
+                Some(rest) => left = rest,
+                None => return false,
+            }
+            // Sheets that contain themselves are left out of the project.
+            if open.iter().skip(1).any(|(ancestor, _)| ancestor == file) {
+                continue;
+            }
+
+            let (bytes, children) = contents(file);
+            match left.checked_sub(bytes.max(DesignLimits::MIN_USE_BYTES)) {
+                Some(rest) if open.len() <= self.limits.depth => left = rest,
+                _ => return false,
+            }
+            open.push((file, children.iter()));
+        }
+        true
     }
 }
 
@@ -357,14 +473,10 @@ fn children(
     file: &str,
     schematic: &Schematic,
     variables: &BTreeMap<String, String>,
-) -> Vec<String> {
-    schematic
-        .sheets()
-        .filter_map(Sheet::file_name)
-        .map(|child| {
-            files::resolve(files::parent(file), &files::expand_variables(child, variables))
-        })
-        .collect()
+) -> impl Iterator<Item = String> {
+    schematic.sheets().filter_map(Sheet::file_name).map(|child| {
+        files::resolve(files::parent(file), &files::expand_variables(child, variables))
+    })
 }
 
 /// Puts the schematics supplied into a project, following sheets depth first, so that the result
@@ -409,7 +521,7 @@ impl Assembler<'_> {
         }
 
         let Some(schematic) = self.project.schematics.get(file) else { return };
-        let children = children(file, schematic, self.variables);
+        let children: Vec<String> = children(file, schematic, self.variables).collect();
 
         ancestors.push(file.to_owned());
 

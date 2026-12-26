@@ -66,7 +66,8 @@ pub struct LoadOptions {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DesignLimits {
     /// The most bytes that the schematics can have in all, counting each as often as it is used,
-    /// and each use as at least [`MIN_USE_BYTES`](Self::MIN_USE_BYTES).
+    /// and each use as at least [`MIN_USE_BYTES`](Self::MIN_USE_BYTES) plus the length of the
+    /// file's path.
     pub bytes: u64,
 
     /// How deep sheets can be in others. A top-level sheet has a depth of 1.

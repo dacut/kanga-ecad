@@ -1003,7 +1003,12 @@ fn design_limits() {
     let long = format!("{}\n{}", schematic(2, &child), " ".repeat(2_000));
     files.insert("sub/child.kicad_sch", long);
     let root = bytes(&files, "demo.kicad_sch").max(DesignLimits::MIN_USE_BYTES);
-    let size = root + 2 * bytes(&files, "sub/child.kicad_sch") + 2 * DesignLimits::MIN_USE_BYTES;
+    let size = root
+        + 2 * bytes(&files, "sub/child.kicad_sch")
+        + 2 * DesignLimits::MIN_USE_BYTES
+        + "demo.kicad_sch".len() as u64
+        + 2 * "sub/child.kicad_sch".len() as u64
+        + 2 * "sub/none.kicad_sch".len() as u64;
 
     let load = |bytes, depth| {
         let options = LoadOptions::default().limits(DesignLimits { bytes, depth });
@@ -1017,7 +1022,7 @@ fn design_limits() {
     let mut files = MemoryFiles::new();
     files.insert("demo.kicad_pro", "{}");
     files.insert("demo.kicad_sch", schematic(1, &sheet(0xa, 10, "A", "demo.kicad_sch", &[])));
-    let options = LoadOptions::default().limits(DesignLimits { bytes: 1_000, depth: 1 });
+    let options = LoadOptions::default().limits(DesignLimits { bytes: 1_100, depth: 1 });
     let project = Project::load(&files, "demo.kicad_pro", &options).unwrap();
     assert!(matches!(project.problems[..], [Problem::Recursion { .. }]));
 }
@@ -1043,4 +1048,65 @@ fn design_limits_of_bad_files() {
     files.insert("demo.kicad_sch", schematic(1, &sheet(0xa, 10, "A", "", &[])));
     assert!(matches!(load(&files, 10_000, 1), Err(LoadError::TooLarge(_))));
     assert_eq!(load(&files, 10_000, 2).unwrap().hierarchy.len(), 2);
+
+    // Neither is one that is not text.
+    let mut files = two_uses("");
+    files.insert("sub/child.kicad_sch", vec![0xff; 10_000]);
+    assert!(matches!(load(&files, 20_000, 2), Err(LoadError::TooLarge(_))));
+    assert!(load(&files, 30_000, 2).is_ok());
+
+    // Long paths count.
+    let variables = format!(r#"{{"text_variables": {{"LONG": "{}"}}}}"#, "x".repeat(20_000));
+    let sheets: String = (0xa..0x14).map(|id| sheet(id, 10, "A", "${LONG}", &[])).collect();
+    let mut files = MemoryFiles::new();
+    files.insert("demo.kicad_pro", variables);
+    files.insert("demo.kicad_sch", schematic(1, &sheets));
+    assert!(matches!(load(&files, 200_000, 2), Err(LoadError::TooLarge(_))));
+    assert_eq!(load(&files, 220_000, 2).unwrap().hierarchy.len(), 11);
+}
+
+/// Files are no longer wanted once a design is too large.
+#[test]
+fn too_large_designs_are_not_read() {
+    /// How many files are read of a chain of these, each using the next.
+    fn files_read(bytes: u64, depth: usize, padding: usize) -> usize {
+        let limits = DesignLimits { bytes, depth };
+        let mut loader =
+            ProjectLoader::new("demo.kicad_pro", &LoadOptions::default().limits(limits));
+        loader.supply("demo.kicad_pro", Ok(Some(b"{}".to_vec())));
+        let mut read = 0;
+        while let [path] = loader.wanted() {
+            read += 1;
+            let path = path.clone();
+            let next = sheet(0xa, 10, "A", &format!("{read}.kicad_sch"), &[]);
+            let text = schematic(read as u64, &next) + &" ".repeat(padding);
+            loader.supply(&path, Ok(Some(text.into_bytes())));
+        }
+        assert_eq!(loader.finish(), Err(LoadError::TooLarge(limits)));
+        read
+    }
+
+    assert_eq!(files_read(u64::MAX, 5, 0), 5);
+    assert_eq!(files_read(100_000, 1_000, 10_000), 10);
+    // Files that are only named count.
+    assert!(files_read(100_000, 1_000, 0) < 100);
+}
+
+/// A root that is missing does not count if another stands in for it.
+#[test]
+fn limits_with_a_missing_root() {
+    let mut files = MemoryFiles::new();
+    files.insert(
+        "demo.kicad_pro",
+        format!(
+            r#"{{"schematic": {{"top_level_sheets": [
+                {{"uuid": "{}", "name": "x", "filename": "x.kicad_sch"}}]}}}}"#,
+            u(1)
+        ),
+    );
+    files.insert("demo.kicad_sch", schematic(1, ""));
+    let limits = DesignLimits { bytes: 1_014, depth: 1 };
+    let options = LoadOptions::default().limits(limits);
+    let project = Project::load(&files, "demo.kicad_pro", &options).unwrap();
+    assert_eq!(project.top_level, ["demo.kicad_sch"]);
 }

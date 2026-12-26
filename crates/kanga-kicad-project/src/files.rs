@@ -276,7 +276,11 @@ pub(crate) fn normalize(path: &str) -> String {
     root + &steps.join("/")
 }
 
-/// Replaces `${NAME}` with the project's text variable `NAME`, leaving unknown names as they are.
+/// The longest path that variables are put into, in bytes. No system has longer ones.
+const MAX_EXPANDED_BYTES: usize = 32_768;
+
+/// Replaces `${NAME}` in a path with the project's text variable `NAME`, leaving unknown names as
+/// they are, and also those that would make it longer than any path.
 pub(crate) fn expand_variables(text: &str, variables: &BTreeMap<String, String>) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -290,8 +294,10 @@ pub(crate) fn expand_variables(text: &str, variables: &BTreeMap<String, String>)
                 let name = &after[..end];
 
                 match variables.get(name) {
-                    Some(value) => out.push_str(value),
-                    None => out.push_str(&rest[start..start + 2 + end + 1]),
+                    Some(value) if out.len() + value.len() <= MAX_EXPANDED_BYTES => {
+                        out.push_str(value);
+                    }
+                    _ => out.push_str(&rest[start..start + 2 + end + 1]),
                 }
 
                 rest = &after[end + 1..];
@@ -395,5 +401,9 @@ mod tests {
             "lib/x_${MISSING}.kicad_sch"
         );
         assert_eq!(expand_variables("${open", &vars), "${open");
+
+        let vars = [("A".to_owned(), "a".repeat(20_000))].into_iter().collect();
+        let expanded = expand_variables(&"${A}".repeat(1_000), &vars);
+        assert_eq!(expanded.len(), 20_000 + 999 * "${A}".len());
     }
 }
