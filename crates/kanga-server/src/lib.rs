@@ -35,13 +35,13 @@ use {
         Router,
         http::{HeaderName, HeaderValue, header},
         middleware,
-        routing::get,
+        routing::{any, get},
     },
     kanga_kicad_project::DesignLimits,
     kanga_storage::Storage,
-    std::{sync::Arc, time::Duration},
+    std::{path::PathBuf, sync::Arc, time::Duration},
     tokio::{net::TcpListener, sync::Semaphore},
-    tower_http::set_header::SetResponseHeaderLayer,
+    tower_http::{services::ServeDir, set_header::SetResponseHeaderLayer},
 };
 
 /// How a server works.
@@ -65,7 +65,17 @@ pub struct ServerOptions {
 
     /// How much projects can use.
     pub limits: Limits,
+
+    /// The directory with the web viewer, as `npm run build` in `web` makes it. Without it, the
+    /// server only answers requests for data.
+    pub web: Option<PathBuf>,
 }
+
+/// What the web viewer's page can do. It only needs what is on this server, so if a name in a
+/// design ever got into the page as code, it would not run.
+const CONTENT_POLICY: &str = "default-src 'none'; connect-src 'self'; img-src 'self'; \
+    script-src 'self'; style-src 'self'; base-uri 'none'; form-action 'none'; \
+    frame-ancestors 'self'";
 
 /// How much projects can use.
 #[derive(Clone, Copy, Debug)]
@@ -110,6 +120,7 @@ impl Default for ServerOptions {
             poll_interval: Duration::from_millis(500),
             idle_time: Duration::from_secs(60),
             limits: Limits::default(),
+            web: None,
         }
     }
 }
@@ -159,6 +170,7 @@ pub async fn serve(listener: TcpListener, storage: Arc<dyn Storage>, options: Se
 /// last.
 pub fn router(storage: Arc<dyn Storage>, options: ServerOptions) -> Router {
     let hosts = options.hosts.clone().into();
+    let web = options.web.clone();
     let viewers = Arc::new(Semaphore::new(options.limits.viewers));
     let https = options.https;
     let listing = Listing::new(storage.clone());
@@ -167,18 +179,24 @@ pub fn router(storage: Arc<dyn Storage>, options: ServerOptions) -> Router {
     let same_origin = HeaderName::from_static("cross-origin-resource-policy");
     let header =
         |name, value| SetResponseHeaderLayer::overriding(name, HeaderValue::from_static(value));
-    Router::new()
+    let router = Router::new()
         .route("/api/session", get(api::session))
         .route("/api/projects", get(api::projects))
         .route("/api/project", get(api::project))
         .route("/api/scene", get(api::scene))
         .route("/api/live", get(live_socket::live))
-        .fallback(api::not_found)
-        .method_not_allowed_fallback(api::method_not_allowed)
+        .route("/api/{*path}", any(api::not_found))
+        .method_not_allowed_fallback(api::method_not_allowed);
+    let router = match web {
+        Some(web) => router.fallback_service(ServeDir::new(web).fallback(get(api::not_found))),
+        None => router.fallback(api::not_found),
+    };
+    router
         .layer(middleware::from_fn_with_state(server.clone(), api::check_host))
         // The next request may get another answer.
         .layer(header(header::CACHE_CONTROL, "no-store"))
         .layer(header(header::X_CONTENT_TYPE_OPTIONS, "nosniff"))
+        .layer(header(header::CONTENT_SECURITY_POLICY, CONTENT_POLICY))
         .layer(header(same_origin, "same-origin"))
         .with_state(server)
 }

@@ -316,7 +316,12 @@ mod tests {
 
     #[test]
     fn images_and_layers() {
-        let image = |byte| Image { media_type: "image/png".to_owned(), data: vec![byte] };
+        let image = |byte| Image {
+            media_type: "image/png".to_owned(),
+            width: 1,
+            height: 1,
+            data: vec![byte],
+        };
         let mut old = scene(&[(1, 0)]);
         old.images = vec![image(1), image(2)];
         let mut new = old.clone();

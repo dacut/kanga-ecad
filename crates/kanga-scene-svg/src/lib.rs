@@ -240,7 +240,12 @@ mod tests {
         let scene = Scene {
             units_per_mm: 10,
             layers: vec![Layer { name: "a<\"&\n\0".to_owned(), color: Color::rgb(1, 2, 255) }],
-            images: vec![Image { media_type: "image/png".to_owned(), data: b"file".to_vec() }],
+            images: vec![Image {
+                media_type: "image/png".to_owned(),
+                width: 1,
+                height: 1,
+                data: b"file".to_vec(),
+            }],
             items: vec![Item { id: ItemId::NONE, parent: None, faded, shapes: vec![shape] }],
         };
         let svg = to_svg(&scene, Bounds { left: -5, top: 0, right: 10, bottom: 20 });

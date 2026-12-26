@@ -448,3 +448,16 @@ fn replaced_definitions() {
     assert!(usual[0].bottom < usual[1].top);
     assert_eq!(places(&replaced, Some("Lite")), usual);
 }
+
+/// Those who draw images know how large they are before they decode them.
+#[test]
+fn images() {
+    // This starts like a file, which is as much as is needed.
+    let image =
+        r#"(image (at 50 50) (uuid "U9") (data "iVBORw0KGgoAAAANSUhEUgAAAAYAAAADCAIAAAA/Y+ms"))"#;
+    let child = CHILD.replacen("(lib_symbols)", &format!("(lib_symbols) {image} {image}"), 1);
+    let scene = draw_files(ROOT, &child, 1, &SheetOptions::default());
+    let [image] = &scene.images[..] else { panic!("{:?}", scene.images) };
+    assert_eq!((image.media_type.as_str(), image.width, image.height), ("image/png", 6, 3));
+    assert!(has(&scene, SchematicLayer::Image));
+}

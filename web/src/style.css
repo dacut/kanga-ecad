@@ -1,0 +1,281 @@
+:root {
+  --text: light-dark(#22262a, #e4e6e8);
+  --quiet: light-dark(#5c646c, #a4abb3);
+  --surface: light-dark(#ffffff, #202428);
+  --line: light-dark(#d5d9dd, #3a4047);
+  --hover: light-dark(#eef1f3, #2c3238);
+  --accent: light-dark(#1f6f5c, #6fcab1);
+  --selected: light-dark(#dcefe9, #20443b);
+  --warning: light-dark(#8a4b00, #ffbe6b);
+  --warning-surface: light-dark(#fff3df, #3d2e17);
+  color-scheme: light dark;
+  font:
+    14px/1.4 system-ui,
+    sans-serif;
+  color: var(--text);
+  background: var(--surface);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  height: 100dvh;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+a {
+  color: var(--accent);
+}
+
+button {
+  font: inherit;
+  color: inherit;
+  background: none;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 2px 10px;
+  min-height: 28px;
+  cursor: pointer;
+}
+
+button:hover {
+  background: var(--hover);
+}
+
+/* The list of projects. */
+
+.projects {
+  max-width: 44rem;
+  margin: 0 auto;
+  padding: 2rem 1rem;
+}
+
+.projects ul {
+  list-style: none;
+  padding: 0;
+}
+
+.projects a {
+  display: block;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--line);
+  color: inherit;
+  text-decoration: none;
+}
+
+.projects a:hover {
+  background: var(--hover);
+}
+
+.projects small {
+  display: block;
+  color: var(--quiet);
+  overflow-wrap: anywhere;
+}
+
+/* A project. */
+
+.project {
+  display: grid;
+  grid-template: "header header" auto "notices notices" auto "side main" 1fr / 16rem 1fr;
+  height: 100%;
+}
+
+.project > header {
+  grid-area: header;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--line);
+}
+
+.project h1 {
+  font-size: 1rem;
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.connection {
+  color: var(--quiet);
+  margin-right: auto;
+}
+
+.connection::before {
+  content: "";
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin-right: 6px;
+  border-radius: 50%;
+  background: var(--quiet);
+}
+
+.connection.live::before {
+  background: var(--accent);
+}
+
+.notices {
+  grid-area: notices;
+  color: var(--warning);
+  background: var(--warning-surface);
+}
+
+.notices > * {
+  margin: 0;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--line);
+  overflow-wrap: anywhere;
+}
+
+.notices ul {
+  margin: 4px 0;
+  padding-left: 20px;
+  max-height: 30vh;
+  overflow: auto;
+}
+
+.project > aside {
+  grid-area: side;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  border-right: 1px solid var(--line);
+}
+
+.project nav {
+  flex: 1;
+  overflow: auto;
+  padding: 8px;
+}
+
+.project h2 {
+  font-size: 0.85rem;
+  color: var(--quiet);
+  margin: 8px 4px 4px;
+}
+
+.sheets,
+.sheets ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.sheets ul {
+  padding-left: 14px;
+}
+
+.sheets a {
+  display: flex;
+  gap: 8px;
+  padding: 3px 6px;
+  border-radius: 4px;
+  color: inherit;
+  text-decoration: none;
+}
+
+.sheets a:hover {
+  background: var(--hover);
+}
+
+.sheets a[aria-current] {
+  background: var(--selected);
+}
+
+.sheets .page {
+  color: var(--quiet);
+  min-width: 1.5em;
+  text-align: right;
+}
+
+.sheets .name {
+  overflow-wrap: anywhere;
+}
+
+.layers {
+  max-height: 45%;
+  overflow: auto;
+  border-top: 1px solid var(--line);
+  padding: 8px;
+}
+
+.layers summary {
+  cursor: pointer;
+}
+
+.layers h2 {
+  display: inline;
+}
+
+.layers label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 6px;
+}
+
+.layers .color {
+  width: 12px;
+  height: 12px;
+  flex: none;
+  border: 1px solid var(--line);
+  border-radius: 2px;
+}
+
+.project > main {
+  grid-area: main;
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+}
+
+.drawing {
+  position: absolute;
+  inset: 0;
+  cursor: grab;
+}
+
+.drawing:active {
+  cursor: grabbing;
+}
+
+.message {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: 8px;
+  padding: 1rem;
+  text-align: center;
+  background: var(--surface);
+}
+
+.message p {
+  margin: 0;
+}
+
+@media (max-width: 40rem) {
+  .project {
+    grid-template: "header" auto "notices" auto "side" minmax(0, 30%) "main" 1fr / 1fr;
+  }
+
+  .project > aside {
+    border-right: 0;
+    border-bottom: 1px solid var(--line);
+  }
+}

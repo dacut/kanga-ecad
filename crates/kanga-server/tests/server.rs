@@ -17,6 +17,8 @@ use {
     kanga_storage::{BoxFuture, MemoryStorage, Storage, StoredFile, Version},
     serde::de::DeserializeOwned,
     std::{
+        fs,
+        path::Path,
         sync::{
             Arc, Mutex,
             atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -188,6 +190,38 @@ async fn errors() {
     ] {
         assert_eq!(request(&server, "/api/session", host).await.status(), status, "{host}");
     }
+}
+
+/// The web viewer's files are served beside the data, and nothing outside of their directory is.
+#[tokio::test]
+async fn web_viewer() {
+    let directory = Path::new(env!("CARGO_TARGET_TMPDIR")).join("web-viewer");
+    let web = directory.join("dist");
+    fs::create_dir_all(&web).unwrap();
+    fs::write(web.join("index.html"), "<!doctype html>").unwrap();
+    fs::write(web.join("app.js"), "1").unwrap();
+    fs::write(directory.join("secret.txt"), "2").unwrap();
+
+    let server = router(storage(), ServerOptions { web: Some(web), ..options() });
+    for (path, kind, contents) in [
+        ("/", "text/html", "<!doctype html>"),
+        ("/?project=x", "text/html", "<!doctype html>"),
+        ("/app.js", "text/javascript", "1"),
+    ] {
+        let response = request(&server, path, "localhost").await;
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        let headers = response.headers();
+        assert_eq!(headers["content-type"], kind);
+        assert!(
+            headers["content-security-policy"].to_str().unwrap().contains("default-src 'none'")
+        );
+        assert_eq!(body(response).await, contents.as_bytes());
+    }
+    for path in ["/none.js", "/../secret.txt", "/%2e%2e/secret.txt", "/api/none", "/api/x/y"] {
+        assert_eq!(get_error(&server, path).await.0, 404, "{path}");
+    }
+    assert_eq!(request(&server, "/app.js", "example.com").await.status().as_u16(), 421);
+    assert_eq!(get::<Vec<ProjectEntry>>(&server, "/api/projects").await.len(), 3);
 }
 
 /// A project that failed to open can be opened once it is repaired.
