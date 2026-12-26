@@ -2,7 +2,7 @@
 
 use {
     super::*,
-    kanga_kicad_schematic::{PlacedSymbol, ProjectInstances, SymbolInstance},
+    kanga_kicad_schematic::{LegacySymbolInstance, PlacedSymbol, ProjectInstances, SymbolInstance},
     std::cell::RefCell,
 };
 
@@ -1009,7 +1009,9 @@ fn design_limits() {
         + 2 * DesignLimits::MIN_USE_BYTES
         + 3 * "demo.kicad_sch".len() as u64
         + 4 * "sub/child.kicad_sch".len() as u64
-        + 2 * "sub/none.kicad_sch".len() as u64;
+        + 2 * "sub/none.kicad_sch".len() as u64
+        // The missing sheet gets a page number for each use of the one it is in.
+        + 2 * (size_of::<[Uuid; 2]>() + "demo".len()) as u64;
 
     let load = |bytes, depth| {
         let options = LoadOptions::default().limits(DesignLimits { bytes, sheets: 1_000, depth });
@@ -1232,7 +1234,7 @@ fn sheets_after_the_limit_are_not_followed() {
     }
 }
 
-/// A root that is missing does not count if another stands in for it.
+/// A root that is missing counts once, also if another stands in for it.
 #[test]
 fn limits_with_a_missing_root() {
     let mut files = MemoryFiles::new();
@@ -1254,4 +1256,222 @@ fn limits_with_a_missing_root() {
     files.insert("demo.kicad_sch", vec![0xff; 10_000]);
     let project = Project::load(&files, "demo.kicad_pro", &options).unwrap();
     assert_eq!(project.top_level, ["x.kicad_sch"]);
+}
+
+/// Repairing copies what symbols have to every use of their sheet, which has to fit as well.
+#[test]
+fn limits_of_repairs() {
+    let load = |files: &MemoryFiles, bytes| {
+        let options =
+            LoadOptions::default().limits(DesignLimits { bytes, sheets: 1_000, depth: 100 });
+        Project::load(files, "demo.kicad_pro", &options)
+    };
+
+    // The root has a long reference for a symbol in a small file, for only one of its uses.
+    const LONG: usize = 100_000;
+    let sheets: String =
+        (0..100).map(|id| sheet(0x1000 + id, 10, "A", "a.kicad_sch", &[])).collect();
+    for field in ["reference", "value", "footprint"] {
+        let fields = ["reference", "value", "footprint"]
+            .map(|name| {
+                let value = if name == field { "R".repeat(LONG) } else { "R1".to_owned() };
+                format!("({name} \"{value}\")")
+            })
+            .concat();
+        let path = format!("/{}/{}", u(0x1000), u(0xc));
+        let body = format!("{sheets}(symbol_instances (path \"{path}\" {fields} (unit 1)))");
+        let mut files = MemoryFiles::new();
+        files.insert("demo.kicad_pro", "{}");
+        files.insert("demo.kicad_sch", schematic(1, &body).replace("20261123", "20220914"));
+        files.insert("a.kicad_sch", schematic(2, &resistor(0xc, "R?", &[])));
+        let size = (100 * LONG) as u64;
+        let result = load(&files, size);
+        assert!(matches!(result, Err(LoadError::TooLarge(_))), "{field}");
+        assert_eq!(load(&files, size + 1_000_000).unwrap(), self::load(&files), "{field}");
+    }
+
+    // The first root has a long page, and the UUID of one of many that share another file. They all
+    // have that page until those that repeat it get others.
+    let roots: Vec<String> = [("demo", 1)]
+        .into_iter()
+        .chain((1..=100).map(|id| ("a", id)))
+        .map(|(file, id)| {
+            format!(r#"{{"uuid": "{}", "name": "x", "filename": "{file}.kicad_sch"}}"#, u(id))
+        })
+        .collect();
+    let project_file = format!(r#"{{"schematic": {{"top_level_sheets": [{}]}}}}"#, roots.join(","));
+    let mut files = MemoryFiles::new();
+    files.insert("demo.kicad_pro", project_file);
+    let body = root_pages(&"1".repeat(LONG));
+    files.insert("demo.kicad_sch", schematic(1, &body).replace("20261123", "20220914"));
+    files.insert("a.kicad_sch", schematic(2, ""));
+    let size = (100 * LONG) as u64;
+    assert!(matches!(load(&files, size), Err(LoadError::TooLarge(_))));
+    assert_eq!(load(&files, size + 1_000_000).unwrap(), self::load(&files));
+
+    // The same for a sheet in others, if the top-level ones have the same UUID.
+    let roots = roots[1].clone() + &format!(",{}", roots[1]).repeat(99);
+    let project_file = format!(r#"{{"schematic": {{"top_level_sheets": [{roots}]}}}}"#);
+    let mut files = MemoryFiles::new();
+    files.insert("demo.kicad_pro", project_file.replacen("a.kicad_sch", "demo.kicad_sch", 1));
+    let page = "1".repeat(LONG);
+    let body = format!("(sheet_instances (path \"/{}\" (page \"{page}\")))", u(0xb));
+    files.insert("demo.kicad_sch", schematic(1, &body).replace("20261123", "20220914"));
+    files.insert("a.kicad_sch", schematic(2, &sheet(0xb, 10, "B", "b.kicad_sch", &[])));
+    files.insert("b.kicad_sch", schematic(3, ""));
+    let size = (99 * LONG) as u64;
+    assert!(matches!(load(&files, size), Err(LoadError::TooLarge(_))));
+    assert_eq!(load(&files, size + 1_000_000).unwrap(), self::load(&files));
+
+    // Paths are long if sheets are deep.
+    const DEPTH: u64 = 100;
+    const SYMBOLS: u64 = 1_000;
+    let mut files = MemoryFiles::new();
+    files.insert("demo.kicad_pro", "{}");
+    for level in 1..=DEPTH {
+        let name = if level == 1 { "demo".to_owned() } else { level.to_string() };
+        let body: String = if level == DEPTH {
+            (0..SYMBOLS).map(|id| resistor(0x1000 + id, "R?", &[])).collect()
+        } else {
+            sheet(0xa, 10, "A", &format!("{}.kicad_sch", level + 1), &[])
+        };
+        files.insert(format!("{name}.kicad_sch"), schematic(level, &body));
+    }
+    let size: u64 = files.0.values().map(|contents| contents.len() as u64).sum();
+    let paths = SYMBOLS * DEPTH * size_of::<Uuid>() as u64;
+    assert!(matches!(load(&files, size + paths / 2), Err(LoadError::TooLarge(_))));
+    assert_eq!(load(&files, size + paths + 200_000).unwrap(), self::load(&files));
+
+    // That goes for sheets without symbols, too, as they get page numbers.
+    const SHEETS: u64 = 500;
+    let body: String =
+        (0..SHEETS).map(|id| sheet(0x1000 + id, 10, "A", "leaf.kicad_sch", &[])).collect();
+    files.insert(format!("{}.kicad_sch", DEPTH - 1), schematic(DEPTH - 1, &body));
+    files.insert("leaf.kicad_sch", schematic(DEPTH, ""));
+    let size = body.len() as u64 + (SHEETS + DEPTH) * 1_050;
+    let paths = SHEETS * DEPTH * size_of::<Uuid>() as u64;
+    assert!(matches!(load(&files, size + paths / 2), Err(LoadError::TooLarge(_))));
+    assert_eq!(load(&files, size + paths + 200_000).unwrap(), self::load(&files));
+}
+
+/// Repairing spends exactly what it adds, and before it copies what is long.
+#[test]
+fn costs_of_repairs() {
+    let mut files = MemoryFiles::new();
+    files.insert("demo.kicad_pro", "{}");
+    files.insert("demo.kicad_sch", schematic(1, &resistor(0xc, "R?", &[])));
+    let mut project = load(&files);
+    let symbol = |project: &mut Project| -> PlacedSymbol {
+        project.schematics["demo.kicad_sch"].symbols().next().unwrap().clone()
+    };
+    let check = |project: &Project, bytes: usize| {
+        let bytes = bytes as u64;
+        assert!(project.clone().repair_within(bytes - 1).is_err());
+        assert!(project.clone().repair_within(bytes).is_ok());
+    };
+    // It is already repaired.
+    assert!(project.clone().repair_within(0).is_ok());
+
+    // A symbol without an instance gets one, with its path and the name of the project.
+    let root = project.schematics.get_mut("demo.kicad_sch").unwrap();
+    for item in &mut root.items {
+        if let Item::Symbol(symbol) = item {
+            symbol.instances.clear();
+        }
+    }
+    let instance = size_of::<Uuid>() + "demo".len();
+    check(&project, instance);
+
+    // So does one from the list of an old root, with its texts.
+    let root = project.schematics.get_mut("demo.kicad_sch").unwrap();
+    root.version = 20220914;
+    root.symbol_instances = Some(vec![LegacySymbolInstance {
+        path: path(&[0xc]),
+        reference: "R".repeat(1_000),
+        unit: 1,
+        value: Some("V".repeat(100)),
+        footprint: Some("F".repeat(10)),
+    }]);
+    // The root's page, "1", is from an old list too.
+    check(&project, instance + 1_110 + 1);
+
+    // If the texts are too much, nothing is copied.
+    let before = symbol(&mut project);
+    assert!(project.repair_within(1_109).is_err());
+    assert_eq!(symbol(&mut project), before);
+}
+
+/// Nothing is wanted if not even the first sheet is within the limits.
+#[test]
+fn limits_without_room() {
+    let limits = DesignLimits { bytes: 1_000, sheets: 1, depth: 1 };
+    let start = |limits, project_file: &str| {
+        let mut loader =
+            ProjectLoader::new("demo.kicad_pro", &LoadOptions::default().limits(limits));
+        loader.supply("demo.kicad_pro", Ok(Some(project_file.as_bytes().to_vec())));
+        loader
+    };
+    let root = format!(r#"{{"uuid": "{}", "name": "x", "filename": "x.kicad_sch"}}"#, u(1));
+    let recorded = format!(r#"{{"schematic": {{"top_level_sheets": [{root}]}}}}"#);
+
+    for project_file in ["{}", &recorded] {
+        assert_eq!(start(limits, project_file).wanted().len(), 1);
+
+        for limits in [
+            DesignLimits { bytes: 999, ..limits },
+            DesignLimits { sheets: 0, ..limits },
+            DesignLimits { depth: 0, ..limits },
+        ] {
+            let loader = start(limits, project_file);
+            assert!(loader.wanted().is_empty(), "{limits:?}");
+            assert_eq!(loader.finish(), Err(LoadError::TooLarge(limits)));
+        }
+    }
+}
+
+/// Uses count when they are found, even if the file was wanted before.
+#[test]
+fn uses_of_the_same_file_count_early() {
+    let limits = DesignLimits { bytes: u64::MAX, sheets: 10, depth: 3 };
+    let supply = |limits, files: &[(&str, String)]| {
+        let mut loader =
+            ProjectLoader::new("demo.kicad_pro", &LoadOptions::default().limits(limits));
+        loader.supply("demo.kicad_pro", Ok(Some(b"{}".to_vec())));
+        for (path, text) in files {
+            loader.supply(path, Ok(Some(text.clone().into_bytes())));
+        }
+        loader
+    };
+    let sheets = |file: &str, count| -> String {
+        (0..count).map(|id| sheet(0x1000 + id, 10, "A", file, &[])).collect()
+    };
+
+    let root = |count| [("demo.kicad_sch", schematic(1, &sheets("a.kicad_sch", count)))];
+    assert_eq!(supply(limits, &root(9)).wanted(), ["a.kicad_sch"]);
+    let loader = supply(limits, &root(10));
+    assert!(loader.wanted().is_empty());
+    assert_eq!(loader.finish(), Err(LoadError::TooLarge(limits)));
+
+    // A file can be deeper than where it was first found.
+    let both = sheets("a.kicad_sch", 1) + &sheet(0xb, 40, "B", "b.kicad_sch", &[]);
+    let files = [
+        ("demo.kicad_sch", schematic(1, &both)),
+        ("a.kicad_sch", schematic(2, &sheet(0xc, 10, "C", "c.kicad_sch", &[]))),
+        ("c.kicad_sch", schematic(3, &sheet(0xd, 10, "D", "b.kicad_sch", &[]))),
+    ];
+    let loader = supply(limits, &files);
+    assert!(loader.wanted().is_empty());
+    assert_eq!(loader.finish(), Err(LoadError::TooLarge(limits)));
+    assert_eq!(supply(DesignLimits { depth: 4, ..limits }, &files).wanted(), ["b.kicad_sch"]);
+
+    // Sheets that contain themselves are left out, so they do not count, however many there are.
+    let files = [
+        (
+            "demo.kicad_sch",
+            schematic(1, &(sheets("demo.kicad_sch", 20) + &sheets("a.kicad_sch", 1))),
+        ),
+        ("a.kicad_sch", schematic(2, &(sheets("demo.kicad_sch", 20) + &sheets("a.kicad_sch", 20)))),
+    ];
+    let project = supply(limits, &files).finish().unwrap();
+    assert_eq!(project.hierarchy.len(), 2);
 }

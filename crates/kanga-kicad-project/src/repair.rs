@@ -39,16 +39,26 @@ impl Project {
     ///
     /// The hierarchy is then rebuilt.
     pub fn repair(&mut self) {
+        // More than fits in memory, so it cannot fail.
+        let _ = self.repair_within(u64::MAX);
+    }
+
+    /// Does what [`repair`](Self::repair) does, but stops if what it copies to the uses of sheets
+    /// is more than `max_bytes`. This leaves out what a sheet had for each of its uses before.
+    pub(crate) fn repair_within(&mut self, max_bytes: u64) -> Result<(), OverBudget> {
+        let mut budget = Budget(max_bytes);
+
         for schematic in self.schematics.values_mut() {
             schematic.make_uuids_unique();
         }
 
-        self.migrate_legacy_instances();
+        self.migrate_legacy_instances(&mut budget)?;
         self.rebuild_hierarchy();
-        self.add_missing_symbol_instances();
+        self.add_missing_symbol_instances(&mut budget)?;
         self.prune_project_instances();
-        self.repair_page_numbers();
+        self.repair_page_numbers(&mut budget)?;
         self.rebuild_hierarchy();
+        Ok(())
     }
 
     /// `SCH_SHEET_LIST::UpdateSymbolInstanceData` and `UpdateSheetInstanceData`, for each
@@ -57,7 +67,7 @@ impl Project {
     /// KiCad migrates only the first top-level sheet's lists, and matches them by the file's
     /// UUID rather than the sheet's, so a later root's, or one the project file gives another
     /// UUID, would lose its references, units, and page numbers.
-    fn migrate_legacy_instances(&mut self) {
+    fn migrate_legacy_instances(&mut self, budget: &mut Budget) -> Result<(), OverBudget> {
         let recorded = self.file.top_level_sheets();
         let roots: Vec<(String, Uuid)> = (0..self.top_level.len())
             .filter_map(|i| self.top_level_sheet(i, &recorded))
@@ -123,7 +133,7 @@ impl Project {
         }
 
         if legacy_symbols.is_empty() && legacy_pages.is_empty() {
-            return;
+            return Ok(());
         }
 
         self.rebuild_hierarchy();
@@ -138,28 +148,47 @@ impl Project {
                 });
 
                 for symbol in symbols {
-                    add_legacy_instances(symbol, &paths, &legacy_symbols, &self.name);
+                    add_legacy_instances(symbol, &paths, &legacy_symbols, &self.name, budget)?;
                 }
             }
         }
 
-        for sheet_path in &hierarchy {
-            if let Some(page) = legacy_pages.get(&sheet_path.path) {
-                self.set_page(sheet_path, page.clone());
-            }
+        // Top-level sheets with the same file share its page: how many there are, and how long the
+        // longest page is that was spent for them.
+        let mut root_files: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
+
+        for root in hierarchy.iter().filter(|path| path.path.0.len() == 1) {
+            root_files.entry(&root.file).or_default().0 += 1;
         }
+
+        for sheet_path in &hierarchy {
+            let Some(page) = legacy_pages.get(&sheet_path.path) else { continue };
+
+            if sheet_path.path.0.len() > 1 {
+                budget.spend(page.len())?;
+            } else if let Some((uses, longest)) = root_files.get_mut(sheet_path.file.as_str()) {
+                budget.spend(page.len().saturating_sub(*longest).saturating_mul(*uses))?;
+                *longest = page.len().max(*longest);
+            }
+
+            self.set_page(sheet_path, page.clone(), budget)?;
+        }
+
+        Ok(())
     }
 
     /// `SCH_SHEET_LIST::CheckForMissingSymbolInstances`.
-    fn add_missing_symbol_instances(&mut self) {
+    fn add_missing_symbol_instances(&mut self, budget: &mut Budget) -> Result<(), OverBudget> {
         for (file, paths) in paths_by_file(&self.hierarchy) {
             let Some(schematic) = self.schematics.get_mut(file) else { continue };
 
             for item in &mut schematic.items {
                 let Item::Symbol(symbol) = item else { continue };
-                add_missing_instances(symbol, &paths, &self.name);
+                add_missing_instances(symbol, &paths, &self.name, budget)?;
             }
         }
+
+        Ok(())
     }
 
     /// `SCH_SCREEN::PruneOrphanedSymbolInstances` and `PruneOrphanedSheetInstances`.
@@ -191,7 +220,7 @@ impl Project {
     /// Top-level sheets using the same file keep their page in that file, so they share one
     /// page number: only the first in page order is numbered. (KiCad numbers each, but writes
     /// the file once, so the numbers change each time the project is opened and saved.)
-    fn repair_page_numbers(&mut self) {
+    fn repair_page_numbers(&mut self, budget: &mut Budget) -> Result<(), OverBudget> {
         let mut root_files = BTreeSet::new();
         let hierarchy: Vec<SheetPath> = self
             .hierarchy
@@ -202,10 +231,10 @@ impl Project {
 
         if hierarchy.iter().all(|path| path.page.is_empty()) {
             for (i, path) in hierarchy.iter().enumerate() {
-                self.set_page(path, (i + 1).to_string());
+                self.set_page(path, (i + 1).to_string(), budget)?;
             }
 
-            return;
+            return Ok(());
         }
 
         let reserved: BTreeSet<&str> =
@@ -226,19 +255,26 @@ impl Project {
 
             let page = next.to_string();
             assigned.insert(page.clone());
-            self.set_page(path, page);
+            self.set_page(path, page, budget)?;
             next += 1;
         }
+
+        Ok(())
     }
 
     /// Sets the page number of a use of a sheet (`SCH_SHEET_PATH::SetPageNumber`): on a
     /// top-level sheet, in its schematic's `sheet_instances`; otherwise on the sheet in the
     /// parent schematic, adding an instance for the parent's path if there is none.
-    fn set_page(&mut self, sheet_path: &SheetPath, page: String) {
-        let Some((&uuid, parent)) = sheet_path.path.0.split_last() else { return };
+    fn set_page(
+        &mut self,
+        sheet_path: &SheetPath,
+        page: String,
+        budget: &mut Budget,
+    ) -> Result<(), OverBudget> {
+        let Some((&uuid, parent)) = sheet_path.path.0.split_last() else { return Ok(()) };
 
         if parent.is_empty() {
-            let Some(schematic) = self.schematics.get_mut(&sheet_path.file) else { return };
+            let Some(schematic) = self.schematics.get_mut(&sheet_path.file) else { return Ok(()) };
             let instances = schematic.sheet_instances.get_or_insert_with(Vec::new);
 
             match instances.iter_mut().find(|instance| instance.path.is_empty()) {
@@ -246,32 +282,51 @@ impl Project {
                 None => instances.push(PageInstance { path: InstancePath::default(), page }),
             }
 
-            return;
+            return Ok(());
         }
 
         let parent = InstancePath(parent.to_vec());
         let Some(parent_file) =
             self.hierarchy.iter().find(|p| p.path == parent).map(|p| p.file.clone())
         else {
-            return;
+            return Ok(());
         };
-        let Some(schematic) = self.schematics.get_mut(&parent_file) else { return };
+        let Some(schematic) = self.schematics.get_mut(&parent_file) else { return Ok(()) };
         let Some(sheet) = schematic.items.iter_mut().find_map(|item| match item {
             Item::Sheet(sheet) if sheet.uuid == uuid => Some(sheet),
             _ => None,
         }) else {
-            return;
+            return Ok(());
         };
 
         let mut instances = sheet.instances.iter_mut().flat_map(|p| &mut p.paths);
 
         match instances.find(|i| strip_virtual_root(&i.path) == parent.0) {
             Some(instance) => instance.page = page,
-            None => sheet.instances.push(ProjectInstances {
-                name: self.name.clone(),
-                paths: vec![SheetInstance { path: parent, page, variants: BTreeMap::new() }],
-            }),
+            None => {
+                budget.spend(size_of_val(parent.0.as_slice()) + self.name.len())?;
+                sheet.instances.push(ProjectInstances {
+                    name: self.name.clone(),
+                    paths: vec![SheetInstance { path: parent, page, variants: BTreeMap::new() }],
+                });
+            }
         }
+
+        Ok(())
+    }
+}
+
+/// How many bytes can still be copied to uses of sheets.
+struct Budget(u64);
+
+/// More would be copied than allowed.
+#[derive(Debug)]
+pub(crate) struct OverBudget;
+
+impl Budget {
+    fn spend(&mut self, bytes: usize) -> Result<(), OverBudget> {
+        self.0 = self.0.checked_sub(bytes as u64).ok_or(OverBudget)?;
+        Ok(())
     }
 }
 
@@ -292,25 +347,40 @@ fn add_legacy_instances(
     paths: &[&InstancePath],
     legacy: &BTreeMap<InstancePath, LegacySymbolInstance>,
     name: &str,
-) {
-    let mut added = None;
+    budget: &mut Budget,
+) -> Result<(), OverBudget> {
+    let entries: Vec<(&InstancePath, &LegacySymbolInstance)> = paths
+        .iter()
+        .filter_map(|&path| {
+            let mut key = path.clone();
+            key.0.push(symbol.uuid);
+            Some((path, legacy.get(&key)?))
+        })
+        .collect();
 
-    for &path in paths {
-        let mut key = path.clone();
-        key.0.push(symbol.uuid);
-        let Some(entry) = legacy.get(&key) else { continue };
+    if entries.is_empty() {
+        return Ok(());
+    }
 
+    // These are in the root's file so far, but every use of the symbol will have them.
+    let longest = |text: fn(&LegacySymbolInstance) -> Option<&String>| {
+        entries.iter().filter_map(|(_, entry)| text(entry)).map(String::len).max().unwrap_or(0)
+    };
+    let bytes = longest(|entry| Some(&entry.reference))
+        + longest(|entry| entry.value.as_ref())
+        + longest(|entry| entry.footprint.as_ref());
+    budget.spend(bytes.saturating_mul(paths.len()))?;
+
+    let mut added = AddedInstances::new(&symbol.instances);
+
+    for (path, entry) in entries {
         let instance = SymbolInstance {
             path: path.clone(),
             reference: entry.reference.clone(),
             unit: entry.unit,
             variants: BTreeMap::new(),
         };
-        added.get_or_insert_with(|| AddedInstances::new(&symbol.instances)).add(
-            &mut symbol.instances,
-            instance,
-            name,
-        );
+        added.add(&mut symbol.instances, instance, name, budget)?;
 
         let fields = [
             ("Reference", Some(&entry.reference)),
@@ -326,10 +396,17 @@ fn add_legacy_instances(
             }
         }
     }
+
+    Ok(())
 }
 
 /// Gives `symbol` an instance for each use of its sheet at `paths` that it has none for.
-fn add_missing_instances(symbol: &mut PlacedSymbol, paths: &[&InstancePath], name: &str) {
+fn add_missing_instances(
+    symbol: &mut PlacedSymbol,
+    paths: &[&InstancePath],
+    name: &str,
+    budget: &mut Budget,
+) -> Result<(), OverBudget> {
     let instances = symbol.instances.iter().flat_map(|project| &project.paths);
     let mut present: BTreeSet<Vec<Uuid>> =
         instances.map(|instance| strip_virtual_root(&instance.path).to_vec()).collect();
@@ -356,8 +433,10 @@ fn add_missing_instances(symbol: &mut PlacedSymbol, paths: &[&InstancePath], nam
 
         instance.path = path.clone();
         present.insert(strip_virtual_root(path).to_vec());
-        added.add(&mut symbol.instances, instance, name);
+        added.add(&mut symbol.instances, instance, name, budget)?;
     }
+
+    Ok(())
 }
 
 /// Adds instances to a symbol (`SCH_SYMBOL::AddHierarchicalReference`). It keeps track of their
@@ -372,14 +451,17 @@ impl AddedInstances {
     }
 
     /// Adds `instance` under project `name`, replacing any instance with the same path, and drops
-    /// projects without instances.
+    /// projects without instances. Its path and name are spent, but its texts have to be before.
     fn add(
         &mut self,
         projects: &mut Vec<ProjectInstances<SymbolInstance>>,
         instance: SymbolInstance,
         name: &str,
-    ) {
-        if !self.0.insert(instance.path.clone()) {
+        budget: &mut Budget,
+    ) -> Result<(), OverBudget> {
+        if self.0.insert(instance.path.clone()) {
+            budget.spend(size_of_val(instance.path.0.as_slice()))?;
+        } else {
             prune(projects, |_, existing| existing.path != instance.path);
         }
 
@@ -387,16 +469,20 @@ impl AddedInstances {
 
         match projects.last_mut() {
             Some(last) if last.name == name => last.paths.push(instance),
-            _ => projects.push(ProjectInstances { name: name.to_owned(), paths: vec![instance] }),
+            _ => {
+                budget.spend(name.len())?;
+                projects.push(ProjectInstances { name: name.to_owned(), paths: vec![instance] });
+            }
         }
+
+        Ok(())
     }
 }
 
 /// Keeps the instances for which `keep(project name, instance)` holds, and drops emptied projects.
 fn prune<T>(projects: &mut Vec<ProjectInstances<T>>, keep: impl Fn(&str, &T) -> bool) {
-    for project in projects.iter_mut() {
-        let name = project.name.clone();
-        project.paths.retain(|instance| keep(&name, instance));
+    for ProjectInstances { name, paths } in projects.iter_mut() {
+        paths.retain(|instance| keep(name, instance));
     }
 
     projects.retain(|project| !project.paths.is_empty());

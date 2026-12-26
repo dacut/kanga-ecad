@@ -69,6 +69,8 @@ pub struct DesignLimits {
     /// and each use as at least [`MIN_USE_BYTES`](Self::MIN_USE_BYTES) plus the lengths of the
     /// file's path and of that of the schematic with the sheet. Text variables that make a path
     /// longer than 32 KiB, which no system allows, are too much as well.
+    ///
+    /// What [`Project::repair`] copies to the uses of sheets has to fit in what is left.
     pub bytes: u64,
 
     /// The most sheets, counting each as often as it is used. Finding what belongs to one takes
