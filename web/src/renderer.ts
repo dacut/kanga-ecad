@@ -291,8 +291,11 @@ export class Renderer {
           Math.max(1, Math.floor(side * factor)),
         ) as [number, number];
         const large = bitmap;
-        bitmap = await createImageBitmap(large, { resizeWidth, resizeHeight });
-        large.close();
+        try {
+          bitmap = await createImageBitmap(large, { resizeWidth, resizeHeight });
+        } finally {
+          large.close();
+        }
       }
     } catch {
       // The rest of the drawing is still of use.

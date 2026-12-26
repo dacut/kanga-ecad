@@ -2,14 +2,15 @@
 
 The page that `kanga-server` serves: a list of projects, and a viewer that follows their changes.
 
-| File                                | What it does                                                            |
-| ----------------------------------- | ----------------------------------------------------------------------- |
-| `src/app.ts`                        | The page                                                                |
-| `src/viewer.ts`                     | Shows a drawing in an element of any page, to look around in            |
-| `src/client.ts`                     | Follows a project on the server, and connects again when that is needed |
-| `src/protocol.ts`                   | What the server sends, as `crates/kanga-protocol` has it                |
-| `src/scene.ts`                      | Drawings and their transfer format, as `crates/kanga-scene` has them    |
-| `src/drawing.ts`, `src/renderer.ts` | Draws with WebGL2                                                       |
+| File                           | What it does                                                            |
+| ------------------------------ | ----------------------------------------------------------------------- |
+| `src/app.ts`                   | The page                                                                |
+| `src/viewer.ts`                | Shows a drawing in an element of any page, to look around in            |
+| `src/client.ts`                | Follows a project on the server, and connects again when that is needed |
+| `src/protocol.ts`              | What the server sends, as `crates/kanga-protocol` has it                |
+| `src/scene.ts`                 | Drawings and their transfer format, as `crates/kanga-scene` has them    |
+| `src/drawing.ts`, `src/arc.ts` | Turns drawings into lines and triangles                                 |
+| `src/renderer.ts`              | Draws those with WebGL2                                                 |
 
 What a design means is up to the server. This only draws what it gets.
 

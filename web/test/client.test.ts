@@ -262,6 +262,46 @@ test("a sheet that is gone does not come back from an older answer", async (cont
   assert.equal(seen.sheets.at(-1)?.[1]?.images.length, 2);
 });
 
+test("a sheet is loaded once more if there was a reason to while it was loaded", async (context) => {
+  const server = new FakeServer();
+  const { client, seen } = start(context, server);
+  await settle();
+  server.socket.open();
+  // The first request fails, and the sheet is back by the second.
+  const { fetch } = server;
+  let failures = 1;
+  server.fetch = async (path) => {
+    const response = await fetch.call(server, path);
+    if (!path.startsWith("/api/scene") || failures-- <= 0) return response;
+    return Response.json({ error: "gone" }, { status: 404 });
+  };
+  client.follow("b");
+  server.socket.announce(1);
+  await settle();
+  assert.deepEqual(seen.problems, []);
+  assert.deepEqual(server.socket.sent.at(-1), watch("b", 1));
+
+  // Without a reason, or if it fails again, that is what the user is told.
+  server.sceneError = "busy";
+  server.socket.tell({ type: "reload", sheet: "b" });
+  await settle();
+  assert.deepEqual(seen.problems, ["busy"]);
+  const before = server.scenes();
+  server.socket.tell({ type: "reload", sheet: "b" });
+  client.retry();
+  client.retry();
+  await settle();
+  assert.equal(server.scenes(), before + 2);
+  assert.deepEqual(seen.problems, ["busy", "busy"]);
+
+  // To ask for the same sheet again is a reason as well.
+  server.sceneError = null;
+  client.follow("b");
+  await settle();
+  assert.equal(server.scenes(), before + 3);
+  assert.equal(seen.sheets.at(-1)?.[0], "b");
+});
+
 test("a project is only requested if it changed", async (context) => {
   const server = new FakeServer();
   const { seen } = start(context, server);

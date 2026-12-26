@@ -1,6 +1,7 @@
 /** Turns scenes into what the graphics hardware draws. */
 
 import earcut from "earcut";
+import { Arc, lineCount } from "./arc.ts";
 import type { Color, Geometry, Paint, Points, Scene, Stroke } from "./scene.ts";
 
 /**
@@ -9,7 +10,7 @@ import type { Color, Geometry, Paint, Points, Scene, Stroke } from "./scene.ts";
  * color, as four bytes.
  *
  * Circles and arcs can reach beyond what the coordinates in a scene can be, so those here have 36
- * bits: first the lowest 32 bits of each, and then the other four bits of all, in a 32-bit integer
+ * bits, which is enough for all circles and for what is drawn of arcs (see `arc.ts`): first the lowest 32 bits of each, and then the other four bits of all, in a 32-bit integer
  * with those of the first coordinate lowest.
  *
  * With one kind of primitive for everything, a whole layer is drawn at once and in order.
@@ -154,7 +155,7 @@ class Builder {
       case "polyline":
         return this.fill(geometry.points, color);
       case "arc":
-        return this.fill(arcLine(geometry.points, this.tolerance, this.maxArcLines), color);
+        return this.fill(this.arcLines(geometry.points).flat(), color);
       case "circle": {
         // A line without length and with round ends.
         const [x, y] = geometry.center as [number, number];
@@ -175,18 +176,23 @@ class Builder {
         for (const line of geometry.lines) this.stroke(line, stroke, color);
         return;
       case "arc":
-        return this.stroke(
-          arcLine(geometry.points, this.tolerance, this.maxArcLines),
-          stroke,
-          color,
-        );
+        for (const line of this.arcLines(geometry.points)) this.stroke(line, stroke, color);
+        return;
       case "circle": {
         const [x, y] = geometry.center as [number, number];
-        const { tolerance, maxArcLines } = this;
-        const circle = arcPoints(x, y, geometry.radius, 0, 2 * Math.PI, tolerance, maxArcLines);
-        return this.stroke(circle, stroke, color);
+        const { radius } = geometry;
+        const count = lineCount(2 * Math.PI, 2 * radius, this.tolerance, this.maxArcLines);
+        const circle = Array.from({ length: count + 1 }, (_, index) => {
+          const angle = (2 * Math.PI * index) / count;
+          return [x + radius * Math.cos(angle), y + radius * Math.sin(angle)];
+        });
+        return this.stroke(circle.flat(), stroke, color);
       }
     }
+  }
+
+  private arcLines(points: Points): Points[] {
+    return Arc.through(points)?.lines(this.tolerance, this.maxArcLines) ?? [points];
   }
 
   fill(points: Points, color: Color) {
@@ -251,74 +257,6 @@ type Pen = Pick<Stroke, "width" | "dashes"> & { readonly period: number };
 
 function total(lengths: readonly number[]): number {
   return lengths.reduce((sum, length) => sum + length, 0);
-}
-
-/** The circle that an arc is part of. Angles are in radians, clockwise from the right. */
-export interface ArcCircle {
-  readonly x: number;
-  readonly y: number;
-  readonly radius: number;
-  readonly from: number;
-  /** How far it turns: less than zero if that is counterclockwise. */
-  readonly sweep: number;
-}
-
-/** The circle of an arc through three points, or `null` if they are on one line. */
-export function arcCircle(points: Points): ArcCircle | null {
-  const [startX, startY, midX, midY, endX, endY] = points as [
-    number,
-    number,
-    number,
-    number,
-    number,
-    number,
-  ];
-  // Measured from the start, so that the numbers stay small.
-  const [ax, ay, bx, by] = [midX - startX, midY - startY, endX - startX, endY - startY];
-  const turn = ax * by - ay * bx;
-  if (turn === 0) return null;
-
-  const [a, b] = [ax * ax + ay * ay, bx * bx + by * by];
-  const x = (by * a - ay * b) / (2 * turn);
-  const y = (ax * b - bx * a) / (2 * turn);
-  const from = Math.atan2(-y, -x);
-  let sweep = Math.atan2(by - y, bx - x) - from;
-  // It turns the way that its points do.
-  if (turn > 0 && sweep <= 0) sweep += 2 * Math.PI;
-  if (turn < 0 && sweep >= 0) sweep -= 2 * Math.PI;
-  return { x: startX + x, y: startY + y, radius: Math.hypot(x, y), from, sweep };
-}
-
-/** An arc through three points as connected lines. */
-export function arcLine(points: Points, tolerance: number, maxLines = MAX_ARC_LINES): Points {
-  const circle = arcCircle(points);
-  if (!circle) return points;
-  const { x, y, radius, from, sweep } = circle;
-  const line = arcPoints(x, y, radius, from, sweep, tolerance, maxLines);
-  // The ends are known better than that.
-  line.splice(0, 2, points[0]!, points[1]!);
-  line.splice(-2, 2, points[4]!, points[5]!);
-  return line;
-}
-
-function arcPoints(
-  x: number,
-  y: number,
-  radius: number,
-  from: number,
-  sweep: number,
-  tolerance: number,
-  maxLines: number,
-): number[] {
-  // How far each line can turn before its middle is too far from the arc.
-  const step = 2 * Math.acos(Math.max(0, 1 - tolerance / radius));
-  const count = Math.min(maxLines, Math.max(1, Math.ceil(Math.abs(sweep) / step) || 1));
-  const points: number[] = [];
-  for (let index = 0; index <= count; index++) {
-    const angle = from + (sweep * index) / count;
-    points.push(x + radius * Math.cos(angle), y + radius * Math.sin(angle));
-  }
-  return points;
 }
 
 /** The dashes of a line, each as connected lines, or `null` if it is drawn solid. */

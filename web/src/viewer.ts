@@ -1,7 +1,7 @@
 /** Shows a drawing in an element of a page, to look around in. */
 
+import { Arc } from "./arc.ts";
 import { Camera, type Rectangle } from "./camera.ts";
-import { arcCircle } from "./drawing.ts";
 import { Renderer, type Theme } from "./renderer.ts";
 import type { Geometry, Points, Scene } from "./scene.ts";
 
@@ -77,6 +77,7 @@ export class Viewer {
     // Preparing a large drawing takes time.
     if (isSame(sheet, this.sheet)) return;
     this.sheet = sheet;
+    if (sheet) this.camera.area = sheetArea(sheet);
     this.renderer.setScene(sheet?.scene ?? null, sheet?.size ?? null);
     this.redraw();
   }
@@ -91,7 +92,7 @@ export class Viewer {
   fit() {
     const { camera, sheet } = this;
     this.isFitted = true;
-    if (sheet) camera.fit(sheetArea(sheet), sheet.scene.unitsPerMm);
+    if (sheet) camera.fit(sheet.scene.unitsPerMm);
     this.redraw();
   }
 
@@ -237,18 +238,8 @@ function outline(geometry: Geometry & { type: "polyline" | "arc" | "image" }): P
       return [...corners, ...fourth];
     }
     case "arc": {
-      const circle = arcCircle(geometry.points);
-      if (!circle) return geometry.points;
-      const { x, y, radius, from, sweep } = circle;
-      // Besides its ends, it can only reach farthest at the sides, the top, and the bottom of the
-      // circle.
-      const points = [...geometry.points];
-      const [first, last] = [Math.min(from, from + sweep), Math.max(from, from + sweep)];
-      const quarter = Math.PI / 2;
-      for (let turn = Math.ceil(first / quarter); turn * quarter <= last; turn++) {
-        points.push(x + radius * Math.cos(turn * quarter), y + radius * Math.sin(turn * quarter));
-      }
-      return points;
+      // Besides its ends, it can only reach farthest at the sides of its circle.
+      return [...geometry.points, ...(Arc.through(geometry.points)?.sides() ?? [])];
     }
   }
 }

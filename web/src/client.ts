@@ -122,6 +122,8 @@ export class ProjectClient {
   /** Counts requests for sheets, as only the answer to the last one is of interest. */
   private request = 0;
   private isLoading = false;
+  /** Whether to load the sheet once more if that fails. */
+  private triesAgain = false;
 
   constructor(path: string, events: ProjectEvents, network = BROWSER) {
     this.path = path;
@@ -131,9 +133,9 @@ export class ProjectClient {
     void this.connect();
   }
 
-  /** Shows a sheet, and follows it instead of the one before. */
+  /** Shows a sheet, and follows it instead of the one before. If it failed to load, tries again. */
   follow(id: string) {
-    if (id === this.current) return;
+    if (id === this.current) return this.retry();
     if (this.current !== null) this.send({ type: "unwatch", sheet: this.current });
     this.current = id;
     this.request++;
@@ -151,7 +153,10 @@ export class ProjectClient {
   /** Tries again to load the sheet that was asked for, if it is not there yet. */
   retry() {
     const { current } = this;
-    if (current !== null && !this.sheets.has(current) && !this.isLoading) void this.load(current);
+    if (current === null || this.sheets.has(current)) return;
+    // The answer that is on its way may be from before whatever is the reason to try again.
+    if (this.isLoading) this.triesAgain = true;
+    else void this.load(current);
   }
 
   close() {
@@ -309,6 +314,7 @@ export class ProjectClient {
   private async load(id: string) {
     const number = ++this.request;
     this.isLoading = true;
+    this.triesAgain = false;
     const isOutdated = () => number !== this.request;
     try {
       const parameters = { project: this.path, sheet: id };
@@ -322,7 +328,9 @@ export class ProjectClient {
       this.watch();
     } catch (error) {
       // After the connection was lost, this is tried again once there is another.
-      if (!isOutdated()) this.events.sheetProblem(id, messageOf(error));
+      if (isOutdated()) return;
+      if (this.triesAgain) void this.load(id);
+      else this.events.sheetProblem(id, messageOf(error));
     } finally {
       if (!isOutdated()) this.isLoading = false;
     }

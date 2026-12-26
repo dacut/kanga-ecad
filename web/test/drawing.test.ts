@@ -4,7 +4,6 @@ import {
   type Drawing,
   PRIMITIVE_BYTES,
   type PageStyle,
-  arcLine,
   buildDrawing,
   dashedLines,
 } from "../src/drawing.ts";
@@ -141,29 +140,6 @@ test("large drawings have less detail", () => {
   assert.equal(count(1), circle + 1 + 16);
 });
 
-test("arcs go through their points", () => {
-  const isOn = (line: readonly number[], x: number, y: number) =>
-    line.some((_, at) => at % 2 === 0 && Math.hypot(line[at]! - x, line[at + 1]! - y) < 30);
-  for (const [points, sideX, sideY] of [
-    [[1000, 0, 707, 707, 0, 1000], 924, 383],
-    [[1000, 0, -707, -707, 0, 1000], 0, -1000],
-    [[0, 1000, 707, 707, 1000, 0], 924, 383],
-    [[1000, 0, -707, 707, 0, -1000], 0, 1000],
-  ] as const) {
-    const line = arcLine(points, 0.1);
-    assert.deepEqual(
-      [...line.slice(0, 2), ...line.slice(-2)],
-      [...points.slice(0, 2), ...points.slice(-2)],
-    );
-    assert.ok(isOn(line, points[2], points[3]), `${points}`);
-    assert.ok(isOn(line, sideX, sideY), `${points}`);
-    for (let at = 0; at < line.length; at += 2) {
-      assert.ok(Math.abs(Math.hypot(line[at]!, line[at + 1]!) - 1000) < 1);
-    }
-  }
-  assert.deepEqual(arcLine([0, 0, 1, 1, 2, 2], 1), [0, 0, 1, 1, 2, 2]);
-});
-
 test("circles can reach beyond the coordinates of a scene", () => {
   const [min, max] = [-(2 ** 31), 2 ** 31 - 1];
   for (const [x, y, radius] of [
@@ -180,6 +156,17 @@ test("circles can reach beyond the coordinates of a scene", () => {
         assert.ok(Math.abs(distance - radius) < 2, `${points}`);
       }
     }
+  }
+});
+
+test("very large arcs are only drawn near their ends", () => {
+  const arc = shape({ type: "arc", points: [0, 0, 2_000_000, 1, 1_000_000, 0] }, { stroke: solid });
+  const primitives = read(buildDrawing(scene([arc]), NO_PAGE));
+  assert.deepEqual(primitives[0]?.points.slice(0, 2), [0, 0]);
+  assert.deepEqual(primitives.at(-1)?.points.slice(-2), [1_000_000, 0]);
+  // The circle is almost straight here, so only what is far away can leave the line.
+  for (const { points } of primitives) {
+    assert.ok(Math.abs(points[1]!) <= Math.abs(points[0]!) / 50, `${points}`);
   }
 });
 
