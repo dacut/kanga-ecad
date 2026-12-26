@@ -65,6 +65,23 @@ test("lines and points", () => {
   assert.deepEqual(drawing.layers, [[{ type: "primitives", start: 0, count: 3 }], []]);
 });
 
+test("points are drawn once", () => {
+  const dot = { points: [5, 6, 5, 6, 5, 6], radius: 5, color: GREEN };
+  const draw = (geometry: Geometry, properties: Partial<Shape>) =>
+    read(buildDrawing(scene([shape(geometry, properties)]), NO_PAGE));
+  const circle = { type: "circle", center: [5, 6], radius: 0 } as const;
+  assert.deepEqual(draw(circle, { stroke: solid }), [dot]);
+  assert.deepEqual(draw(circle, { fill: null }), []);
+  const same = { type: "polyline", points: [5, 6, 5, 6, 5, 6], closed: true } as const;
+  assert.deepEqual(draw(same, { stroke: solid }), [dot]);
+  assert.deepEqual(draw({ ...same, points: [] }, { stroke: solid }), []);
+  // A dash without a length is one as well, but a point in a line is not.
+  const dotted = { ...solid, dashes: [0, 10] };
+  const line = { type: "polyline", points: [5, 6, 5, 6, 10, 6], closed: false } as const;
+  assert.deepEqual(draw(line, { stroke: dotted }), [dot]);
+  assert.equal(draw(line, { stroke: solid }).length, 1);
+});
+
 test("fills are below their outlines", () => {
   const geometry = { type: "polyline", points: square, closed: true } as const;
   const primitives = read(

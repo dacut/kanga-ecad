@@ -157,6 +157,7 @@ class Builder {
       case "arc":
         return this.fill(this.arcLines(geometry.points).flat(), color);
       case "circle": {
+        if (geometry.radius === 0) return;
         // A line without length and with round ends.
         const [x, y] = geometry.center as [number, number];
         return this.line(x, y, x, y, geometry.radius, color);
@@ -208,15 +209,18 @@ class Builder {
 
   stroke(points: Points, { width, dashes, period }: Pen, color: Color) {
     const radius = width / 2;
-    if (points.length === 2) {
-      this.line(points[0]!, points[1]!, points[0]!, points[1]!, radius, color);
-    }
     const isDashed = width > 0 && this.isDetailed;
     const lines = (isDashed ? dashedLines(points, dashes, period) : null) ?? [points];
     for (const line of lines) {
+      let isPoint = line.length > 0;
       for (let at = 0; at + 3 < line.length; at += 2) {
-        this.line(line[at]!, line[at + 1]!, line[at + 2]!, line[at + 3]!, radius, color);
+        const [x1, y1, x2, y2] = [line[at]!, line[at + 1]!, line[at + 2]!, line[at + 3]!];
+        // The ends of the others cover this, and what is partly transparent would be darker.
+        if (x1 === x2 && y1 === y2) continue;
+        isPoint = false;
+        this.line(x1, y1, x2, y2, radius, color);
       }
+      if (isPoint) this.line(line[0]!, line[1]!, line[0]!, line[1]!, radius, color);
     }
   }
 
