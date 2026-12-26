@@ -646,15 +646,6 @@ fn unit_pins(lib: &Symbol) -> Vec<UnitPins> {
 
     (1..=count)
         .map(|unit| {
-            // KiCad keeps one name per unit, so a later body style's name replaces an earlier one's.
-            let name = lib
-                .units
-                .iter()
-                .rev()
-                .filter(|u| u.unit == unit)
-                .find_map(|u| u.display_name.clone())
-                .unwrap_or_else(|| letter_sub_reference(unit));
-
             let mut pins: Vec<(i64, i64, &str)> = lib
                 .units
                 .iter()
@@ -671,27 +662,9 @@ fn unit_pins(lib: &Symbol) -> Vec<UnitPins> {
                 .map(|(_, _, number)| number.to_owned())
                 .collect();
 
-            UnitPins { name, pins }
+            UnitPins { name: lib.unit_name(unit), pins }
         })
         .collect()
-}
-
-/// A unit's letters (KiCad's `LetterSubReference` from `A`): `A` … `Z`, then `AA`, `AB`, ….
-fn letter_sub_reference(unit: u32) -> String {
-    let mut unit = unit.max(1);
-    let mut letters = Vec::new();
-
-    loop {
-        let index = (unit - 1) % 26;
-        letters.push(char::from(b'A' + u8::try_from(index).unwrap_or(0)));
-        unit = (unit - index) / 26;
-
-        if unit == 0 {
-            break;
-        }
-    }
-
-    letters.iter().rev().collect()
 }
 
 /// A library part, as listed (KiCad's `makeLibParts`).

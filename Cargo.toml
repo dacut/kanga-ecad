@@ -30,6 +30,7 @@ kanga-kicad-connectivity = { path = "crates/kanga-kicad-connectivity", version =
 kanga-kicad-netlist = { path = "crates/kanga-kicad-netlist", version = "0.1.0" }
 kanga-stroke-font = { path = "crates/kanga-stroke-font", version = "0.1.0" }
 kanga-scene = { path = "crates/kanga-scene", version = "0.1.0" }
+kanga-kicad-scene-symbol = { path = "crates/kanga-kicad-scene-symbol", version = "0.1.0" }
 kanga-scene-svg = { path = "crates/kanga-scene-svg", version = "0.1.0" }
 
 # Third-party crates.

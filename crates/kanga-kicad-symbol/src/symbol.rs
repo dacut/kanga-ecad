@@ -273,6 +273,28 @@ impl Symbol {
     pub fn unit_count(&self) -> u32 {
         self.units.iter().map(|u| u.unit).max().unwrap_or(0).max(1)
     }
+
+    /// The name of a unit, which follows the reference in `U1A`: its display name if it has one,
+    /// and otherwise its letters: `A` to `Z`, then `AA`, `AB`, and so on.
+    pub fn unit_name(&self, unit: u32) -> String {
+        // KiCad keeps one name per unit, so a later body style's name replaces an earlier one's.
+        let mut units = self.units.iter().rev().filter(|u| u.unit == unit);
+        units.find_map(|u| u.display_name.clone()).unwrap_or_else(|| unit_letters(unit))
+    }
+}
+
+/// A unit's letters (KiCad's `LetterSubReference` from `A`).
+fn unit_letters(unit: u32) -> String {
+    let mut unit = unit.max(1);
+    let mut letters = Vec::new();
+
+    while unit > 0 {
+        let index = (unit - 1) % 26;
+        letters.push(char::from(b'A' + index as u8));
+        unit = (unit - index) / 26;
+    }
+
+    letters.iter().rev().collect()
 }
 
 fn item_name(name: &str) -> &str {
