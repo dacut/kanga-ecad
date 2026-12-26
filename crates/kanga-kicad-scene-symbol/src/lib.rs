@@ -35,6 +35,7 @@
 //!
 //! - Text variables (`${VALUE}`) are drawn as they are written.
 //! - Text in outline fonts is drawn with KiCad's own font.
+//! - The numbers of stacked pins (`[1-3,5]`) are drawn as they are written, on one line.
 
 mod layer;
 mod pin;
@@ -43,13 +44,13 @@ mod text;
 use {
     crate::{
         layer::SHAPE_LAYERS,
-        pin::draw_pin,
-        text::{draw_field, draw_free_text, draw_text_box},
+        pin::{draw_pin, pin_ends, pin_lines},
+        text::{draw_field, draw_free_text, draw_text_box, placed_text_bounds},
     },
     kanga_kicad_common::{Point as KicadPoint, Property, SchCoord},
     kanga_kicad_scene_shape::{Canvas, FileShape},
     kanga_kicad_symbol::{DrawItem, Placement, Symbol},
-    kanga_scene::{Geometry, Item, ItemId, Point, Scene, Shape},
+    kanga_scene::{Bounds, Geometry, Item, ItemId, Point, Scene, Shape},
 };
 
 pub use {kanga_kicad_scene_shape::LineOptions, layer::SymbolLayer};
@@ -153,7 +154,7 @@ pub fn symbol_scene(
     parts.retain(|(_, shapes)| !shapes.is_empty());
     let items = parts
         .into_iter()
-        .map(|(id, shapes)| Item { id: id.into(), parent: None, shapes })
+        .map(|(id, shapes)| Item { id: id.into(), parent: None, faded: false, shapes })
         .collect();
 
     Scene {
@@ -189,6 +190,80 @@ pub fn placed_symbol(
         }
     }
     parts
+}
+
+/// The areas a unit of a symbol covers on a sheet, without its fields and the text of its pins.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SymbolBounds {
+    /// The body, which visible pins reach but are not part of.
+    pub body: Bounds,
+
+    /// The body and the pins.
+    pub with_pins: Bounds,
+}
+
+/// The size of the marks for pins that are not connected.
+const OPEN_PIN_RADIUS: SchCoord = SchCoord::from_mils(15);
+
+impl SymbolBounds {
+    /// The areas for one unit of a symbol in one body style, or `None` if there is nothing to see.
+    pub fn new(symbol: &Symbol, unit: u32, body_style: u32, placement: &Placement) -> Option<Self> {
+        let at = |[x, y]: [i64; 2]| Bounds { left: x, top: y, right: x, bottom: y };
+        let mut bounds: Option<Self> = None;
+        let mut add = |body: Bounds, with_pins: Bounds| {
+            let new = Self { body, with_pins };
+            bounds = Some(bounds.map_or(new, |old| Self {
+                body: old.body.union(new.body),
+                with_pins: old.with_pins.union(new.with_pins),
+            }));
+        };
+
+        // Lines only count with a width of their own.
+        let options = DrawOptions {
+            lines: LineOptions {
+                width: SchCoord(0),
+                min_width: SchCoord(0),
+                ..LineOptions::default()
+            },
+            text_width: SchCoord(0),
+            ..DrawOptions::default()
+        };
+
+        for part in &symbol.units {
+            if ![0, unit].contains(&part.unit) || ![0, body_style].contains(&part.body_style) {
+                continue;
+            }
+
+            for item in &part.items {
+                match item {
+                    DrawItem::Pin(pin) if pin.hidden => {}
+                    DrawItem::Pin(pin) => {
+                        let [end, root] = pin_ends(pin, placement).map(at);
+                        let lines = pin_lines(pin, placement, &options);
+                        let lines = lines.iter().filter_map(Shape::bounds).reduce(Bounds::union);
+                        let whole = lines.map_or(end, |lines| lines.union(end)).union(root);
+
+                        // Pins of definitions count as not connected, and so have a mark for that.
+                        add(root, whole.union(end.inflate(OPEN_PIN_RADIUS.to_i64())).inflate(1));
+                    }
+                    DrawItem::Text(text) if text.private || text.hidden => {}
+                    DrawItem::Text(text) => {
+                        let area = placed_text_bounds(text, placement);
+                        add(area, area);
+                    }
+                    item => {
+                        let shapes = draw_item(item, symbol, placement, &options);
+                        if let Some(area) =
+                            shapes.iter().filter_map(Shape::bounds).reduce(Bounds::union)
+                        {
+                            add(area, area);
+                        }
+                    }
+                }
+            }
+        }
+        bounds
+    }
 }
 
 fn draw_item(

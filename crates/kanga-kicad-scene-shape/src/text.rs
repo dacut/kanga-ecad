@@ -6,8 +6,8 @@ use {
         curve::Vector,
     },
     kanga_kicad_common::{Angle, HorizontalAlign, Margins, SchCoord, TextEffects, VerticalAlign},
-    kanga_scene::{Geometry, Paint},
-    kanga_stroke_font::{TextStyle, wrap_text},
+    kanga_scene::{Bounds, Geometry, Paint},
+    kanga_stroke_font::{TextStyle, text_box, wrap_text},
 };
 
 /// Draws text that is ready to show.
@@ -103,4 +103,16 @@ impl TextArea<'_> {
 /// Whether text at an angle reads up or down.
 pub fn is_vertical(angle: Angle) -> bool {
     angle.degrees().rem_euclid(180.0) == 90.0
+}
+
+/// The area text covers, as positions relative to where the text is, for text at an angle that is
+/// a multiple of 90 degrees.
+pub fn text_bounds(text: &str, style: &TextStyle, vertical: bool) -> Bounds {
+    let area = text_box(text, (0, 0), style);
+    let [left, top, right, bottom] = [area.left, area.top, area.right, area.bottom].map(i64::from);
+    if vertical {
+        Bounds { left: top, top: -right, right: bottom, bottom: -left }
+    } else {
+        Bounds { left, top, right, bottom }
+    }
 }

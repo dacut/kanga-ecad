@@ -5,6 +5,7 @@
 //! tests skip themselves where these are not available.
 
 use {
+    kanga_kicad_cli::kicad_cli,
     kanga_kicad_common::{Fill, FillType, SCHEMATIC_VERSION, SchCoord},
     kanga_kicad_scene_compare::{LayerLook, scene_drawing, svg_drawing},
     kanga_kicad_scene_symbol::{DrawOptions, SymbolLayer, symbol_scene},
@@ -20,17 +21,6 @@ use {
         thread,
     },
 };
-
-const DEFAULT_CLI: &str = "/Applications/KiCad/KiCad.app/Contents/MacOS/kicad-cli";
-
-fn kicad_cli() -> Option<PathBuf> {
-    let cli = env::var_os("KICAD_CLI").map_or_else(|| DEFAULT_CLI.into(), PathBuf::from);
-    if !cli.exists() {
-        eprintln!("skipped: {} does not exist", cli.display());
-        return None;
-    }
-    Some(cli)
-}
 
 /// The colors of KiCad's default theme for what is on each of our layers.
 fn kicad_look(layer: u32) -> LayerLook {
@@ -155,7 +145,7 @@ fn compare(
 
 #[test]
 fn kicad_libraries_match() {
-    let Some(cli) = kicad_cli() else { return };
+    let Some(cli) = kicad_cli(env!("CARGO_TARGET_TMPDIR")) else { return };
     let dir = env::var_os("KICAD_SYMBOL_DIR")
         .map_or_else(|| cli.with_file_name("../SharedSupport/symbols"), PathBuf::from);
     let Ok(entries) = fs::read_dir(&dir) else {
@@ -190,7 +180,7 @@ fn kicad_libraries_match() {
 
 /// Writes a library in which each of `bodies` is a symbol's content, and compares it.
 fn compare_symbols(name: &str, bodies: &[String], arguments: &[&str], options: &DrawOptions) {
-    let Some(cli) = kicad_cli() else { return };
+    let Some(cli) = kicad_cli(env!("CARGO_TARGET_TMPDIR")) else { return };
     let symbols: String = bodies
         .iter()
         .enumerate()

@@ -8,8 +8,8 @@
 //! - *Colors* are four bytes: red, green, blue, and opacity.
 //! - A *layer* is its name, in UTF-8, and its color.
 //! - An *image* is its media type, in UTF-8, and the bytes of the file, after their count.
-//! - An *item* is its ID, a byte that is 1 if it has a parent and 0 if not, the parent's ID if so,
-//!   and its shapes.
+//! - An *item* is its ID, a byte that is the sum of 1 if it has a parent and 2 if it is faded, the
+//!   parent's ID if it has one, and its shapes.
 //! - A *shape* is a byte of flags (below), its layer, what the flags say is there of the line
 //!   width, line color, dashes, and fill color, and its points. For [`Geometry::Lines`], that is a
 //!   list of lists of points; for a circle, the center and the radius; and for an image, its index,
@@ -168,7 +168,7 @@ fn color(out: &mut Vec<u8>, color: Color) {
 
 fn encode_item(out: &mut Vec<u8>, item: &Item) {
     out.extend(item.id.0);
-    out.push(item.parent.is_some().into());
+    out.push(u8::from(item.parent.is_some()) | u8::from(item.faded) << 1);
     if let Some(parent) = item.parent {
         out.extend(parent.0);
     }
@@ -333,11 +333,11 @@ fn decode_item(
     image_count: usize,
 ) -> Result<Item, DecodeError> {
     let id = ItemId(input.array()?);
-    let parent = match input.byte()? {
-        0 => None,
-        1 => Some(ItemId(input.array()?)),
-        _ => return Err(DecodeError::Invalid("unknown kind of item")),
-    };
+    let flags = input.byte()?;
+    if flags > 0b11 {
+        return Err(DecodeError::Invalid("unknown kind of item"));
+    }
+    let parent = if flags & 1 != 0 { Some(ItemId(input.array()?)) } else { None };
 
     let mut last = Point::default();
     let shapes = input.list(|input| {
@@ -353,7 +353,7 @@ fn decode_item(
         Ok(shape)
     })?;
 
-    Ok(Item { id, parent, shapes })
+    Ok(Item { id, parent, faded: flags & 2 != 0, shapes })
 }
 
 fn decode_shape(input: &mut Input<'_>, last: &mut Point) -> Result<Shape, DecodeError> {
@@ -427,6 +427,7 @@ mod tests {
                 Item {
                     id: ItemId([7; 16]),
                     parent: None,
+                    faded: false,
                     shapes: vec![
                         shape(
                             stroke(Paint::Layer, Vec::new()),
@@ -450,6 +451,7 @@ mod tests {
                 Item {
                     id: ItemId([8; 16]),
                     parent: Some(ItemId([7; 16])),
+                    faded: true,
                     shapes: vec![
                         shape(
                             None,
@@ -506,6 +508,7 @@ mod tests {
             items: vec![Item {
                 id: ItemId([9; 16]),
                 parent: None,
+                faded: false,
                 shapes: vec![Shape {
                     layer: 0,
                     stroke: Some(Stroke { width: 5, paint: Paint::Layer, dashes: vec![6, 7] }),

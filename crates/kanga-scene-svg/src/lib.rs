@@ -51,17 +51,25 @@ fn write_svg(out: &mut String, scene: &Scene, area: Bounds) -> fmt::Result {
     )?;
     writeln!(out, r#"<g fill="none" stroke-linecap="round" stroke-linejoin="round">"#)?;
 
-    let mut shapes: Vec<Vec<&Shape>> = vec![Vec::new(); scene.layers.len()];
-    for shape in scene.items.iter().flat_map(|item| &item.shapes) {
-        if let Some(shapes) = shapes.get_mut(shape.layer as usize) {
-            shapes.push(shape);
+    let mut shapes: Vec<Vec<(&Shape, bool)>> = vec![Vec::new(); scene.layers.len()];
+    for item in &scene.items {
+        for shape in &item.shapes {
+            if let Some(shapes) = shapes.get_mut(shape.layer as usize) {
+                shapes.push((shape, item.faded));
+            }
         }
     }
 
     for (layer, shapes) in scene.layers.iter().zip(shapes) {
         writeln!(out, r#"<g data-layer="{}">"#, escape(&layer.name))?;
-        for shape in shapes {
+        for (shape, faded) in shapes {
+            if faded {
+                out.push_str(r#"<g opacity="0.5">"#);
+            }
             write_shape(out, shape, layer, &scene.images)?;
+            if faded {
+                out.push_str("</g>\n");
+            }
         }
         writeln!(out, "</g>")?;
     }
@@ -220,6 +228,7 @@ mod tests {
             items: vec![Item {
                 id: ItemId::NONE,
                 parent: None,
+                faded: false,
                 shapes: vec![Shape { layer: 0, stroke, fill, geometry }],
             }],
         };

@@ -1,0 +1,13 @@
+[package]
+name = "kanga-kicad-cli"
+description = "Finding and quietly running KiCad's kicad-cli, for tests"
+keywords = ["kicad", "eda"]
+categories = ["development-tools::testing"]
+authors.workspace = true
+edition.workspace = true
+homepage.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+publish = false

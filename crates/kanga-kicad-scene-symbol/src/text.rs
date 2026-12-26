@@ -5,12 +5,13 @@ use {
         DrawOptions,
         layer::{SHAPE_LAYERS, SymbolLayer},
     },
-    kanga_kicad_common::{Angle, HorizontalAlign, Property, VerticalAlign},
+    kanga_kicad_common::{Angle, HorizontalAlign, Property, SchCoord, VerticalAlign},
     kanga_kicad_scene_shape::{
         Body, Canvas, TextArea, Vector, corners, draw_shape, draw_text, is_vertical, paint,
-        text_style,
+        text_bounds, text_style,
     },
     kanga_kicad_symbol::{Placement, ShapeStyle, Symbol, Text, TextBox, unescape},
+    kanga_scene::Bounds,
 };
 
 const HORIZONTAL: Angle = Angle::ZERO;
@@ -51,6 +52,21 @@ pub(crate) fn draw_free_text(
     let position = vector(placement.place(text.position));
     let paint = paint(text.effects.font.color);
     draw_text(canvas, SymbolLayer::Outline, paint, &unescape(&text.text), position, &style);
+}
+
+/// The area that text in a symbol covers on the sheet. Variables in it are not resolved.
+pub(crate) fn placed_text_bounds(text: &Text, placement: &Placement) -> Bounds {
+    let style = text_style(&text.effects, HORIZONTAL, SchCoord(0));
+    let area = text_bounds(&unescape(&text.text), &style, text.angle != HORIZONTAL);
+    let [x, y] = placement.place(text.position);
+    let [x1, y1] = placement.turn([area.left, area.top]);
+    let [x2, y2] = placement.turn([area.right, area.bottom]);
+    Bounds {
+        left: x + x1.min(x2),
+        top: y + y1.min(y2),
+        right: x + x1.max(x2),
+        bottom: y + y1.max(y2),
+    }
 }
 
 fn opposite(align: HorizontalAlign) -> HorizontalAlign {

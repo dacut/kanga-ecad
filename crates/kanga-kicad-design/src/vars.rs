@@ -72,14 +72,36 @@ impl Design<'_> {
     /// `text` with the text variables in it resolved for the sheet use `sheet`, as in text
     /// drawn on that sheet's schematic (see [`shown_field`](Self::shown_field)).
     pub fn resolve_sheet_text(&self, sheet: usize, text: &str) -> String {
+        self.resolve_sheet_text_with(sheet, text, |_| None)
+    }
+
+    /// Like [`resolve_sheet_text`](Self::resolve_sheet_text), for text of something with
+    /// variables of its own, such as a label. `variables` gives their values, and comes before the
+    /// sheet's.
+    pub fn resolve_sheet_text_with(
+        &self,
+        sheet: usize,
+        text: &str,
+        variables: impl Fn(&str) -> Option<String>,
+    ) -> String {
         if sheet >= self.sheets.len() {
             return text.to_owned();
         }
 
         let run = Run::new();
         finalize(resolve_text_vars(text, 0, &run.budget, &|token, depth| {
-            self.sheet_var(&run, sheet, token, depth + 1)
+            let own = variables(token).and_then(|value| charge(&run.budget, value));
+            own.or_else(|| self.sheet_var(&run, sheet, token, depth + 1))
         }))
+    }
+
+    /// The text of the field `name` of the sheet use's box as KiCad shows it, with text variables
+    /// resolved. Empty for a top-level sheet, which has no box, and for fields it does not have.
+    pub fn shown_sheet_field(&self, sheet: usize, name: &str) -> String {
+        if sheet >= self.sheets.len() {
+            return String::new();
+        }
+        finalize(self.sheet_field_shown(&Run::new(), sheet, name, 0))
     }
 
     /// `text` with the project's text variables in it resolved, as KiCad's `ExpandTextVars` with

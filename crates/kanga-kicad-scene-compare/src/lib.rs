@@ -192,6 +192,21 @@ fn color_name(rgb: &str, opacity: f64) -> String {
     format!("{rgb} {:.0}%", opacity * 100.0)
 }
 
+/// A color of ours. KiCad makes faded ones gray, and then mixes them with the background.
+fn own_color_name(rgb: [u8; 3], opacity: f64, faded: bool) -> String {
+    let [r, g, b] = if faded {
+        let [min, max] = [rgb.iter().min(), rgb.iter().max()].map(|v| f64::from(*v.unwrap()));
+        let gray = (min + max) / 2.0;
+        BACKGROUND.map(|background| ((gray + f64::from(background)) / 2.0) as u8)
+    } else {
+        rgb
+    };
+    color_name(&format!("#{r:02X}{g:02X}{b:02X}"), opacity)
+}
+
+/// The background of schematics in KiCad's default theme.
+const BACKGROUND: [u8; 3] = [245, 244, 239];
+
 /// How KiCad draws what is on a layer.
 #[derive(Clone, Copy, Debug)]
 pub struct LayerLook {
@@ -206,17 +221,20 @@ pub struct LayerLook {
 pub fn scene_drawing(scene: &Scene, look: impl Fn(u32) -> LayerLook) -> Drawing {
     let mut drawing = Drawing::default();
 
-    for shape in scene.items.iter().flat_map(|item| &item.shapes) {
+    let shapes = scene.items.iter().flat_map(|item| item.shapes.iter().map(|s| (s, item.faded)));
+
+    for (shape, faded) in shapes {
         let layer = look(shape.layer);
         let color = |paint: Paint| match paint {
             Paint::Layer => {
                 let opacity = f64::from(scene.layers[shape.layer as usize].color.a) / 255.0;
-                color_name(layer.color, opacity)
+                let rgb = u32::from_str_radix(&layer.color[1..], 16).unwrap();
+                let [_, r, g, b] = rgb.to_be_bytes();
+                own_color_name([r, g, b], opacity, faded)
             }
-            Paint::Color(color) => color_name(
-                &format!("#{:02X}{:02X}{:02X}", color.r, color.g, color.b),
-                f64::from(color.a) / 255.0,
-            ),
+            Paint::Color(color) => {
+                own_color_name([color.r, color.g, color.b], f64::from(color.a) / 255.0, faded)
+            }
         };
         let lines = scene_lines(&shape.geometry);
 
@@ -423,7 +441,7 @@ impl Style {
     fn draw(&self, drawing: &mut Drawing, lines: Vec<(Vec<Vector>, f64)>) {
         for (points, tolerance) in lines {
             if let Some(color) = &self.stroke
-                && self.width > 0.0
+                && self.width > if self.fill.is_some() { 1.0 } else { 0.0 }
             {
                 let look = Look::Stroke {
                     color: color_name(color, self.stroke_opacity),

@@ -21,6 +21,7 @@
 //!     items: vec![Item {
 //!         id: ItemId([1; 16]),
 //!         parent: None,
+//!         faded: false,
 //!         shapes: vec![Shape {
 //!             layer: 0,
 //!             stroke: Some(Stroke { width: 1_524, paint: Paint::Layer, dashes: Vec::new() }),
@@ -97,6 +98,10 @@ pub struct Item {
 
     /// The item this is part of and moves with, such as the symbol that a pin belongs to.
     pub parent: Option<ItemId>,
+
+    /// Whether the item is drawn faded, halfway to the background, such as a part that is not to be
+    /// fitted.
+    pub faded: bool,
 
     /// The item's shapes.
     pub shapes: Vec<Shape>,

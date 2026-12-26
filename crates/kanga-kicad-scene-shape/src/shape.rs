@@ -209,7 +209,7 @@ pub fn draw_shape(
         0 => options.width.iu(),
         width => width,
     };
-    let width = u32::try_from(width).ok();
+    let width = u32::try_from(width).ok().map(|width| options.pen_width(width));
     let endings = endings.map(|endings| endings.map(|ending| Ending::new(ending, width)));
     let figure = figure(body, endings);
     let line_paint = paint(style.stroke.color);

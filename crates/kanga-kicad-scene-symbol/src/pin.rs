@@ -8,7 +8,7 @@ use {
         Pin, PinNumberDisplay, PinOrientation, PinShape, PinType, Placement, StackedSummary,
         Symbol, stacked_items,
     },
-    kanga_scene::{Geometry, Paint},
+    kanga_scene::{Geometry, Paint, Shape},
     kanga_stroke_font::{TextStyle, line_size},
 };
 
@@ -43,6 +43,25 @@ struct Place {
 }
 
 impl Place {
+    fn new(pin: &Pin, placement: &Placement, options: &DrawOptions) -> Self {
+        let end = placement.place(pin.position);
+        let orientation = placement.orient(pin.orientation);
+        let outward = match orientation {
+            PinOrientation::Right => [-1, 0],
+            PinOrientation::Left => [1, 0],
+            PinOrientation::Up => [0, 1],
+            PinOrientation::Down => [0, -1],
+        };
+        let length = pin.length.to_i64();
+        Self {
+            end,
+            root: [0, 1].map(|axis| end[axis] - outward[axis] * length),
+            orientation,
+            outward,
+            line_width: options.lines.width.to_i64().max(0),
+        }
+    }
+
     fn vertical(&self) -> bool {
         self.outward[0] == 0
     }
@@ -73,25 +92,22 @@ pub(crate) fn draw_pin(
         return;
     }
 
-    let end = placement.place(pin.position);
-    let orientation = placement.orient(pin.orientation);
-    let outward = match orientation {
-        PinOrientation::Right => [-1, 0],
-        PinOrientation::Left => [1, 0],
-        PinOrientation::Up => [0, 1],
-        PinOrientation::Down => [0, -1],
-    };
-    let length = pin.length.to_i64();
-    let place = Place {
-        end,
-        root: [0, 1].map(|axis| end[axis] - outward[axis] * length),
-        orientation,
-        outward,
-        line_width: options.lines.width.to_i64().max(0),
-    };
-
+    let place = Place::new(pin, placement, options);
     draw_line(canvas, pin, &place, options);
     PinText { pin, symbol, place, options }.draw(canvas);
+}
+
+/// The lines of a pin without its text.
+pub(crate) fn pin_lines(pin: &Pin, placement: &Placement, options: &DrawOptions) -> Vec<Shape> {
+    let mut canvas = Canvas::default();
+    draw_line(&mut canvas, pin, &Place::new(pin, placement, options), options);
+    canvas.shapes
+}
+
+/// Where wires connect to a pin, and where it meets the symbol.
+pub(crate) fn pin_ends(pin: &Pin, placement: &Placement) -> [[i64; 2]; 2] {
+    let place = Place::new(pin, placement, &DrawOptions::default());
+    [place.end, place.root]
 }
 
 fn draw_line(canvas: &mut Canvas, pin: &Pin, place: &Place, options: &DrawOptions) {

@@ -296,6 +296,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "kanga-kicad-cli"
+version = "0.1.0"
+
+[[package]]
 name = "kanga-kicad-common"
 version = "0.1.0"
 dependencies = [
@@ -407,6 +411,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "kanga-kicad-scene-schematic"
+version = "0.1.0"
+dependencies = [
+ "kanga-image-header",
+ "kanga-kicad-cli",
+ "kanga-kicad-common",
+ "kanga-kicad-connectivity",
+ "kanga-kicad-design",
+ "kanga-kicad-project",
+ "kanga-kicad-scene-compare",
+ "kanga-kicad-scene-shape",
+ "kanga-kicad-scene-symbol",
+ "kanga-kicad-schematic",
+ "kanga-kicad-symbol",
+ "kanga-scene",
+ "kanga-stroke-font",
+]
+
+[[package]]
 name = "kanga-kicad-scene-shape"
 version = "0.1.0"
 dependencies = [
@@ -420,6 +443,7 @@ dependencies = [
 name = "kanga-kicad-scene-symbol"
 version = "0.1.0"
 dependencies = [
+ "kanga-kicad-cli",
  "kanga-kicad-common",
  "kanga-kicad-scene-compare",
  "kanga-kicad-scene-shape",
@@ -467,6 +491,7 @@ dependencies = [
 name = "kanga-stroke-font"
 version = "0.1.0"
 dependencies = [
+ "kanga-kicad-cli",
  "kanga-kicad-common",
  "kanga-kicad-symbol",
 ]

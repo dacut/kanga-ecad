@@ -19,4 +19,5 @@ kanga-scene.workspace = true
 kanga-stroke-font.workspace = true
 
 [dev-dependencies]
+kanga-kicad-cli.workspace = true
 kanga-kicad-scene-compare.workspace = true

@@ -5,20 +5,13 @@
 //! line spacing, web addresses, and where lines break.
 
 use {
+    kanga_kicad_cli::kicad_cli,
     kanga_kicad_common::{
         Angle, Font, HorizontalAlign, Justify, SchCoord, TextEffects, TextSize, VerticalAlign,
     },
     kanga_stroke_font::{TextStyle, draw_text, wrap_text},
-    std::{
-        env,
-        fmt::Write as _,
-        fs,
-        path::{Path, PathBuf},
-        process::Command,
-    },
+    std::{fmt::Write as _, fs, path::Path, process::Command},
 };
-
-const MACOS_CLI: &str = "/Applications/KiCad/KiCad.app/Contents/MacOS/kicad-cli";
 
 /// Schematic text is drawn this far above its position, even when rotated.
 const SCHEMATIC_TEXT_OFFSET: i32 = 2500;
@@ -148,16 +141,6 @@ fn schematic(cases: &[Case]) -> String {
     out + "(sheet_instances (path \"/\" (page \"1\"))))\n"
 }
 
-fn kicad_cli() -> Option<PathBuf> {
-    let cli = env::var_os("KICAD_CLI").map_or_else(|| PathBuf::from(MACOS_CLI), PathBuf::from);
-    if cli.is_file() {
-        Some(cli)
-    } else {
-        eprintln!("skipping: no kicad-cli at {} (set KICAD_CLI)", cli.display());
-        None
-    }
-}
-
 /// Text that KiCad drew.
 struct DrawnText {
     text: String,
@@ -223,7 +206,7 @@ fn our_segments(index: usize, case: &Case) -> Vec<Segment> {
 
 #[test]
 fn text_matches_kicad() {
-    let Some(cli) = kicad_cli() else { return };
+    let Some(cli) = kicad_cli(env!("CARGO_TARGET_TMPDIR")) else { return };
     let cases = cases();
     let drawn = export(&cli, "text", &schematic(&cases));
     let mut theirs: Vec<Segment> = drawn.into_iter().flat_map(|drawn| drawn.segments).collect();
@@ -275,7 +258,7 @@ fn wrapping_matches_kicad() {
     const WIDTHS: [i32; 12] = [15, 40, 55, 70, 90, 120, 160, 200, 221, 260, 400, 700];
     const SPACING: i32 = 100;
 
-    let Some(cli) = kicad_cli() else { return };
+    let Some(cli) = kicad_cli(env!("CARGO_TARGET_TMPDIR")) else { return };
     let mut source = String::from(
         "(kicad_sch (version 20250114) (generator \"kanga\")\n\
          (uuid \"00000000-0000-4000-8000-000000000000\") (paper \"User\" 1300 900) (lib_symbols)\n",
