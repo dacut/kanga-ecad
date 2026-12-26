@@ -33,30 +33,75 @@ const MAX_TRIES: usize = 3;
 /// Projects in a directory.
 #[derive(Clone, Debug)]
 pub struct DiskStorage {
-    /// The directory, without symbolic links.
-    root: Arc<Path>,
+    root: Arc<Root>,
+}
+
+/// The directory that a storage is.
+#[derive(Debug)]
+struct Root {
+    /// Where it is, without symbolic links.
+    path: PathBuf,
+
+    /// What tells it from another directory in its place.
+    id: Option<u64>,
+}
+
+impl Root {
+    fn new(path: &Path) -> io::Result<Self> {
+        let path = fs::canonicalize(path)?;
+        let metadata = fs::metadata(&path)?;
+        if !metadata.is_dir() {
+            return Err(ErrorKind::NotADirectory.into());
+        }
+        Ok(Self { path, id: directory_id(&metadata) })
+    }
+
+    /// Checks that the directory is still there. If it is not, such as when a disk was removed and
+    /// only the empty directory where it was mounted is left, no file is known to be missing.
+    /// `path` is what was looked for.
+    fn check(&self, path: &str) -> Result<(), FileError> {
+        let message = match fs::metadata(&self.path) {
+            Ok(metadata) if metadata.is_dir() && directory_id(&metadata) == self.id => {
+                return Ok(());
+            }
+            Ok(_) => "the directory of this storage was replaced".to_owned(),
+            Err(error) => format!("the directory of this storage cannot be found: {error}"),
+        };
+        Err(FileError::new(path, FileErrorKind::Unavailable, message))
+    }
+}
+
+/// The number of a directory on its disk, on Unix. The number of the disk is left out, as it can be
+/// another one when the same disk is mounted again, and the storage should work again then.
+/// Elsewhere, nothing tells directories apart.
+fn directory_id(metadata: &Metadata) -> Option<u64> {
+    #[cfg(unix)]
+    let id = Some(std::os::unix::fs::MetadataExt::ino(metadata));
+    #[cfg(not(unix))]
+    let id = {
+        let _ = metadata;
+        None
+    };
+    id
 }
 
 impl DiskStorage {
-    /// The projects in the directory `root`, which has to exist.
+    /// The projects in the directory `root`, which has to exist. If it is removed or, on Unix,
+    /// replaced by another, the storage is unavailable until it is back.
     pub fn new(root: impl AsRef<Path>) -> io::Result<Self> {
-        let root = fs::canonicalize(root)?;
-        if !fs::metadata(&root)?.is_dir() {
-            return Err(ErrorKind::NotADirectory.into());
-        }
-        Ok(Self { root: root.into() })
+        Ok(Self { root: Root::new(root.as_ref())?.into() })
     }
 
     /// The directory, without symbolic links.
     pub fn root(&self) -> &Path {
-        &self.root
+        &self.root.path
     }
 
     /// Runs `work` where it can wait for the disk.
     fn run<'a, T: Send + 'static>(
         &self,
         path: &'a str,
-        work: impl FnOnce(&Path, &str) -> Result<T, FileError> + Send + 'static,
+        work: impl FnOnce(&Root, &str) -> Result<T, FileError> + Send + 'static,
     ) -> BoxFuture<'a, Result<T, FileError>> {
         let root = self.root.clone();
         Box::pin(async move {
@@ -87,23 +132,10 @@ impl Storage for DiskStorage {
 }
 
 /// Finds the file at `path`. Gives its real path, or `None` if there is none.
-fn find(root: &Path, path: &str) -> Result<Option<(PathBuf, Metadata)>, FileError> {
-    let found = find_in_root(root, path)?;
-    if found.is_none() {
-        check_root(root, path)?;
-    }
+fn find(root: &Root, path: &str) -> Result<Option<(PathBuf, Metadata)>, FileError> {
+    let found = find_in_root(&root.path, path)?;
+    root.check(path)?;
     Ok(found)
-}
-
-/// Checks that the root is still there. If it is not, such as when a disk was removed, no file is known
-/// to be missing. `path` is what was looked for.
-fn check_root(root: &Path, path: &str) -> Result<(), FileError> {
-    let message = match fs::metadata(root) {
-        Ok(metadata) if metadata.is_dir() => return Ok(()),
-        Ok(_) => "the directory of this storage was replaced".to_owned(),
-        Err(error) => format!("the directory of this storage cannot be found: {error}"),
-    };
-    Err(FileError::new(path, FileErrorKind::Unavailable, message))
 }
 
 fn find_in_root(root: &Path, path: &str) -> Result<Option<(PathBuf, Metadata)>, FileError> {
@@ -150,7 +182,7 @@ fn is_missing(error: &io::Error) -> bool {
     matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
 }
 
-fn read(root: &Path, path: &str, max_bytes: usize) -> Result<Option<StoredFile>, FileError> {
+fn read(root: &Root, path: &str, max_bytes: usize) -> Result<Option<StoredFile>, FileError> {
     for _ in 0..MAX_TRIES {
         let Some((real, metadata)) = find(root, path)? else { return Ok(None) };
         let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX);
@@ -189,6 +221,10 @@ fn read(root: &Path, path: &str, max_bytes: usize) -> Result<Option<StoredFile>,
 /// one where these are the same. On Unix, that is its number and when anything about it changed.
 /// Elsewhere, it is when the file was created, which is less certain: Windows can give a file the
 /// time of the one it replaces.
+///
+/// Changes that none of these show go unnoticed. On Linux, those are writes through a memory map to
+/// a part that was just written to, and writes so soon after another that the clock of the file
+/// system has not moved on. KiCad does not write designs through memory maps.
 fn version(metadata: &Metadata) -> Version {
     let nanoseconds = |time: io::Result<SystemTime>| {
         time.ok().and_then(|time| time.duration_since(UNIX_EPOCH).ok()).map_or(0, |t| t.as_nanos())
@@ -207,12 +243,12 @@ fn version(metadata: &Metadata) -> Version {
 /// Finds the project files in `root` and the directories in it, but not hidden files or those in
 /// hidden directories, nor what cannot be read from this storage. On some disks, macOS puts a
 /// hidden file `._x.kicad_pro` beside `x.kicad_pro`, for one.
-fn find_projects(root: &Path, max_entries: usize) -> Result<Vec<String>, FileError> {
-    check_root(root, "")?;
+fn find_projects(root: &Root, max_entries: usize) -> Result<Vec<String>, FileError> {
+    root.check("")?;
     let mut projects = Vec::new();
     let mut entries = 0;
     // Links are not followed, so this ends.
-    let mut directories = vec![(root.to_owned(), String::new())];
+    let mut directories = vec![(root.path.clone(), String::new())];
 
     while let Some((directory, prefix)) = directories.pop() {
         let listing = fs::read_dir(&directory);
@@ -238,7 +274,9 @@ fn find_projects(root: &Path, max_entries: usize) -> Result<Vec<String>, FileErr
             }
             let Some(kind) = or_skip(&path, entry.file_type())? else { continue };
             if kind.is_dir() {
-                directories.push((entry.path(), format!("{path}/")));
+                if can_hold_projects(&path) {
+                    directories.push((entry.path(), format!("{path}/")));
+                }
             } else if is_project(&path) {
                 match find(root, &path) {
                     Ok(Some(_)) => projects.push(path),
@@ -250,8 +288,15 @@ fn find_projects(root: &Path, max_entries: usize) -> Result<Vec<String>, FileErr
         }
     }
 
+    // What was skipped as missing may only have been so because all of it is gone.
+    root.check("")?;
     projects.sort_unstable();
     Ok(projects)
+}
+
+/// Whether the path of a project in the directory at `path` can be short enough.
+fn can_hold_projects(path: &str) -> bool {
+    check_path(&format!("{path}/x.kicad_pro")).is_ok()
 }
 
 /// Gives `None` for what is gone by now or not ours to read, such as `lost+found` on a disk of its
@@ -286,14 +331,21 @@ mod tests {
             fs::write(root.join(format!("a:b/{index}.kicad_pro")), "{}").unwrap();
         }
         fs::write(root.join("x.kicad_pro"), "{}").unwrap();
-        let projects = find_projects(&root, 5);
+        let projects = find_projects(&Root::new(&root).unwrap(), 5);
         fs::remove_dir_all(&root).unwrap();
         assert_eq!(projects.unwrap(), ["x.kicad_pro"]);
     }
 
     #[test]
+    fn long_directories() {
+        let longest = kanga_storage::MAX_PATH_BYTES - "/x.kicad_pro".len();
+        assert!(can_hold_projects(&"a".repeat(longest)));
+        assert!(!can_hold_projects(&"a".repeat(longest + 1)));
+    }
+
+    #[test]
     fn too_many_files() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let root = &Root::new(Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
         assert_eq!(find_projects(root, 100), Ok(Vec::new()));
         assert_eq!(find_projects(root, 2).unwrap_err().kind, FileErrorKind::TooLarge);
     }

@@ -56,10 +56,27 @@ async fn projects() {
             assert_eq!(error.kind, FileErrorKind::Unavailable, "{error}");
         }
     };
-    fs::remove_dir_all(&root).unwrap();
+    let away = dir.join("away");
+    fs::rename(&root, &away).unwrap();
     check_unavailable().await;
     fs::write(&root, "a file").unwrap();
     check_unavailable().await;
+    fs::remove_file(&root).unwrap();
+
+    // Another directory in its place, as when a disk is no longer mounted, with or without files.
+    #[cfg(unix)]
+    {
+        fs::create_dir(&root).unwrap();
+        check_unavailable().await;
+        fs::write(root.join("z.kicad_pro"), "other").unwrap();
+        check_unavailable().await;
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    // It works again once the directory is back.
+    fs::rename(&away, &root).unwrap();
+    assert_eq!(storage.projects().await.unwrap(), projects);
+    assert_eq!(storage.read("z.kicad_pro", 10).await.unwrap().unwrap().contents, b"{}");
 }
 
 #[tokio::test]

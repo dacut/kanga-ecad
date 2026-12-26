@@ -4,8 +4,8 @@
 //! only reads. `kanga-storage-disk` has the one for local disks, and [`MemoryStorage`] is for
 //! tests.
 //!
-//! Every file has a [`Version`], which changes when the file does. It tells whether a design has to
-//! be loaded again.
+//! Every file has a [`Version`], which changes when the file does, as far as the storage can tell.
+//! It tells whether a design has to be loaded again.
 //!
 //! # Paths
 //!
@@ -32,8 +32,9 @@ pub trait Storage: Send + Sync {
     /// [allowed](check_path). If it cannot look for others, that is an error.
     fn projects(&self) -> BoxFuture<'_, Result<Vec<String>, FileError>>;
 
-    /// Reads the file at `path`, or gives `Ok(None)` if there is no such file. If the storage itself is
-    /// gone, that is an error ([`FileErrorKind::Unavailable`]), here and in the other methods.
+    /// Reads the file at `path`, or gives `Ok(None)` if there is no such file. If the storage
+    /// itself is gone, that is an error ([`FileErrorKind::Unavailable`]), here and in the other
+    /// methods.
     ///
     /// A file of more than `max_bytes` is an error ([`FileErrorKind::TooLarge`]), without reading
     /// all of it.
@@ -58,8 +59,10 @@ pub struct StoredFile {
     pub version: Version,
 }
 
-/// Which version of a file something is. Two are equal if the file has not changed between them.
-/// They say nothing else, such as which is newer.
+/// Which version of a file something is. Two are equal if the file has not changed between them,
+/// and differ if it has, as far as the storage can tell without reading it. A file system does not
+/// record every change, so equal versions are no proof of equal contents. They say nothing else,
+/// such as which is newer.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct Version(String);
 
