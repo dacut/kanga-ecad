@@ -76,6 +76,9 @@ pub struct DesignLimits {
     pub sheets: usize,
 
     /// How deep sheets can be in others. A top-level sheet has a depth of 1.
+    ///
+    /// This also keeps loading from running out of stack, which would end the program. Up to 300 is
+    /// safe on threads with 2 MiB of stack, which is what Rust gives them.
     pub depth: usize,
 }
 

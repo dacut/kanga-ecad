@@ -1077,6 +1077,27 @@ fn design_limits_of_bad_files() {
     assert_eq!((project.hierarchy.len(), project.problems.len()), (2, 0));
 }
 
+/// The depth that is documented as safe is. Tests run on threads with the usual stack.
+#[test]
+fn safe_depth() {
+    const DEPTH: usize = 300;
+    let mut files = MemoryFiles::new();
+    files.insert("demo.kicad_pro", "{}");
+    for level in 1..=DEPTH {
+        let name = if level == 1 { "demo".to_owned() } else { level.to_string() };
+        let next = sheet(0xa, 10, "A", &format!("{}.kicad_sch", level + 1), &[]);
+        let next = if level == DEPTH { "" } else { &next };
+        files.insert(format!("{name}.kicad_sch"), schematic(level as u64, next));
+    }
+    let load = |depth| {
+        let options =
+            LoadOptions::default().limits(DesignLimits { bytes: u64::MAX, sheets: DEPTH, depth });
+        Project::load(&files, "demo.kicad_pro", &options)
+    };
+    assert_eq!(load(DEPTH).unwrap().hierarchy.len(), DEPTH);
+    assert!(matches!(load(DEPTH - 1), Err(LoadError::TooLarge(_))));
+}
+
 /// Each use counts, however small it is and wherever it is.
 #[test]
 fn many_uses() {
