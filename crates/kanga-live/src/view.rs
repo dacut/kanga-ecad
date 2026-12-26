@@ -2,10 +2,14 @@ use {
     kanga_kicad_connectivity::Connectivity,
     kanga_kicad_design::{Design, DesignOptions, Nets},
     kanga_kicad_project::Project,
-    kanga_kicad_scene_schematic::{SheetOptions, sheet_scene},
+    kanga_kicad_scene_schematic::{SheetOptions, SheetScenes},
     kanga_kicad_schematic::SHEET_NAME_FIELD,
-    std::{collections::HashMap, sync::Arc},
+    kanga_kicad_sexpr::Location,
+    std::{collections::HashSet, sync::Arc},
 };
+
+/// The most problems that are described. A broken file can have one for each of its items.
+const MAX_PROBLEMS: usize = 100;
 
 /// What there is to see of a project.
 #[derive(Clone, Debug, PartialEq)]
@@ -23,8 +27,9 @@ pub struct View {
 /// One use of a sheet. If a design uses a file several times, each use is a sheet of its own.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SheetInfo {
-    /// What tells the sheet from others of the project. It stays the same while the project
-    /// changes.
+    /// What tells the sheet from others of the project: the file of the top-level sheet that it is
+    /// in, and then the UUIDs of the sheets from there to this one. It stays the same if sheets are
+    /// added, removed, renamed, or put in another order.
     pub id: String,
 
     /// The name to show. If the sheet has none, this is the name of its file, as in KiCad.
@@ -52,18 +57,8 @@ impl View {
         let sheet_options = SheetOptions::from_project_file(&project.file);
         let text = design.text(Nets::Known(&connectivity));
 
-        // UUIDs are unique in a sheet, but nothing keeps two top-level sheets from having the same.
-        let mut uses = HashMap::new();
-        let ids: Vec<String> = design
-            .sheets
-            .iter()
-            .map(|sheet| {
-                let path = sheet.path.path.to_string();
-                let count = uses.entry(path.clone()).or_insert(0);
-                *count += 1;
-                if *count == 1 { path } else { format!("{path}#{count}") }
-            })
-            .collect();
+        let scenes = SheetScenes::new(&design, &connectivity, &sheet_options);
+        let ids = sheet_ids(&design);
 
         let sheets = design.sheets.iter().enumerate().map(|(index, sheet)| {
             // Top-level sheets have no fields.
@@ -82,15 +77,66 @@ impl View {
                 parent: sheet.parent.map(|parent| ids[parent].clone()),
                 size_mm: sheet.schematic.map(|schematic| schematic.paper.size_mm()),
             };
-            let scene = sheet_scene(&design, &connectivity, index, &sheet_options);
-            (info, scene.encode().into())
+            (info, scenes.scene(index).encode().into())
         });
-        Self {
-            name: project.name.clone(),
-            problems: project.problems.iter().map(ToString::to_string).collect(),
-            sheets: sheets.collect(),
-        }
+        Self { name: project.name.clone(), problems: problems(project), sheets: sheets.collect() }
     }
+}
+
+/// The IDs of the sheets (see [`SheetInfo::id`]).
+///
+/// Top-level sheets can have the same UUID, as copies of a file do, so their files tell them apart.
+fn sheet_ids(design: &Design<'_>) -> Vec<String> {
+    // Sheets come after those they are in.
+    let mut order: Vec<usize> = (0..design.sheets.len()).collect();
+    order.sort_by_key(|&index| design.sheets[index].path.virtual_page);
+
+    let mut ids = vec![String::new(); design.sheets.len()];
+    let mut used = HashSet::new();
+    for index in order {
+        let sheet = &design.sheets[index];
+        let id = match (sheet.parent, sheet.path.path.0.last()) {
+            (Some(parent), Some(uuid)) => format!("{}/{uuid}", ids[parent]),
+            _ => sheet.path.file.clone(),
+        };
+        // A project can also have the same file several times.
+        let mut unique = id.clone();
+        let mut count = 1;
+        while !used.insert(unique.clone()) {
+            count += 1;
+            unique = format!("{id}#{count}");
+        }
+        ids[index] = unique;
+    }
+    ids
+}
+
+/// What went wrong while the project was loaded, including what could not be read in files that
+/// were otherwise read.
+fn problems(project: &Project) -> Vec<String> {
+    let in_files = project.schematics.iter().flat_map(|(file, schematic)| {
+        let at = move |location: Option<Location>| match location {
+            Some(location) => format!("{file}:{location}"),
+            None => file.clone(),
+        };
+        let symbols = schematic.invalid_lib_symbols.iter().map(move |symbol| {
+            let name = symbol.name.as_deref().unwrap_or("without a name");
+            let at = at(symbol.location);
+            format!("{at}: the library symbol {name} could not be read: {}", symbol.error)
+        });
+        let items = schematic.invalid_items().map(move |item| {
+            format!("{}: an item could not be read: {}", at(item.location), item.error)
+        });
+        symbols.chain(items)
+    });
+
+    let mut all = project.problems.iter().map(ToString::to_string).chain(in_files);
+    let mut problems: Vec<String> = all.by_ref().take(MAX_PROBLEMS).collect();
+    let more = all.count();
+    if more > 0 {
+        problems.push(format!("and {more} more"));
+    }
+    problems
 }
 
 /// The name of a file without directories and extension.

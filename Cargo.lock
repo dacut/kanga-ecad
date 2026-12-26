@@ -505,6 +505,7 @@ dependencies = [
  "kanga-kicad-project",
  "kanga-kicad-scene-schematic",
  "kanga-kicad-schematic",
+ "kanga-kicad-sexpr",
  "kanga-scene",
 ]
 
