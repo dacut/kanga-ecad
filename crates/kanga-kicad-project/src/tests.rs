@@ -1176,6 +1176,14 @@ fn siblings_of_too_large_files_are_not_read() {
         files.insert(format!("{id}.kicad_sch"), schematic(id, "") + &" ".repeat(20_000));
     }
     let files = Counted(files, RefCell::default());
+
+    // With too many sheets, not even the first is.
+    let options =
+        LoadOptions::default().limits(DesignLimits { bytes: u64::MAX, sheets: 10, depth: 2 });
+    let result = Project::load(&files, "demo.kicad_pro", &options);
+    assert!(matches!(result, Err(LoadError::TooLarge(_))));
+    assert_eq!(files.1.take(), ["demo.kicad_pro", "demo.kicad_sch"]);
+
     let options =
         LoadOptions::default().limits(DesignLimits { bytes: 50_000, sheets: 1_000, depth: 2 });
     let result = Project::load(&files, "demo.kicad_pro", &options);
@@ -1197,7 +1205,7 @@ fn limits_with_a_missing_root() {
         ),
     );
     files.insert("demo.kicad_sch", schematic(1, ""));
-    let limits = DesignLimits { bytes: 1_014, sheets: 1_000, depth: 1 };
+    let limits = DesignLimits { bytes: 1_014, sheets: 1, depth: 1 };
     let options = LoadOptions::default().limits(limits);
     let project = Project::load(&files, "demo.kicad_pro", &options).unwrap();
     assert_eq!(project.top_level, ["demo.kicad_sch"]);

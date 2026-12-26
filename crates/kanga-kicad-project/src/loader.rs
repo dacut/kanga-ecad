@@ -72,6 +72,9 @@ struct DesignSize {
     /// The least that the design has of [`DesignLimits::bytes`], from the files supplied so far.
     least_bytes: u64,
 
+    /// The same for [`DesignLimits::sheets`].
+    least_sheets: usize,
+
     /// Whether it is certain that the design is larger than allowed.
     is_exceeded: bool,
 }
@@ -108,6 +111,7 @@ impl ProjectLoader {
                 limits,
                 contents: HashMap::new(),
                 least_bytes: 0,
+                least_sheets: 0,
                 is_exceeded: false,
             }),
         }
@@ -250,6 +254,7 @@ impl ProjectLoader {
                     if let Some(size) = &mut self.size {
                         size.least_bytes =
                             size.least_bytes.saturating_sub(DesignLimits::MIN_USE_BYTES);
+                        size.least_sheets = size.least_sheets.saturating_sub(1);
                     }
 
                     self.want(self.in_project(&default), 1);
@@ -415,8 +420,12 @@ impl ProjectLoader {
         self.count(DesignLimits::MIN_USE_BYTES);
 
         // The sheets that led here are all different, so the design does have this one.
-        if self.size.as_ref().is_some_and(|size| depth > size.limits.depth) {
-            self.exceed();
+        if let Some(size) = &mut self.size {
+            size.least_sheets += 1;
+
+            if depth > size.limits.depth || size.least_sheets > size.limits.sheets {
+                self.exceed();
+            }
         }
     }
 
